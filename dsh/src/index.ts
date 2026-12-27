@@ -465,7 +465,18 @@ export async function createAgentRemotePlugin(
     void binaryManager
       .ensureBinary()
       .then(async (binPath) => {
-        await localServerManager.probeLocalAgents(binPath).catch(() => {});
+        const cfg = localServerManager.getConfig();
+        if (sharingEnabled(cfg) || cfg.exposeLocalRuntime) {
+          await localServerManager.probeLocalAgents(binPath).catch(() => {});
+        } else if (
+          settings.sandboxFeatureEnabled &&
+          !options.sandboxCapabilitiesOverride &&
+          !localServerManager.hasProbedSandboxCapabilities()
+        ) {
+          await localServerManager
+            .probeSandboxCapabilities(binPath)
+            .catch(() => {});
+        }
         await syncAcp().catch(() => {});
       })
       .catch(() => {});
@@ -578,8 +589,16 @@ export async function createAgentRemotePlugin(
     async ensureBinary() {
       const binPath = await binaryManager.ensureBinary();
       const cfg = localServerManager.getConfig();
-      if (sharingEnabled(cfg) || cfg.exposeLocalRuntime || settings.sandboxFeatureEnabled) {
+      if (sharingEnabled(cfg) || cfg.exposeLocalRuntime) {
         await localServerManager.probeLocalAgents(binPath).catch(() => {});
+      } else if (
+        settings.sandboxFeatureEnabled &&
+        !options.sandboxCapabilitiesOverride &&
+        !localServerManager.hasProbedSandboxCapabilities()
+      ) {
+        await localServerManager
+          .probeSandboxCapabilities(binPath)
+          .catch(() => {});
       }
       await syncAcp();
       return getSnapshot();
@@ -596,7 +615,14 @@ export async function createAgentRemotePlugin(
         !sharingEnabled(localServerManager.getConfig()) &&
         !binaryManager.resolveExistingBinaryPath()
       ) {
-        triggerBackgroundBinaryEnsure();
+        if (Array.isArray(patch.enabledLocalAgents)) {
+          const binPath = await binaryManager.ensureBinary();
+          if (localServerManager.getConfig().exposeLocalRuntime) {
+            await localServerManager.probeLocalAgents(binPath);
+          }
+        } else {
+          triggerBackgroundBinaryEnsure();
+        }
       }
       await refreshSharedMembers();
       await syncAcp();
@@ -698,8 +724,9 @@ export async function createAgentRemotePlugin(
           !options.sandboxCapabilitiesOverride &&
           !localServerManager.hasProbedSandboxCapabilities()
         ) {
-          await localServerManager.probeLocalAgents(existingBinary).catch(() => {});
-          await syncAcp();
+          await localServerManager
+            .probeSandboxCapabilities(existingBinary)
+            .catch(() => {});
         }
       }
       return getSnapshot();
@@ -897,6 +924,12 @@ export async function createAgentRemotePlugin(
         }
         if (sharingEnabled(settings.localServer) || settings.localServer.exposeLocalRuntime) {
           await localServerManager.probeLocalAgents().catch(() => {});
+        } else if (
+          settings.sandboxFeatureEnabled &&
+          !options.sandboxCapabilitiesOverride &&
+          !localServerManager.hasProbedSandboxCapabilities()
+        ) {
+          await localServerManager.probeSandboxCapabilities().catch(() => {});
         }
       } catch (err) {
         ctx.logger?.warn?.(
@@ -905,16 +938,20 @@ export async function createAgentRemotePlugin(
       }
     } else {
       const readyBinary = binaryManager.syncExistingBinary();
-      if (
-        readyBinary &&
-        (settings.localServer.exposeLocalRuntime ||
-          settings.sandboxFeatureEnabled ||
-          (!options.sandboxCapabilitiesOverride &&
-            !localServerManager.hasProbedSandboxCapabilities()))
-      ) {
-        await localServerManager
-          .probeLocalAgents(readyBinary)
-          .catch(() => {});
+      if (readyBinary) {
+        if (settings.localServer.exposeLocalRuntime) {
+          await localServerManager
+            .probeLocalAgents(readyBinary)
+            .catch(() => {});
+        } else if (
+          settings.sandboxFeatureEnabled &&
+          !options.sandboxCapabilitiesOverride &&
+          !localServerManager.hasProbedSandboxCapabilities()
+        ) {
+          await localServerManager
+            .probeSandboxCapabilities(readyBinary)
+            .catch(() => {});
+        }
       }
     }
 

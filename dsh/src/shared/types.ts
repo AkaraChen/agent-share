@@ -107,6 +107,7 @@ export interface LocalServerConfig {
   sshPort: number;
   webPort: number;
   exposeLocalRuntime: boolean;
+  enabledLocalAgents?: string[];
   localTools: ToolsLocation;
   preferSandboxPlacement: boolean;
 }
@@ -395,6 +396,10 @@ export interface CordisEntryLike {
 export interface DshConfigEditorService {
   entries(): Iterable<CordisEntryLike> | CordisEntryLike[];
   edit<T = Record<string, unknown>>(
+    entry: CordisEntryLike,
+    updater: (current: T) => T,
+  ): void | Promise<void>;
+  editRow?<T = Record<string, unknown>>(
     entry: CordisEntryLike,
     updater: (current: T) => T,
   ): void | Promise<void>;

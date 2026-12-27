@@ -144,6 +144,7 @@ export class LocalServerManager {
   private controlToken: string | null = null;
   private adminPassword: string | null = null;
   private stopping = false;
+  private probeEpoch = 0;
   private sandboxProbed = false;
   private probeCapsInFlight: Promise<SandboxCapabilitiesSummary> | null = null;
   private sandboxCapabilities: SandboxCapabilitiesSummary = {
@@ -222,7 +223,12 @@ export class LocalServerManager {
   }
 
   getConfig(): LocalServerConfig {
-    return { ...this.config };
+    return {
+      ...this.config,
+      ...(this.config.enabledLocalAgents !== undefined
+        ? { enabledLocalAgents: [...this.config.enabledLocalAgents] }
+        : {}),
+    };
   }
 
   getBoundEndpoints(): SelfHeldPorts | null {
@@ -279,12 +285,34 @@ export class LocalServerManager {
     this.onStateChange?.(this.getState());
   }
 
+  clearProbedAgents(): void {
+    this.probeEpoch += 1;
+    if (this.state.agents.length > 0) {
+      this.updateState({ agents: [] });
+    }
+  }
+
   async applyConfig(nextPatch: Partial<LocalServerConfig>): Promise<void> {
     const prev = this.config;
+    const nextEnabledLocalAgents =
+      nextPatch.exposeLocalRuntime === false
+        ? []
+        : nextPatch.exposeLocalRuntime === true && !prev.exposeLocalRuntime
+          ? nextPatch.enabledLocalAgents !== undefined
+            ? [...nextPatch.enabledLocalAgents]
+            : []
+          : nextPatch.enabledLocalAgents !== undefined
+            ? [...nextPatch.enabledLocalAgents]
+            : prev.enabledLocalAgents !== undefined
+              ? [...prev.enabledLocalAgents]
+              : undefined;
     const next: LocalServerConfig = {
       ...prev,
       ...nextPatch,
       baseIp: (nextPatch.baseIp ?? prev.baseIp).trim(),
+      ...(nextEnabledLocalAgents !== undefined
+        ? { enabledLocalAgents: nextEnabledLocalAgents }
+        : {}),
     };
 
     const baseIpChanged = prev.baseIp !== next.baseIp;
@@ -333,10 +361,14 @@ export class LocalServerManager {
     if (sharingEnabled(next)) {
       await this.probeLocalAgents().catch(() => {});
     } else if (next.exposeLocalRuntime) {
-      const existingBin = this.resolveExistingBinaryPath?.();
-      if (existingBin) {
-        await this.probeLocalAgents(existingBin).catch(() => {});
+      if (!prev.exposeLocalRuntime || this.state.agents.length === 0) {
+        const existingBin = this.resolveExistingBinaryPath?.();
+        if (existingBin) {
+          await this.probeLocalAgents(existingBin).catch(() => {});
+        }
       }
+    } else if (nextPatch.exposeLocalRuntime === false) {
+      this.clearProbedAgents();
     }
   }
 
@@ -592,16 +624,15 @@ export class LocalServerManager {
 
     const run = (async (): Promise<SandboxCapabilitiesSummary> => {
       const binaryPath = binaryPathOverride ?? (await this.ensureBinary());
-      const result = await execBinaryJson<SandboxCapabilitiesSummary>(
-        binaryPath,
-        ["probe"],
-        { timeoutMs: 8_000 },
-      );
+      const result = await execBinaryJson<
+        SandboxCapabilitiesSummary & { sandbox?: SandboxCapabilitiesSummary }
+      >(binaryPath, ["probe"], { timeoutMs: 8_000 });
+      const raw = result?.sandbox ?? result;
       const sandboxCaps: SandboxCapabilitiesSummary = {
-        canEnforceNoneNetwork: Boolean(result?.canEnforceNoneNetwork),
-        canEnforcePublicOnlyNetwork: Boolean(result?.canEnforcePublicOnlyNetwork),
-        backends: (result?.backends ?? []).map((b) => ({ backend: b.backend })),
-        publicOnlyUnavailableReason: result?.publicOnlyUnavailableReason ?? null,
+        canEnforceNoneNetwork: Boolean(raw?.canEnforceNoneNetwork),
+        canEnforcePublicOnlyNetwork: Boolean(raw?.canEnforcePublicOnlyNetwork),
+        backends: (raw?.backends ?? []).map((b) => ({ backend: b.backend })),
+        publicOnlyUnavailableReason: raw?.publicOnlyUnavailableReason ?? null,
       };
       this.sandboxCapabilities = sandboxCaps;
       this.sandboxProbed = true;
@@ -622,6 +653,7 @@ export class LocalServerManager {
   async probeLocalAgents(
     binaryPathOverride?: string,
   ): Promise<LocalAgentsProbeOutput> {
+    const epoch = this.probeEpoch;
     const binaryPath = binaryPathOverride ?? (await this.ensureBinary());
     const result = await execBinaryJson<LocalAgentsProbeOutput>(binaryPath, ["agents", "--json"], {
       timeoutMs: 15_000,
@@ -645,12 +677,19 @@ export class LocalServerManager {
     this.sandboxCapabilities = sandboxCaps;
     this.sandboxProbed = true;
     const sandboxAvailable = sandboxCaps.canEnforceNoneNetwork;
-    this.updateState({
-      agents: installedAgents,
-      sandboxAvailable,
-    });
+    if (this.probeEpoch === epoch) {
+      this.updateState({
+        agents: installedAgents,
+        sandboxAvailable,
+      });
+      return {
+        agents: installedAgents,
+        sandbox: sandboxCaps,
+      };
+    }
+    this.updateState({ sandboxAvailable });
     return {
-      agents: installedAgents,
+      agents: [],
       sandbox: sandboxCaps,
     };
   }

@@ -641,14 +641,16 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
     });
 
     try {
-      // With enabled: false & exposeLocalRuntime: false, init() still auto-probes local agents
-      // via `agents --json` when binary is ready (excluding `dsh`) and populates sandboxCapabilities.
+      // With enabled: false & exposeLocalRuntime: false, init() does NOT auto-probe local agents
+      // or sandbox capabilities; getSessionSandbox("s1") lazily probes lightweight sandbox capabilities only.
       const initSnap = PluginStateSnapshotSchema.parse(await plugin.rpc.getState());
       expect(initSnap.hostname).toBeTruthy();
-      expect(initSnap.localServer.agents.some((a) => a.id === "dsh")).toBe(false);
-      expect(plugin.localServerManager.hasProbedSandboxCapabilities()).toBe(true);
+      expect(initSnap.localServer.agents).toEqual([]);
+      expect(plugin.localServerManager.hasProbedSandboxCapabilities()).toBe(false);
 
       const sandboxState = await plugin.rpc.getSessionSandbox("s1");
+      expect(plugin.localServerManager.hasProbedSandboxCapabilities()).toBe(true);
+      expect((await plugin.rpc.getState()).localServer.agents).toEqual([]);
       expect(sandboxState.canEnforceNoneNetwork).toBe(true);
       expect(sandboxState.backend).toBe(
         process.platform === "darwin" ? "seatbelt" : "bubblewrap",

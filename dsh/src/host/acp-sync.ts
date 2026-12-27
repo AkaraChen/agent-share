@@ -103,8 +103,12 @@ export function buildManagedAcpEntries(
 
   // 1. Local sandboxed runtime entries: ar-local-<agentId>
   if (localConfig.exposeLocalRuntime) {
+    const enabledFilter = Array.isArray(localConfig.enabledLocalAgents)
+      ? new Set(localConfig.enabledLocalAgents)
+      : null;
     for (const agent of localState.agents) {
       if (agent.installed === false || agent.id === "dsh") continue;
+      if (enabledFilter && !enabledFilter.has(agent.id)) continue;
       const supportsInside =
         localState.sandboxAvailable && agent.agentPlacement.includes("inside");
       const placement =
@@ -180,8 +184,11 @@ export function buildManagedAcpEntries(
   return entries;
 }
 
-function isAcpAdapterEntry(entry: CordisEntryLike): boolean {
-  if (entry.options?.disabled) return false;
+function isAcpAdapterEntry(
+  entry: CordisEntryLike,
+  includeDisabled = false,
+): boolean {
+  if (!includeDisabled && entry.options?.disabled) return false;
   return (
     entry.options?.name === ACP_ADAPTER_PACKAGE ||
     entry.options?.id === ACP_ADAPTER_NAMESPACE ||
@@ -189,12 +196,16 @@ function isAcpAdapterEntry(entry: CordisEntryLike): boolean {
   );
 }
 
-export function findAcpAdapterConfigEntry(ctx: DshPluginContext): CordisEntryLike | undefined {
+export function findAcpAdapterConfigEntry(
+  ctx: DshPluginContext,
+  options?: { includeDisabled?: boolean },
+): CordisEntryLike | undefined {
+  const includeDisabled = Boolean(options?.includeDisabled);
   const configEditor = readCtxService<DshConfigEditorService>(ctx, "configEditor");
   const fromConfigEditor = configEditor?.entries?.();
   if (fromConfigEditor) {
     for (const entry of fromConfigEditor) {
-      if (isAcpAdapterEntry(entry)) return entry;
+      if (isAcpAdapterEntry(entry, includeDisabled)) return entry;
     }
   }
   return undefined;
@@ -239,6 +250,8 @@ export function detectAcpAdapterInstalled(ctx: DshPluginContext): boolean {
   return false;
 }
 
+const LOCAL_MANAGED_ENTRY_RE = /^ar-local-[a-z0-9-]+$/;
+
 function mergeManagedAgents(
   existingAgentsRaw: unknown,
   entries: Record<string, AcpAdapterAgentEntry>,
@@ -254,10 +267,19 @@ function mergeManagedAgents(
   const nextAgents: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(existingAgents)) {
     const { command, args } = (value ?? {}) as Partial<AcpAdapterAgentEntry>;
-    const managed = key.startsWith(ACP_ENTRY_PREFIX) &&
+    const managedLocalEntry =
+      LOCAL_MANAGED_ENTRY_RE.test(key) &&
       typeof command === "string" &&
-      (previous[key]?.command === command || /(?:^|[\\/])agent-remote(?:\.exe)?$/i.test(command)) &&
-      Array.isArray(args) && (args[0] === "local" || args[0] === "connect");
+      Array.isArray(args) &&
+      args[0] === "local" &&
+      args.includes("--agent") &&
+      args.includes("--data-dir");
+    const managed =
+      managedLocalEntry ||
+      (key.startsWith(ACP_ENTRY_PREFIX) &&
+        typeof command === "string" &&
+        (previous[key]?.command === command || /(?:^|[\\/])agent-remote(?:\.exe)?$/i.test(command)) &&
+        Array.isArray(args) && (args[0] === "local" || args[0] === "connect"));
     if (!managed) {
       nextAgents[key] = value;
     }
@@ -716,18 +738,37 @@ export class AcpAdapterSynchronizer {
     const previous = this.currentEntries;
     this.currentEntries = { ...entries };
 
-    // 1. Primary path: hot-sync via ctx.configEditor.edit(acpEntry, ...)
+    // 1. Primary path: hot-sync via ctx.configEditor.edit(acpEntry, ...) (or editRow when disabled/inactive)
     const configEditor = readCtxService<DshConfigEditorService>(this.ctx, "configEditor");
     const settingsSvc = readCtxService<DshSettingsService>(this.ctx, "settings");
-    const acpEntry = findAcpAdapterConfigEntry(this.ctx);
-    if (acpEntry && typeof configEditor?.edit === "function") {
-      await configEditor.edit<Record<string, unknown>>(acpEntry, (current) => {
-        const base = current && typeof current === "object" ? { ...current } : {};
-        return {
-          ...base,
-          agents: mergeManagedAgents(base.agents, entries, previous),
-        };
-      });
+    const acpEntry = findAcpAdapterConfigEntry(this.ctx, { includeDisabled: true });
+    const applyAgentsUpdate = (current: Record<string, unknown>) => {
+      const base = current && typeof current === "object" ? { ...current } : {};
+      return {
+        ...base,
+        agents: mergeManagedAgents(base.agents, entries, previous),
+      };
+    };
+    if (
+      acpEntry &&
+      (typeof configEditor?.edit === "function" ||
+        typeof configEditor?.editRow === "function")
+    ) {
+      if (acpEntry.options?.disabled && typeof configEditor.editRow === "function") {
+        await configEditor.editRow<Record<string, unknown>>(acpEntry, applyAgentsUpdate);
+      } else if (typeof configEditor.edit === "function") {
+        try {
+          await configEditor.edit<Record<string, unknown>>(acpEntry, applyAgentsUpdate);
+        } catch (err) {
+          if (typeof configEditor.editRow === "function") {
+            await configEditor.editRow<Record<string, unknown>>(acpEntry, applyAgentsUpdate);
+          } else {
+            throw err;
+          }
+        }
+      } else if (typeof configEditor.editRow === "function") {
+        await configEditor.editRow<Record<string, unknown>>(acpEntry, applyAgentsUpdate);
+      }
       try {
         settingsSvc?.describe?.();
       } catch {
