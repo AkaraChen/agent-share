@@ -7,6 +7,7 @@ import {
   ACP_ADAPTER_NAMESPACE,
   ACP_ADAPTER_PACKAGE,
   AcpAdapterSynchronizer,
+  LocalServerManager,
   DEFAULT_LOCAL_SERVER_CONFIG,
   createAgentRemotePlugin,
   detectAcpAdapterInstalled,
@@ -113,6 +114,20 @@ afterEach(() => {
 });
 
 describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanup", () => {
+  it("shows DSH in the member permissions catalog for both sharing transports", async () => {
+    const dir = createTempDir("dsh-share-catalog-");
+    const bin = createFakeOarBinary(dir, { logFile: path.join(dir, "calls") });
+    for (const config of [{ enabled: true }, { remoteEnabled: true }]) {
+      const manager = new LocalServerManager({
+        dshHome: dir,
+        ensureBinary: async () => bin,
+        config,
+      });
+      await manager.probeLocalAgents();
+      expect(manager.getState().agents.map((a) => a.id)).toEqual(["dsh", "claude", "codex"]);
+    }
+  });
+
   it("never invokes probeLocalAgents on init(), ensureBinary(), or setSandboxFeatureEnabled(true) when default off, and supports nested probe output", async () => {
     const dir = createTempDir("dsh-no-silent-probe-");
     const logFile = path.join(dir, "invocations.log");

@@ -979,7 +979,7 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
     }
   });
 
-  it("auto-probes local agents (excluding dsh) when Share This Device is enabled even with exposeLocalRuntime=false", async () => {
+  it("probes agents for sharing without registering recursive local DSH entries", async () => {
     expect(fs.existsSync(COMPILED_BIN)).toBe(true);
 
     const dshHome = createTempDir("dsh-local-auto-probe-");
@@ -1021,7 +1021,7 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
       expect(snap.localServer.status).toBe("running");
       expect(snap.settings.localServer.exposeLocalRuntime).toBe(false);
       expect(probeCount).toBe(1);
-      expect(snap.localServer.agents.some((a) => a.id === "dsh")).toBe(false);
+      expect(snap.syncedEntryIds).not.toContain("ar-local-dsh");
     } finally {
       await plugin.dispose();
     }
@@ -1060,7 +1060,7 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
       const snap2 = await plugin2.init();
       expect(snap2.localServer.status).toBe("running");
       expect(initProbeCount).toBe(1);
-      expect(snap2.localServer.agents.some((a) => a.id === "dsh")).toBe(false);
+      expect(snap2.syncedEntryIds).not.toContain("ar-local-dsh");
     } finally {
       await plugin2.dispose();
     }

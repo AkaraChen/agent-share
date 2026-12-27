@@ -659,7 +659,8 @@ export class LocalServerManager {
       timeoutMs: 15_000,
     });
     const installedAgents: ProbedAgentInfo[] = (result.agents ?? [])
-      .filter((a) => a.installed !== false && a.id !== "dsh")
+      // DSH is a valid remote target. Members must be able to see and revoke it.
+      .filter((a) => a.installed !== false && (a.id !== "dsh" || sharingEnabled(this.config)))
       .map((a) => ({
         id: a.id,
         name: a.name,

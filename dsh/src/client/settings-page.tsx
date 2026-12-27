@@ -1902,6 +1902,8 @@ export function AgentRemoteSettingsPage({
   const packageCopied = copiedKey === "acp-package";
   const copyPackageLabel = packageCopied ? t.banner.copied : t.banner.copyPackage;
   const localCfg = settings.localServer;
+  // Never register DSH recursively in its own local model picker.
+  const localRuntimeAgents = localServer.agents.filter((agent) => agent.id !== "dsh");
   const canShare = !!(localCfg.remoteEnabled && snapshot.dshRemoteHost.registered && snapshot.dshRemoteHost.canInvite);
   const sharedMembers = snapshot.sharedMembers ?? [];
   const isBinaryDownloading =
@@ -2776,11 +2778,11 @@ export function AgentRemoteSettingsPage({
                   </div>
                 )}
                 <div className="ar-local-agent-list" data-testid="local-agent-badges">
-                  {localServer.agents.length > 0 ? (
-                    localServer.agents.map((agent) => {
+                  {localRuntimeAgents.length > 0 ? (
+                    localRuntimeAgents.map((agent) => {
                       const enabledIds =
                         localCfg.enabledLocalAgents ??
-                        localServer.agents.map((a) => a.id);
+                        localRuntimeAgents.map((a) => a.id);
                       const checked = enabledIds.includes(agent.id);
                       return (
                         <div
