@@ -242,23 +242,23 @@ export async function validateLocalServerConfig(
 
   if (!isValidPortNumber(config.sshPort)) {
     throw new Error(
-      `SSH 端口必须为 ${MIN_LOCAL_PORT}–${MAX_LOCAL_PORT} 之间的整数`,
+      `连接端口必须为 ${MIN_LOCAL_PORT}–${MAX_LOCAL_PORT} 之间的整数`,
     );
   }
 
   if (!isValidPortNumber(config.webPort)) {
     throw new Error(
-      `Web 端口必须为 ${MIN_LOCAL_PORT}–${MAX_LOCAL_PORT} 之间的整数`,
+      `本地控制端口必须为 ${MIN_LOCAL_PORT}–${MAX_LOCAL_PORT} 之间的整数`,
     );
   }
 
   if (config.sshPort === config.webPort) {
-    throw new Error(`SSH 端口与 Web 端口不能相同 (${config.sshPort})`);
+    throw new Error(`连接端口与本地控制端口不能相同 (${config.sshPort})`);
   }
 
   if (isUnsafePort(config.webPort)) {
     throw new Error(
-      `Web 端口 ${config.webPort} 为浏览器禁用不安全端口 (ERR_UNSAFE_PORT)，请更换其他端口`,
+      `本地控制端口 ${config.webPort} 为浏览器禁用不安全端口 (ERR_UNSAFE_PORT)，请更换其他端口`,
     );
   }
 
@@ -291,7 +291,7 @@ export async function validateLocalServerConfig(
     );
     if (!sshAvailable) {
       throw new Error(
-        `SSH 端口 ${config.sshPort} 在 ${baseIp} 上已被占用 (EADDRINUSE)`,
+        `连接端口 ${config.sshPort} 在 ${baseIp} 上已被占用 (EADDRINUSE)`,
       );
     }
 
@@ -302,7 +302,7 @@ export async function validateLocalServerConfig(
     );
     if (!webAvailable) {
       throw new Error(
-        `Web 端口 ${config.webPort} 在 127.0.0.1 上已被占用 (EADDRINUSE)`,
+        `本地控制端口 ${config.webPort} 在 127.0.0.1 上已被占用 (EADDRINUSE)`,
       );
     }
   }

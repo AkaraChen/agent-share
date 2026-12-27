@@ -1471,7 +1471,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
 
       const deviceRow = local.querySelector('[data-testid="shared-member-row-dsh-test-device"]')!;
       expect(local.querySelectorAll(".ar-access-list > .ar-access-row")).toHaveLength(2);
-      expect(local.querySelector(".ar-access-row .ar-transport-tag")?.textContent).toBe("Direct SSH");
+      expect(local.querySelector(".ar-access-row .ar-transport-tag")?.textContent).toBe("Direct IP");
       expect(deviceRow.querySelector('.ar-access-actions [data-testid="member-edit-dsh-test-device"]')).toBeTruthy();
       expect(deviceRow.querySelector("strong")?.textContent).toBe("Office Mac");
       expect(deviceRow.querySelector("strong")?.title).toBe("DSH abcdef123456");
@@ -1729,7 +1729,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(paired.querySelector('.ar-access-name strong + .ar-transport-tag [data-tone="info"]')).toBeTruthy();
       expect(paired.querySelector('.ar-access-name > [data-dsh-primitive="StateDot"]')).toBeTruthy();
       expect(remoteRow.querySelector(".ar-access-name .ar-agent-tags")?.textContent).toContain("Claude Code");
-      expect(remoteRow.querySelector(".ar-access-name strong + .ar-transport-tag")?.textContent).toBe("Direct SSH");
+      expect(remoteRow.querySelector(".ar-access-name strong + .ar-transport-tag")?.textContent).toBe("Direct IP");
       expect(remoteRow.querySelector(".ar-access-actions")?.contains(probeBtn)).toBe(true);
       expect(pairedSwitch.disabled).toBe(false);
       expect(localSettingsBtn.disabled).toBe(false);
@@ -2315,7 +2315,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     // The runtime remains accessible when no custom path is set
     expect(container!.querySelector('[data-testid="binary-footer-section"]')).toBeTruthy();
     // The remote empty state explains both available transports.
-    expect(container!.querySelector('[data-testid="remote-servers-empty"]')?.textContent).toContain("SSH");
+    expect(container!.querySelector('[data-testid="remote-servers-empty"]')?.textContent).toContain("IP 直连");
     expect(container!.querySelector('[data-testid="local-agent-badges"]')).toBeNull();
 
     // First-enable modal in zh locale shows Chinese title/button & strict NIC order with semantic prefixes
@@ -2328,7 +2328,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     const zhModal = container!.querySelector(
       '[data-testid="local-sharing-section"] .ar-inline-editor',
     ) as HTMLElement;
-    expect(zhModal?.getAttribute("aria-label")).toBe("开启 SSH 直连");
+    expect(zhModal?.getAttribute("aria-label")).toBe("开启 IP 直连");
     expect(
       container!.querySelector('[data-testid="local-apply-ports-btn"]')?.textContent,
     ).toBe("开启");
