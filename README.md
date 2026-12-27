@@ -6,9 +6,7 @@
   <a href="https://github.com/AkaraChen/agent-share/blob/main/package.json"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License: MIT"></a>
 </p>
 
-你订了 Claude Code、Codex 之类的 Agent，但额度经常用不完？朋友想用又不想自己订？
-
-**Agent Share** 是一个 DeepSeek Harness（DSH）插件，让你把电脑上已经登录好的 Agent 借给朋友，或者在自己的另一台设备上继续用。
+**Agent Share** 是一个 DeepSeek Harness（DSH）插件，让你把自己的 Claude Code、Codex 等 Agent 安全地借给朋友用：不交出账号，也不用折腾网络。
 
 - **不用交出账号**：Agent 一直在你的电脑上运行，朋友拿不到你的 Token、Cookie 或 API Key，也不会触发异地登录风控。
 - **朋友的代码留在朋友那里**：Agent 读写的是朋友自己项目里的文件，执行的是朋友电脑上的命令，并且遵循朋友当前会话的权限设置。
