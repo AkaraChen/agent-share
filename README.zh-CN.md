@@ -27,6 +27,8 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
 安装后重载 DSH，打开 **设置 → 插件 → Agent Share**。
 
+<p><img src="assets/guide/zh-01-install.png" alt="打开插件，添加 dsh-agent-share，然后打开 Agent Share 设置" width="100%"></p>
+
 > 需要 DSH ≥ 0.3.0-rc.1。不想自己处理版本和依赖的话，可以把这句话发给你的 DSH：
 >
 > `帮我安装并配置 dsh-agent-share 插件，说明见 https://github.com/AkaraChen/agent-share/tree/main/dsh`
@@ -43,14 +45,27 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 **IP 直连**
 
 1. 在 **本地共享** 中打开 **IP 直连**，选择朋友能访问到的网卡（有 Tailscale 时优先选它）。
+
+   <p><img src="assets/guide/zh-02-direct-enable.png" alt="打开 IP 直连，选择可达网卡（优先 Tailscale），点击开启" width="500"></p>
+
 2. 展开 **共享成员 → 添加成员**，勾选允许朋友使用的 Agent，保存。
+
+   <p><img src="assets/guide/zh-03-direct-member.png" alt="点击添加成员，勾选允许朋友使用的 Agent 并保存" width="600"></p>
+
 3. 点击 **复制连接串**，私下发给朋友。连接串里可能带有密码，不要公开发布。
+
+   <p><img src="assets/guide/zh-04-direct-copy.png" alt="在共享成员行点击复制连接串" width="500"></p>
 
 **DS Harness Remote**
 
 1. 双方都登录同一台 Remote Server。
 2. 在 **本地共享** 中打开 **DS Harness Remote**，点击该行的 **插件设置**，在 **第三方插件授权** 里允许 `dsh-agent-share` 的 `sshDevice` 流。
+
+   <p><img src="assets/guide/zh-05-remote-enable.png" alt="打开 DS Harness Remote，点击插件设置并授权 sshDevice 流" width="500"></p>
+
 3. 进入 **共享成员 → 添加成员 → DS Harness Remote**，点击 **生成邀请码**，私下发给朋友。邀请码只能使用一次。
+
+   <p><img src="assets/guide/zh-06-remote-invite.png" alt="选择 DS Harness Remote 并生成一次性邀请码" width="680"></p>
 
 想收回权限时，删除对应的共享成员即可；通过 Remote 发出的授权，请到 Server 的 **账号安全** 页面撤销。
 
@@ -59,10 +74,20 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 1. 在 **远程接入** 中点击 **添加连接**。
 2. 按朋友给你的东西填写：
    - 收到的是 `agent-remote://` 连接串：选择 **IP 直连**，粘贴进去。
+
+      <p><img src="assets/guide/zh-07-borrow-direct.png" alt="点击添加连接，选择 IP 直连并粘贴 agent-remote:// 连接串后保存" width="500"></p>
+
    - 收到的是邀请码：选择 **DS Harness Remote → 使用邀请码**，点击 **接受邀请**，再在 **共享给我的设备** 中选中朋友的设备。
+
+      <p><img src="assets/guide/zh-08-borrow-remote.png" alt="粘贴并接受一次性邀请码，再在共享给我的设备中选中朋友设备并保存" width="570"></p>
+
 3. 保存并启用，核对一下主机指纹是否和朋友那边一致。
 
+   <p><img src="assets/guide/zh-09-connected-acp.png" alt="启用连接并可在编辑中核对主机指纹，并在组件管理复制 ACP 适配器包名" width="570"></p>
+
 连上之后，就能在会话里使用朋友的 Agent 了。如果想在**主会话**的模型选择器里直接切换到它（包括选模型、调思考强度），需要再装一个 ACP 适配器：在 **组件管理** 中复制适配器的包名，安装后重载 DSH。
+
+<p><img src="assets/guide/zh-10-main-session.png" alt="在 DSH 主会话模型选择器切换共享 Agent，并选择模型、思考强度与本机工作目录" width="720"></p>
 
 > 用自己的另一台设备？方法一样。用 DS Harness Remote 时不需要邀请码，直接在 **我的设备** 里选择即可。
 

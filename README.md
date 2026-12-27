@@ -27,6 +27,8 @@ dsh plugin --profile web add dsh-agent-share       # Web
 
 Reload DSH, then open **Settings → Plugins → Agent Share**.
 
+<p><img src="assets/guide/en-01-install.png" alt="Open Plugins, add dsh-agent-share, and open Agent Share settings" width="100%"></p>
+
 > Requires DSH ≥ 0.3.0-rc.1. If you'd rather not deal with versions and dependencies yourself, just tell your DSH:
 >
 > `Install and configure the dsh-agent-share plugin. Instructions: https://github.com/AkaraChen/agent-share/tree/main/dsh`
@@ -43,14 +45,27 @@ First, agree with your friend on how to connect:
 **Direct IP**
 
 1. Under **Share Local Agents**, turn on **Direct IP** and pick a network interface your friend can reach (prefer Tailscale if you have it).
+
+   <p><img src="assets/guide/en-02-direct-enable.png" alt="Turn on Direct IP, pick a reachable interface such as Tailscale, and click Enable" width="500"></p>
+
 2. Expand **Shared Members → Add Member**, select the agents your friend may use, and save.
+
+   <p><img src="assets/guide/en-03-direct-member.png" alt="Add a shared member, select allowed agents, and save" width="600"></p>
+
 3. Click **Copy Share Link** and send it to your friend privately. The link may contain a password, so don't post it publicly.
+
+   <p><img src="assets/guide/en-04-direct-copy.png" alt="Click Copy Share Link on the shared member row" width="500"></p>
 
 **DS Harness Remote**
 
 1. Both of you sign in to the same Remote Server.
 2. Under **Share Local Agents**, turn on **DS Harness Remote**, click **Plugin settings** on that row, and in the third-party plugin authorization section allow the `sshDevice` stream for `dsh-agent-share`.
+
+   <p><img src="assets/guide/en-05-remote-enable.png" alt="Turn on DS Harness Remote, open Plugin settings, and allow the sshDevice stream" width="500"></p>
+
 3. Go to **Shared Members → Add Member → DS Harness Remote**, click **Generate invitation code**, and send it to your friend privately. Each code works only once.
+
+   <p><img src="assets/guide/en-06-remote-invite.png" alt="Choose DS Harness Remote and generate a one-time invitation code" width="680"></p>
 
 To revoke access, delete the corresponding shared member. Access granted through Remote must be revoked on the Server's account security page.
 
@@ -59,10 +74,20 @@ To revoke access, delete the corresponding shared member. Access granted through
 1. Under **Remote Agents**, click **Add Connection**.
 2. Fill it in based on what your friend sent you:
    - An `agent-remote://` link: choose **Direct IP** and paste it in.
+
+      <p><img src="assets/guide/en-07-borrow-direct.png" alt="Click Add Connection, choose Direct IP, paste the agent-remote:// link, and save" width="500"></p>
+
    - An invitation code: choose **DS Harness Remote → Use invitation code**, click **Accept invite**, then select your friend's device under **Shared with me**.
+
+      <p><img src="assets/guide/en-08-borrow-remote.png" alt="Paste and accept the invitation code, then select your friend's device under Shared with me and save" width="570"></p>
+
 3. Save and enable the connection, and check that the host fingerprint matches what your friend sees.
 
+   <p><img src="assets/guide/en-09-connected-acp.png" alt="Verify the enabled connection and copy the ACP adapter package name from Components" width="570"></p>
+
 Once connected, you can use your friend's agent in your sessions. To switch to it directly from the model selector in the **main session** (including picking a model and adjusting thinking effort), you also need an ACP adapter: copy the adapter's package name from **Components**, install it, and reload DSH.
+
+<p><img src="assets/guide/en-10-main-session.png" alt="Pick a shared agent from the DSH main session model selector and choose model, thinking effort, and local workspace" width="720"></p>
 
 > Using your own second device? It works the same way. With DS Harness Remote, you don't need an invitation code; just pick the device under **My devices**.
 
