@@ -279,10 +279,24 @@ function readPluginSettingsFile(
     localServer.configured = true;
   }
 
+  const diskLegacyVersion =
+    fallback?.binaryVersion === undefined &&
+    (fromDisk?.binaryVersion === "latest" ||
+      fromDisk?.binaryVersion === "0.1.0" ||
+      fromDisk?.binaryVersion === "0.1.1");
+  const diskLegacyReleaseUrl =
+    fallback?.releaseBaseUrl === undefined &&
+    typeof fromDisk?.releaseBaseUrl === "string" &&
+    fromDisk.releaseBaseUrl.includes("github.com/AkaraChen/agent-remote/");
+
   return {
     ...(merged.binaryPath ? { binaryPath: merged.binaryPath } : {}),
-    binaryVersion: merged.binaryVersion ?? DEFAULT_BINARY_VERSION,
-    releaseBaseUrl: merged.releaseBaseUrl ?? DEFAULT_RELEASE_BASE_URL,
+    binaryVersion: diskLegacyVersion
+      ? DEFAULT_BINARY_VERSION
+      : (merged.binaryVersion ?? DEFAULT_BINARY_VERSION),
+    releaseBaseUrl: diskLegacyReleaseUrl
+      ? DEFAULT_RELEASE_BASE_URL
+      : (merged.releaseBaseUrl ?? DEFAULT_RELEASE_BASE_URL),
     sandboxFeatureEnabled: merged.sandboxFeatureEnabled ?? false,
     localServer,
     remoteServers: (merged.remoteServers ?? []).map(sanitizeCardForStorage),

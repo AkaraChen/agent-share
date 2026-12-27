@@ -659,4 +659,4 @@ export const ACP_ENTRY_PREFIX = "ar-";
 export const ACP_AGENT_ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 export const DEFAULT_RELEASE_BASE_URL =
   "https://github.com/AkaraChen/agent-share/releases/latest/download";
-export const DEFAULT_BINARY_VERSION = "latest";
+export const DEFAULT_BINARY_VERSION = "0.2.0";

@@ -10,7 +10,7 @@ import mxcMacExecArm64 from "../../node_modules/@microsoft/mxc-sdk/bin/arm64/mxc
 import mxcFfiWinX64 from "../../node_modules/@microsoft/mxc-sdk/bin/x64/mxc_ffi.dll" with { type: "file" };
 import mxcWxcExecX64 from "../../node_modules/@microsoft/mxc-sdk/bin/x64/wxc-exec.exe" with { type: "file" };
 
-const NATIVE_ASSET_VERSION = "0.1.0-mxc1.3.0";
+const NATIVE_ASSET_VERSION = "0.2.0-mxc1.3.0";
 
 async function resolveEmbeddedKoffiAddon(): Promise<{ triplet: string; source: string } | null> {
   if (process.platform === "linux" && process.arch === "x64") {
