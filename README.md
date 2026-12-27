@@ -9,7 +9,7 @@
 
 **Agent Share** 是面向 **DeepSeek Harness (DSH)** 的开源 Agent 共享工具——在 DeepSeek Harness 中[安装 `dsh-agent-share`](#安装)，就能把本机的 Claude Code、Codex、Antigravity、Grok Build、Kimi Code、Qwen Code、Pi、OpenCode 等借给朋友，或在自己的另一台设备上使用。
 
-Agent 继续在你的电脑上运行。朋友在自己的项目里[接入共享的 Agent](#快速开始)，用原生菜单切换模型和思考强度。
+Agent 继续在你的电脑上运行，这样你就不用担心账号被风控，你的朋友通过 Agent Share 直接链接，无需跟朋友共享你的账号或 API Key。
 
 ## 安装
 
