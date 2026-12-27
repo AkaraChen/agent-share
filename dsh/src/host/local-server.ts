@@ -144,6 +144,7 @@ export class LocalServerManager {
   private controlToken: string | null = null;
   private adminPassword: string | null = null;
   private stopping = false;
+  private probeEpoch = 0;
   private sandboxProbed = false;
   private probeCapsInFlight: Promise<SandboxCapabilitiesSummary> | null = null;
   private sandboxCapabilities: SandboxCapabilitiesSummary = {
@@ -285,6 +286,7 @@ export class LocalServerManager {
   }
 
   clearProbedAgents(): void {
+    this.probeEpoch += 1;
     if (this.state.agents.length > 0) {
       this.updateState({ agents: [] });
     }
@@ -651,6 +653,7 @@ export class LocalServerManager {
   async probeLocalAgents(
     binaryPathOverride?: string,
   ): Promise<LocalAgentsProbeOutput> {
+    const epoch = this.probeEpoch;
     const binaryPath = binaryPathOverride ?? (await this.ensureBinary());
     const result = await execBinaryJson<LocalAgentsProbeOutput>(binaryPath, ["agents", "--json"], {
       timeoutMs: 15_000,
@@ -674,12 +677,19 @@ export class LocalServerManager {
     this.sandboxCapabilities = sandboxCaps;
     this.sandboxProbed = true;
     const sandboxAvailable = sandboxCaps.canEnforceNoneNetwork;
-    this.updateState({
-      agents: installedAgents,
-      sandboxAvailable,
-    });
+    if (this.probeEpoch === epoch) {
+      this.updateState({
+        agents: installedAgents,
+        sandboxAvailable,
+      });
+      return {
+        agents: installedAgents,
+        sandbox: sandboxCaps,
+      };
+    }
+    this.updateState({ sandboxAvailable });
     return {
-      agents: installedAgents,
+      agents: [],
       sandbox: sandboxCaps,
     };
   }

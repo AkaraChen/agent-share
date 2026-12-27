@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +10,7 @@ import {
   DEFAULT_LOCAL_SERVER_CONFIG,
   createAgentRemotePlugin,
   detectAcpAdapterInstalled,
+  mapPlatformAssetName,
   type CordisEntryLike,
   type DshPluginContext,
   type ProbedAgentInfo,
@@ -430,5 +432,153 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
       >,
     ).sort();
     expect(remainingKeys).toEqual(["ar-local-user-custom", "manual-agent"]);
+  });
+
+  it("awaits binary download + delayed probe on first-time [Scan Local Agents] without returning empty agents", async () => {
+    const dir = createTempDir("dsh-first-scan-download-");
+    const fakeBinContent = Buffer.from(
+      `#!/bin/sh
+if [ "$1" = "agents" ]; then
+  sleep 0.15
+  printf '%s\\n' '{"agents":[{"id":"claude","name":"Claude Code","installed":true,"via":"executable","version":"2.1.0","agentPlacement":["inside","outside"]},{"id":"codex","name":"Codex","installed":true,"via":"executable","version":"1.4.0","agentPlacement":["outside"]}],"sandbox":{"canEnforceNoneNetwork":true,"backends":[{"backend":"bubblewrap"}]}}'
+  exit 0
+fi
+exit 0
+`,
+    );
+    const fakeBinHash = createHash("sha256").update(fakeBinContent).digest("hex");
+    const assetName = mapPlatformAssetName(process.platform, process.arch);
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.endsWith("/SHA256SUMS")) {
+        return new Response(`${fakeBinHash}  ${assetName}\n`, { status: 200 });
+      }
+      if (url.endsWith(`/${assetName}`)) {
+        return new Response(fakeBinContent, {
+          status: 200,
+          headers: { "content-length": String(fakeBinContent.byteLength) },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    const plugin = await createAgentRemotePlugin(
+      { dshHomePath: () => dir },
+      {
+        dshHome: dir,
+        env: {},
+        fetchImpl: mockFetch,
+        dshRuntimeVersion: null,
+        detectNetworkInterfacesFn: async () => [],
+      },
+    );
+
+    try {
+      const initSnap = await plugin.init();
+      expect(initSnap.binary.state).toBe("idle");
+      expect(initSnap.localServer.agents).toEqual([]);
+
+      // First-time [Scan Local Agents] with no binary yet -> awaits download + probe
+      const scannedSnap = await plugin.rpc.updateLocalServer({
+        exposeLocalRuntime: true,
+        enabledLocalAgents: [],
+      });
+      expect(scannedSnap.binary.state).toBe("ready");
+      expect(scannedSnap.settings.localServer.exposeLocalRuntime).toBe(true);
+      expect(scannedSnap.settings.localServer.enabledLocalAgents).toEqual([]);
+      expect(scannedSnap.localServer.agents.map((a) => a.id)).toEqual([
+        "claude",
+        "codex",
+      ]);
+      expect(scannedSnap.syncedEntryIds).toEqual([]);
+    } finally {
+      await plugin.dispose();
+    }
+  });
+
+  it("prevents an in-flight probeLocalAgents() from writing stale agents back after master disable / clearProbedAgents()", async () => {
+    const dir = createTempDir("dsh-inflight-probe-race-");
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const startedFile = path.join(dir, "probe-started");
+    const releaseFile = path.join(dir, "probe-release");
+    const binPath = path.join(binDir, "agent-remote");
+
+    fs.writeFileSync(
+      binPath,
+      `#!/bin/sh
+if [ "$1" = "agents" ]; then
+  touch ${JSON.stringify(startedFile)}
+  while [ ! -f ${JSON.stringify(releaseFile)} ]; do
+    sleep 0.02
+  done
+  printf '%s\\n' '{"agents":[{"id":"claude","name":"Claude Code","installed":true,"via":"executable","version":"2.1.0","agentPlacement":["outside"]}],"sandbox":{"canEnforceNoneNetwork":true,"backends":[{"backend":"bubblewrap"}]}}'
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const plugin = await createAgentRemotePlugin(
+      { dshHomePath: () => dir },
+      {
+        dshHome: dir,
+        env: {},
+        dshRuntimeVersion: null,
+        detectNetworkInterfacesFn: async () => [],
+        initialConfig: {
+          binaryPath: binPath,
+          localServer: {
+            ...DEFAULT_LOCAL_SERVER_CONFIG,
+            enabled: false,
+            exposeLocalRuntime: false,
+          },
+        },
+      },
+    );
+
+    try {
+      await plugin.init();
+      // Start an in-flight scan while state.agents is still []
+      const scanPromise = plugin.rpc.updateLocalServer({
+        exposeLocalRuntime: true,
+        enabledLocalAgents: [],
+      });
+
+      // Wait until the probe subprocess has actually started
+      for (let i = 0; i < 100 && !fs.existsSync(startedFile); i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(fs.existsSync(startedFile)).toBe(true);
+
+      // User turns OFF master switch while probe is still in flight
+      const offSnap = await plugin.rpc.updateLocalServer({
+        exposeLocalRuntime: false,
+        enabledLocalAgents: [],
+      });
+      expect(offSnap.localServer.agents).toEqual([]);
+
+      // Release the in-flight probe subprocess and await its completion
+      fs.writeFileSync(releaseFile, "go");
+      await scanPromise;
+
+      // In-flight probe must NOT write stale agents back into state.agents
+      const finalSnap = await plugin.rpc.getState();
+      expect(finalSnap.settings.localServer.exposeLocalRuntime).toBe(false);
+      expect(finalSnap.localServer.agents).toEqual([]);
+      expect(plugin.localServerManager.hasProbedSandboxCapabilities()).toBe(true);
+    } finally {
+      if (!fs.existsSync(releaseFile)) {
+        fs.writeFileSync(releaseFile, "cleanup");
+      }
+      await plugin.dispose();
+    }
   });
 });

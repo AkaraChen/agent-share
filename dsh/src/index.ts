@@ -615,7 +615,14 @@ export async function createAgentRemotePlugin(
         !sharingEnabled(localServerManager.getConfig()) &&
         !binaryManager.resolveExistingBinaryPath()
       ) {
-        triggerBackgroundBinaryEnsure();
+        if (Array.isArray(patch.enabledLocalAgents)) {
+          const binPath = await binaryManager.ensureBinary();
+          if (localServerManager.getConfig().exposeLocalRuntime) {
+            await localServerManager.probeLocalAgents(binPath);
+          }
+        } else {
+          triggerBackgroundBinaryEnsure();
+        }
       }
       await refreshSharedMembers();
       await syncAcp();

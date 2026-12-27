@@ -4177,4 +4177,214 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
     expect(section().querySelector('[data-testid="local-agent-badges"]')).toBeNull();
     expect(section().querySelector('[data-testid="local-scan-agents-btn"]')).toBeTruthy();
   });
+
+  it("keeps polling during first-time no-binary scan without getting stuck on empty agents, and renders legacy undefined enabledLocalAgents as ON with per-agent toggle off", async () => {
+    const { AgentRemoteSettingsPage } = await import(
+      "../src/client/settings-page.tsx"
+    );
+    const { ACP_ADAPTER_PACKAGE, DEFAULT_LOCAL_SERVER_CONFIG } = await import(
+      "../src/shared/types.ts"
+    );
+    const { createRoot } = await import("react-dom/client");
+
+    const probedAgents = [
+      {
+        id: "claude",
+        name: "Claude Code",
+        via: "executable" as const,
+        version: "2.1.0",
+        agentPlacement: ["inside" as const, "outside" as const],
+      },
+      {
+        id: "codex",
+        name: "Codex",
+        via: "executable" as const,
+        version: "1.4.0",
+        agentPlacement: ["outside" as const],
+      },
+    ];
+
+    // Part A: First-time no-binary scan -> poll tick sees binary=ready & agents=[],
+    // then updateLocalServer resolves with populated agents; UI must show all agents.
+    let binaryState: PluginStateSnapshot["binary"]["state"] = "idle";
+    let localCfg: import("../src/shared/types.ts").LocalServerConfig = {
+      ...DEFAULT_LOCAL_SERVER_CONFIG,
+      enabled: false,
+      exposeLocalRuntime: false,
+    };
+    let agentsState: typeof probedAgents = [];
+    let pollCalls = 0;
+    let resolveScan!: (snap: PluginStateSnapshot) => void;
+
+    const buildSnap = (): PluginStateSnapshot => ({
+      hostname: "dev-box",
+      settings: {
+        sandboxFeatureEnabled: false,
+        localServer: { ...localCfg },
+        remoteServers: [],
+      },
+      binary: {
+        state: binaryState,
+        binaryPath: binaryState === "ready" ? "/usr/local/bin/agent-remote" : null,
+        version: "latest",
+        source: binaryState === "ready" ? "download" : null,
+        downloadedBytes: binaryState === "ready" ? 100 : 50,
+        totalBytes: 100,
+        percent: binaryState === "ready" ? 100 : 50,
+        error: null,
+      },
+      localServer: {
+        status: "stopped",
+        pid: null,
+        webUrl: null,
+        sshAddress: null,
+        sshFingerprint: null,
+        initialAdminPassword: null,
+        error: null,
+        agents: [...agentsState],
+        sandboxAvailable: true,
+      },
+      acpAdapterInstalled: true,
+      acpAdapterRecommendedSpec: ACP_ADAPTER_PACKAGE,
+      syncedEntryIds: [],
+      dshRemoteHost: { installed: false, registered: false },
+      dshRemoteClient: { available: false },
+      networkInterfaces: [],
+      sandboxCapabilities: { canEnforceNoneNetwork: true },
+      sharedMembers: [],
+    });
+
+    const mockApiA = {
+      async getState() {
+        pollCalls += 1;
+        // On poll tick during download+probe window, binary flips ready BEFORE agents arrive
+        if (pollCalls >= 2) {
+          binaryState = "ready";
+        }
+        return buildSnap();
+      },
+      updateLocalServer(patch: Partial<import("../src/shared/types.ts").LocalServerConfig>) {
+        binaryState = "downloading";
+        localCfg = { ...localCfg, ...patch };
+        return new Promise<PluginStateSnapshot>((resolve) => {
+          resolveScan = resolve;
+        });
+      },
+      async listDshRemoteDevices() {
+        return [];
+      },
+    } as unknown as AgentRemoteRpcApi;
+
+    root = createRoot(container!);
+    await act(async () => {
+      root!.render(
+        React.createElement(AgentRemoteSettingsPage, {
+          api: mockApiA,
+          locale: "zh",
+        }),
+      );
+    });
+
+    const scanBtn = container!.querySelector(
+      '[data-testid="local-scan-agents-btn"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      scanBtn.click();
+    });
+
+    // Let 400ms poll tick observe binary=ready with empty agents while scan RPC is still in-flight
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 480));
+    });
+    expect(pollCalls).toBeGreaterThanOrEqual(2);
+
+    // Now the scan RPC completes with populated agents
+    await act(async () => {
+      binaryState = "ready";
+      agentsState = [...probedAgents];
+      resolveScan(buildSnap());
+    });
+
+    expect(
+      container!.querySelector('[data-testid="local-agent-toggle-claude"] [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("false");
+    expect(
+      container!.querySelector('[data-testid="local-agent-toggle-codex"] [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("false");
+
+    // Part B: Legacy config (exposeLocalRuntime: true, enabledLocalAgents: undefined)
+    // shows all probed agents as ON and supports toggling one off.
+    let legacyCfg: import("../src/shared/types.ts").LocalServerConfig = {
+      ...DEFAULT_LOCAL_SERVER_CONFIG,
+      enabled: false,
+      exposeLocalRuntime: true,
+    };
+    const legacyUpdates: Array<Partial<import("../src/shared/types.ts").LocalServerConfig>> = [];
+    const buildLegacySnap = (): PluginStateSnapshot => ({
+      ...buildSnap(),
+      binary: { ...buildSnap().binary, state: "ready", binaryPath: "/usr/local/bin/agent-remote" },
+      settings: {
+        sandboxFeatureEnabled: false,
+        localServer: { ...legacyCfg },
+        remoteServers: [],
+      },
+      localServer: {
+        ...buildSnap().localServer,
+        agents: [...probedAgents],
+      },
+    });
+
+    const mockApiB = {
+      async getState() {
+        return buildLegacySnap();
+      },
+      async updateLocalServer(
+        patch: Partial<import("../src/shared/types.ts").LocalServerConfig>,
+      ) {
+        legacyUpdates.push(patch);
+        legacyCfg = { ...legacyCfg, ...patch };
+        return buildLegacySnap();
+      },
+      async listDshRemoteDevices() {
+        return [];
+      },
+    } as unknown as AgentRemoteRpcApi;
+
+    await act(async () => {
+      root!.render(
+        React.createElement(AgentRemoteSettingsPage, {
+          api: mockApiB,
+          locale: "zh",
+        }),
+      );
+    });
+
+    // Both switches must render as checked="true" for legacy undefined enabledLocalAgents
+    const legacyClaude = container!.querySelector(
+      '[data-testid="local-agent-toggle-claude"] [role="switch"]',
+    ) as HTMLButtonElement;
+    const legacyCodex = container!.querySelector(
+      '[data-testid="local-agent-toggle-codex"] [role="switch"]',
+    ) as HTMLButtonElement;
+    expect(legacyClaude.getAttribute("aria-checked")).toBe("true");
+    expect(legacyCodex.getAttribute("aria-checked")).toBe("true");
+
+    // Toggle claude OFF -> persists explicit enabledLocalAgents: ["codex"]
+    await act(async () => {
+      legacyClaude.click();
+    });
+    expect(legacyUpdates[0]).toEqual({ enabledLocalAgents: ["codex"] });
+    expect(
+      container!
+        .querySelector('[data-testid="local-agent-toggle-claude"] [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("false");
+    expect(
+      container!
+        .querySelector('[data-testid="local-agent-toggle-codex"] [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("true");
+  });
 });

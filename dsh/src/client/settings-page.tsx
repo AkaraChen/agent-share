@@ -2813,7 +2813,9 @@ export function AgentRemoteSettingsPage({
                 <div className="ar-local-agent-list" data-testid="local-agent-badges">
                   {localServer.agents.length > 0 ? (
                     localServer.agents.map((agent) => {
-                      const enabledIds = localCfg.enabledLocalAgents ?? [];
+                      const enabledIds =
+                        localCfg.enabledLocalAgents ??
+                        localServer.agents.map((a) => a.id);
                       const checked = enabledIds.includes(agent.id);
                       return (
                         <div
@@ -2863,14 +2865,18 @@ export function AgentRemoteSettingsPage({
                     size="sm"
                     data-testid="local-scan-agents-btn"
                     disabled={Boolean(pendingRows.runtime) || busy}
-                    onClick={() =>
+                    onClick={() => {
+                      const needsDownload = binary.state !== "ready";
+                      if (needsDownload) setManualDownloadActive(true);
                       void runRowAction("runtime", "probe", () =>
                         api.updateLocalServer({
                           exposeLocalRuntime: true,
                           enabledLocalAgents: [],
                         }),
-                      )
-                    }
+                      ).finally(() => {
+                        if (needsDownload) setManualDownloadActive(false);
+                      });
+                    }}
                   >
                     {pendingRows.runtime === "probe"
                       ? t.local.scanningAgents
