@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/hero-zh.png" alt="Agent Share — lend your idle agents to friends" width="100%"></p>
+<p align="center"><img src="assets/hero-en.png" alt="Agent Share — lend your idle agents to friends" width="100%"></p>
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-agent-share"><img src="https://img.shields.io/npm/v/dsh-agent-share?color=CB3837&amp;logo=npm" alt="npm"></a>
