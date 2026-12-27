@@ -16,8 +16,10 @@ export interface DatabaseContext {
 }
 
 export function openDatabase(dbPath: string): DatabaseContext {
-  if (dbPath !== ":memory:") {
-    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+  const parent = dirname(dbPath);
+  // Bun on Windows can return EEXIST for recursive mkdir(".") on a relative DB path.
+  if (dbPath !== ":memory:" && parent !== ".") {
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
   }
 
   const sqlite = new Database(dbPath, { create: true });
