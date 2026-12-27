@@ -66,50 +66,83 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
 ## 常见问题
 
-### 1. 朋友能看到我的账号或电脑上的文件吗？
+<details>
+<summary><b>1. 朋友能看到我的账号或电脑上的文件吗？</b></summary>
 
 看不到。账号凭据始终留在你的电脑上，朋友只能通过你允许的 Agent 对话。
 
-### 2. 朋友的代码会传到我电脑上吗？
+</details>
+
+<details>
+<summary><b>2. 朋友的代码会传到我电脑上吗？</b></summary>
 
 文件不会传过来，Agent 在朋友自己的项目里读写和执行命令。但为了完成任务，对话里涉及的代码片段和命令输出会经过你的电脑，并发送给对应的模型服务。请只和信任的人互相共享。
 
-### 3. 需要公网 IP 或路由器端口转发吗？
+</details>
+
+<details>
+<summary><b>3. 需要公网 IP 或路由器端口转发吗？</b></summary>
 
 不需要。同一局域网或 Tailscale 下用 IP 直连；跨网络用 DS Harness Remote。
 
-### 4. 朋友需要自己安装或登录 Agent 吗？
+</details>
+
+<details>
+<summary><b>4. 朋友需要自己安装或登录 Agent 吗？</b></summary>
 
 不需要。朋友只要装好 DSH 和 Agent Share 插件。Agent 用的是你电脑上已经安装、登录好的那份。
 
-### 5. 朋友用的额度算谁的？
+</details>
+
+<details>
+<summary><b>5. 朋友用的额度算谁的？</b></summary>
 
 算你的。朋友的每次对话都会消耗你账号的订阅额度或 API 用量，借出前请心里有数。
 
-### 6. 我的电脑需要一直开着吗？
+</details>
+
+<details>
+<summary><b>6. 我的电脑需要一直开着吗？</b></summary>
 
 需要。朋友使用期间，你的电脑要保持开机联网，DSH 要开着，本地共享也要保持开启。电脑一睡眠，朋友那边就会断开。
 
-### 7. 能只借出部分 Agent 吗？可以同时借给几个人吗？
+</details>
+
+<details>
+<summary><b>7. 能只借出部分 Agent 吗？可以同时借给几个人吗？</b></summary>
 
 都可以。每添加一个共享成员，都能单独勾选允许他使用的 Agent。想借给几个人，就添加几个成员。
 
-### 8. 怎么收回朋友的使用权？
+</details>
+
+<details>
+<summary><b>8. 怎么收回朋友的使用权？</b></summary>
 
 在 **共享成员** 中删除对应的成员；想立刻停止所有共享，直接关闭本地共享的开关。通过 DS Harness Remote 邀请码发出的授权，还要到 Server 的 **账号安全** 页面撤销。
 
-### 9. 朋友连不上怎么办？
+</details>
+
+<details>
+<summary><b>9. 朋友连不上怎么办？</b></summary>
 
 - **IP 直连**：确认你选的网卡地址朋友能访问到（比如双方都在同一个 Tailscale 网络里），并检查系统防火墙有没有拦截对应端口。
 - **DS Harness Remote**：确认双方登录的是同一台 Server，并且你已经在 **第三方插件授权** 中允许了 `dsh-agent-share` 的 `sshDevice` 流。
 
-### 10. 提示主机指纹不一致，怎么办？
+</details>
+
+<details>
+<summary><b>10. 提示主机指纹不一致，怎么办？</b></summary>
 
 先停下来，私下和朋友核对他设置页里显示的指纹。如果对不上，说明你连到的可能不是朋友的电脑，不要继续连接。如果朋友清空过插件数据或换了电脑，指纹本来就会变，确认后再接受。
 
-### 11. 模型选择器里找不到朋友的 Agent？
+</details>
+
+<details>
+<summary><b>11. 模型选择器里找不到朋友的 Agent？</b></summary>
 
 在主会话里使用远程 Agent，需要先安装 ACP 适配器：在 **组件管理** 中复制包名并安装，然后重载 DSH。
+
+</details>
 
 ## 相关项目
 
