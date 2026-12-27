@@ -121,6 +121,8 @@ function main(): void {
         "src/cli/index.ts",
         "--compile",
         "--minify",
+        // ssh2 checks channel.constructor.name === "Session" when an exec is denied.
+        "--keep-names",
         "--trim",
         "--external",
         "cpu-features",

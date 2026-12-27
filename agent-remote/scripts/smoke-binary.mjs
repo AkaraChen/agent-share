@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -61,7 +61,16 @@ try {
   assert.equal(remote.username, "admin");
   assert.match(remote.hostKeyFingerprint, /^SHA256:/);
   assert.ok(Array.isArray(remote.agents));
-  console.log("OK: probe, network interfaces, embedded web, SQLite, SSH login and catalog");
+  // A rejected exec must not take down the listener on session cleanup.
+  mkdirSync(join(cwd, "project"));
+  assert.throws(() => execFileSync(exe, ["connect", "--host", host, "--user", "admin",
+    "--cwd", join(cwd, "project"), "--agent", "smoke-unavailable", "--tools", "client"], {
+    cwd, env: { ...env, AGENT_REMOTE_PASSWORD: password }, input: "", timeout: 30000, stdio: "pipe",
+  }), /Unable to exec/);
+  const retry = JSON.parse(run("remote-agents", "--host", host, "--user", "admin",
+    "--password-stdin", "--fingerprint", remote.hostKeyFingerprint, "--json"));
+  assert.equal(retry.hostKeyFingerprint, remote.hostKeyFingerprint);
+  console.log("OK: probe, interfaces, web, SQLite, SSH catalog, rejected exec and reconnect");
 } finally {
   if (server?.exitCode === null && server.signalCode === null) {
     const exit = once(server, "exit");
