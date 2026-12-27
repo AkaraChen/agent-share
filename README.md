@@ -6,7 +6,7 @@
   <a href="https://github.com/AkaraChen/agent-share/blob/main/package.json"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License: MIT"></a>
 </p>
 
-<p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/whitepaper/README.md">Whitepaper</a></p>
 
 **Agent Share** is a DeepSeek Harness (DSH) plugin that lets you safely lend your Claude Code, Codex, and other agents to friends, without handing over your account or fiddling with networking.
 
@@ -15,6 +15,8 @@
 - **No public IP needed**: Connect directly over a LAN or Tailscale, or use DS Harness Remote across networks without opening any ports.
 
 Works with Claude Code, Codex, Antigravity, Grok Build, Kimi Code, Qwen Code, Pi, OpenCode, and more.
+
+> **Read the [Technical Whitepaper](docs/whitepaper/README.md)** — *Where the model reasons, where the agent runs, and where the task executes can be three different machines.* See how Agent Share decouples the agent runtime from your project workspace (so Codex on a Linux server can run `xcodebuild` on your Mac) and defines clear data and permission boundaries.
 
 ## Install
 

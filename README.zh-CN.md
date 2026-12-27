@@ -6,7 +6,7 @@
   <a href="https://github.com/AkaraChen/agent-share/blob/main/package.json"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License: MIT"></a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
+<p align="center"><a href="README.md">English</a> · <b>简体中文</b> · <a href="docs/whitepaper/README.md">技术白皮书</a></p>
 
 **Agent Share** 是一个 DeepSeek Harness（DSH）插件，让你把自己的 Claude Code、Codex 等 Agent 安全地借给朋友用：不交出账号，也不用折腾网络。
 
@@ -15,6 +15,8 @@
 - **不需要公网 IP**：同一局域网或 Tailscale 下可以直连；跨网络可以配合 DS Harness Remote，不用开放任何端口。
 
 支持 Claude Code、Codex、Antigravity、Grok Build、Kimi Code、Qwen Code、Pi、OpenCode 等。
+
+> **阅读[《Agent Share 技术白皮书》](docs/whitepaper/README.md)** — **模型在哪里推理、Agent 在哪里运行、任务在哪里执行，可以是三个不同的地方。** 了解三层解耦如何让 Linux 服务器上的 Codex 直接调用你 Mac 上的 `xcodebuild`，以及完整的数据与权限边界。
 
 ## 安装
 
