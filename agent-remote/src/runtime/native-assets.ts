@@ -1,14 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import mxcFfiLinuxX64 from "../../node_modules/@microsoft/mxc-sdk/bin/x64/libmxc_ffi.so" with { type: "file" };
-import mxcLxcExecX64 from "../../node_modules/@microsoft/mxc-sdk/bin/x64/lxc-exec" with { type: "file" };
-import mxcFfiLinuxArm64 from "../../node_modules/@microsoft/mxc-sdk/bin/arm64/libmxc_ffi.so" with { type: "file" };
-import mxcLxcExecArm64 from "../../node_modules/@microsoft/mxc-sdk/bin/arm64/lxc-exec" with { type: "file" };
-import mxcFfiDarwinArm64 from "../../node_modules/@microsoft/mxc-sdk/bin/arm64/libmxc_ffi.dylib" with { type: "file" };
-import mxcMacExecArm64 from "../../node_modules/@microsoft/mxc-sdk/bin/arm64/mxc-exec-mac" with { type: "file" };
-import mxcFfiWinX64 from "../../node_modules/@microsoft/mxc-sdk/bin/x64/mxc_ffi.dll" with { type: "file" };
-import mxcWxcExecX64 from "../../node_modules/@microsoft/mxc-sdk/bin/x64/wxc-exec.exe" with { type: "file" };
+import { embeddedMxc } from "./embedded-mxc.gen.ts";
 
 const NATIVE_ASSET_VERSION = "0.2.0-mxc1.3.0";
 
@@ -95,14 +88,6 @@ export interface ExtractedNativeAssets {
   binDir?: string;
 }
 
-interface EmbeddedMxcAssetSet {
-  sdkArch: "x64" | "arm64";
-  ffiFileName: string;
-  ffiSource: string;
-  execFileName: string;
-  execSource: string;
-}
-
 let cachedExtraction: ExtractedNativeAssets | null = null;
 let cachedRgPath: string | null = null;
 
@@ -126,49 +111,6 @@ export function getNativeCacheDir(version = NATIVE_ASSET_VERSION): string {
   const baseCache =
     xdgCache && path.isAbsolute(xdgCache) ? xdgCache : path.join(os.homedir(), ".cache");
   return path.join(baseCache, "agent-remote", `native-${version}`);
-}
-
-function getEmbeddedMxcAssets(
-  platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-): EmbeddedMxcAssetSet | null {
-  if (platform === "linux" && arch === "x64") {
-    return {
-      sdkArch: "x64",
-      ffiFileName: "libmxc_ffi.so",
-      ffiSource: mxcFfiLinuxX64,
-      execFileName: "lxc-exec",
-      execSource: mxcLxcExecX64,
-    };
-  }
-  if (platform === "linux" && arch === "arm64") {
-    return {
-      sdkArch: "arm64",
-      ffiFileName: "libmxc_ffi.so",
-      ffiSource: mxcFfiLinuxArm64,
-      execFileName: "lxc-exec",
-      execSource: mxcLxcExecArm64,
-    };
-  }
-  if (platform === "darwin" && arch === "arm64") {
-    return {
-      sdkArch: "arm64",
-      ffiFileName: "libmxc_ffi.dylib",
-      ffiSource: mxcFfiDarwinArm64,
-      execFileName: "mxc-exec-mac",
-      execSource: mxcMacExecArm64,
-    };
-  }
-  if (platform === "win32" && arch === "x64") {
-    return {
-      sdkArch: "x64",
-      ffiFileName: "mxc_ffi.dll",
-      ffiSource: mxcFfiWinX64,
-      execFileName: "wxc-exec.exe",
-      execSource: mxcWxcExecX64,
-    };
-  }
-  return null;
 }
 
 function extractFileIfNeeded(sourcePath: string, targetPath: string): void {
@@ -214,7 +156,7 @@ export function ensureNativeAssetsExtracted(options?: {
     return result;
   }
 
-  const assets = getEmbeddedMxcAssets();
+  const assets = embeddedMxc;
   if (!assets) {
     const result: ExtractedNativeAssets = { extracted: false, cacheDir };
     cachedExtraction = result;

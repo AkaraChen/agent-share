@@ -283,7 +283,8 @@ function readPluginSettingsFile(
     fallback?.binaryVersion === undefined &&
     (fromDisk?.binaryVersion === "latest" ||
       fromDisk?.binaryVersion === "0.1.0" ||
-      fromDisk?.binaryVersion === "0.1.1");
+      fromDisk?.binaryVersion === "0.1.1" ||
+      fromDisk?.binaryVersion === "0.2.0");
   const diskLegacyReleaseUrl =
     fallback?.releaseBaseUrl === undefined &&
     typeof fromDisk?.releaseBaseUrl === "string" &&
