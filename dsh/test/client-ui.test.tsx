@@ -339,6 +339,7 @@ function createMockDshPrimitives() {
     Switch,
     Input,
     SegmentedControl,
+    SegmentedTabs: undefined,
     Tag,
     Modal,
     StateDot,
@@ -1261,7 +1262,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(container!.querySelector('[data-testid="local-gateway-card"]')).toBeNull();
       expect(container!.querySelector('[data-testid="local-runtime-card"]')).toBeNull();
       expect(container!.querySelector('[data-testid="local-expose-runtime-section"]')).toBeTruthy();
-      expect(container!.querySelector('[data-testid="local-expose-switch"]')).toBeTruthy();
+      expect(container!.querySelector('[data-testid="local-scan-agents-btn"]')).toBeTruthy();
+      expect(container!.querySelector('[data-testid="local-expose-switch"]')).toBeNull();
       expect(container!.querySelector('[data-testid="remote-servers-empty"]')).toBeNull();
 
       const serversSection = container!.querySelector(
@@ -1288,10 +1290,11 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(components.querySelector('[data-testid="binary-footer-section"]')).toBeTruthy();
       const features = container!.querySelector('[data-testid="local-features-section"]')!;
       expect(features.querySelector("h2")?.textContent).toBe("Local Features");
-      expect(features.querySelector('[data-testid="local-expose-switch"]')).toBeTruthy();
+      expect(features.querySelector('[data-testid="local-scan-agents-btn"]')).toBeTruthy();
+      expect(features.querySelector('[data-testid="local-expose-switch"]')).toBeNull();
       expect(features.querySelector('[data-testid="sandbox-feature-switch"]')).toBeTruthy();
-      expect(features.querySelector('[data-testid="local-agent-badges"]')?.textContent).toContain("Claude Code");
-      expect(features.querySelector('[data-testid="local-refresh-agents-btn"]')).toBeTruthy();
+      expect(features.querySelector('[data-testid="local-agent-badges"]')).toBeNull();
+      expect(features.querySelector('[data-testid="local-refresh-agents-btn"]')).toBeNull();
       expect(local.hasAttribute("open")).toBe(true);
       expect(remote.hasAttribute("open")).toBe(true);
       expect(features.hasAttribute("open")).toBe(false);
@@ -3954,4 +3957,224 @@ it("restores the stock DSH picker only for synced ACP routes and releases it on 
   expect(release).toHaveBeenCalledTimes(1);
   dispose?.();
   expect(stop).toHaveBeenCalledTimes(1);
+});
+
+describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
+  it("defaults to [Scan Local Agents] without leaking badges, expands with all-off per-agent toggles, updates individual toggles, and collapses on master off in both layouts", async () => {
+    const { AgentRemoteSettingsPage } = await import(
+      "../src/client/settings-page.tsx"
+    );
+    const { ACP_ADAPTER_PACKAGE, DEFAULT_LOCAL_SERVER_CONFIG } = await import(
+      "../src/shared/types.ts"
+    );
+    const { createRoot } = await import("react-dom/client");
+
+    const probedAgents = [
+      {
+        id: "claude",
+        name: "Claude Code",
+        via: "executable" as const,
+        version: "2.1.0",
+        agentPlacement: ["inside" as const, "outside" as const],
+      },
+      {
+        id: "codex",
+        name: "Codex",
+        via: "executable" as const,
+        version: "1.4.0",
+        agentPlacement: ["inside" as const, "outside" as const],
+      },
+    ];
+
+    let localCfg: import("../src/shared/types.ts").LocalServerConfig = {
+      ...DEFAULT_LOCAL_SERVER_CONFIG,
+      enabled: false,
+      exposeLocalRuntime: false,
+    };
+    let agentsState = [...probedAgents];
+    const updateCalls: Array<Partial<import("../src/shared/types.ts").LocalServerConfig>> = [];
+
+    const buildSnap = (): PluginStateSnapshot => ({
+      hostname: "dev-box",
+      settings: {
+        sandboxFeatureEnabled: false,
+        localServer: { ...localCfg },
+        remoteServers: [],
+      },
+      binary: {
+        state: "ready",
+        binaryPath: "/usr/local/bin/agent-remote",
+        version: "latest",
+        source: "cache",
+        downloadedBytes: 0,
+        totalBytes: null,
+        percent: 100,
+        error: null,
+      },
+      localServer: {
+        status: "stopped",
+        pid: null,
+        webUrl: null,
+        sshAddress: null,
+        sshFingerprint: null,
+        initialAdminPassword: null,
+        error: null,
+        agents: [...agentsState],
+        sandboxAvailable: true,
+      },
+      acpAdapterInstalled: true,
+      acpAdapterRecommendedSpec: ACP_ADAPTER_PACKAGE,
+      syncedEntryIds: localCfg.exposeLocalRuntime
+        ? (localCfg.enabledLocalAgents ?? []).map((id) => `ar-local-${id}`)
+        : [],
+      dshRemoteHost: { installed: false, registered: false },
+      dshRemoteClient: { available: false },
+      networkInterfaces: [],
+      sandboxCapabilities: { canEnforceNoneNetwork: true },
+      sharedMembers: [],
+    });
+
+    const mockApi = {
+      async getState() {
+        return buildSnap();
+      },
+      async updateLocalServer(
+        patch: Partial<import("../src/shared/types.ts").LocalServerConfig>,
+      ) {
+        updateCalls.push(patch);
+        localCfg = {
+          ...localCfg,
+          ...patch,
+          ...(patch.exposeLocalRuntime === false ? { enabledLocalAgents: [] } : {}),
+        };
+        if (patch.exposeLocalRuntime === true) {
+          agentsState = [...probedAgents];
+        } else if (patch.exposeLocalRuntime === false) {
+          agentsState = [];
+        }
+        return buildSnap();
+      },
+      async probeLocalAgents() {
+        agentsState = [...probedAgents];
+        return buildSnap();
+      },
+      async listDshRemoteDevices() {
+        return [];
+      },
+    } as unknown as AgentRemoteRpcApi;
+
+    root = createRoot(container!);
+    await act(async () => {
+      root!.render(
+        React.createElement(AgentRemoteSettingsPage, {
+          api: mockApi,
+          locale: "zh",
+        }),
+      );
+    });
+
+    const section = () =>
+      container!.querySelector(
+        '[data-testid="local-expose-runtime-section"]',
+      ) as HTMLElement;
+
+    // 1. Default collapsed state: only [扫描本机 Agent] button, NO badges, NO master switch
+    expect(section().classList.contains("ar-feature-expanded")).toBe(false);
+    expect(section().querySelector('[data-testid="local-agent-badges"]')).toBeNull();
+    expect(section().querySelector('[data-testid="local-expose-switch"]')).toBeNull();
+    const scanBtn = section().querySelector(
+      '[data-testid="local-scan-agents-btn"]',
+    ) as HTMLButtonElement;
+    expect(scanBtn).toBeTruthy();
+    expect(scanBtn.textContent).toBe("扫描本机 Agent");
+
+    // 2. Click [扫描本机 Agent] -> expands, shows rescan + master switch + per-agent switches all OFF
+    await act(async () => {
+      scanBtn.click();
+    });
+    expect(updateCalls[0]).toEqual({
+      exposeLocalRuntime: true,
+      enabledLocalAgents: [],
+    });
+    expect(section().classList.contains("ar-feature-expanded")).toBe(true);
+    expect(section().querySelector('[data-testid="local-scan-agents-btn"]')).toBeNull();
+    expect(
+      section().querySelector('[data-testid="local-refresh-agents-btn"]')?.textContent,
+    ).toBe("重新扫描");
+    const masterSwitch = section().querySelector(
+      '[data-testid="local-expose-switch"] [role="switch"]',
+    ) as HTMLButtonElement;
+    expect(masterSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(
+      section()
+        .querySelector('[data-testid="local-agent-toggle-claude"] [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("false");
+    expect(
+      section()
+        .querySelector('[data-testid="local-agent-toggle-codex"] [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("false");
+
+    // 3. Switch to Grouped layout and verify expanded state persists cleanly
+    const tabsLayoutBtn = container!.querySelector(
+      "#ar-layout-tabs",
+    ) as HTMLButtonElement;
+    await act(async () => {
+      tabsLayoutBtn.click();
+    });
+    expect(section().classList.contains("ar-feature-expanded")).toBe(true);
+
+    // 4. Toggle claude ON -> only claude enabled
+    await act(async () => {
+      (
+        section().querySelector(
+          '[data-testid="local-agent-toggle-claude"] [role="switch"]',
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(updateCalls[1]).toEqual({ enabledLocalAgents: ["claude"] });
+    expect(
+      section()
+        .querySelector('[data-testid="local-agent-toggle-claude"] [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(
+      section()
+        .querySelector('[data-testid="local-agent-toggle-codex"] [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("false");
+
+    // 5. Toggle claude OFF -> []
+    await act(async () => {
+      (
+        section().querySelector(
+          '[data-testid="local-agent-toggle-claude"] [role="switch"]',
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(updateCalls[2]).toEqual({ enabledLocalAgents: [] });
+    expect(
+      section()
+        .querySelector('[data-testid="local-agent-toggle-claude"] [role="switch"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("false");
+
+    // 6. Toggle master switch OFF -> collapses back to [扫描本机 Agent]
+    await act(async () => {
+      (
+        section().querySelector(
+          '[data-testid="local-expose-switch"] [role="switch"]',
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(updateCalls[3]).toEqual({
+      exposeLocalRuntime: false,
+      enabledLocalAgents: [],
+    });
+    expect(section().classList.contains("ar-feature-expanded")).toBe(false);
+    expect(section().querySelector('[data-testid="local-expose-switch"]')).toBeNull();
+    expect(section().querySelector('[data-testid="local-agent-badges"]')).toBeNull();
+    expect(section().querySelector('[data-testid="local-scan-agents-btn"]')).toBeTruthy();
+  });
 });

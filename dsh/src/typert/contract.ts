@@ -101,6 +101,7 @@ export const LocalServerConfigSchema = z.strictObject({
   sshPort: z.number(),
   webPort: z.number(),
   exposeLocalRuntime: z.boolean(),
+  enabledLocalAgents: z.array(z.string()).optional(),
   localTools: ToolsLocationSchema,
   preferSandboxPlacement: z.boolean(),
 });
@@ -113,6 +114,7 @@ export const LocalServerConfigPatchSchema = z.strictObject({
   sshPort: z.number().optional(),
   webPort: z.number().optional(),
   exposeLocalRuntime: z.boolean().optional(),
+  enabledLocalAgents: z.array(z.string()).optional(),
   localTools: ToolsLocationSchema.optional(),
   preferSandboxPlacement: z.boolean().optional(),
 });

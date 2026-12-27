@@ -1784,7 +1784,13 @@ export function AgentRemoteSettingsPage({
         .then((res) => {
           if (!active) return;
           // Download polling must not replace connection rows or unsaved form values.
-          setSnapshot(prev => prev ? { ...prev, binary: res.binary } : res);
+          setSnapshot(prev => prev ? {
+            ...prev,
+            binary: res.binary,
+            ...(res.binary.state === "ready"
+              ? { localServer: res.localServer, syncedEntryIds: res.syncedEntryIds }
+              : {}),
+          } : res);
           emitSandboxBinaryReady(res.binary.state === "ready");
         })
         .catch(() => {
@@ -1849,11 +1855,14 @@ export function AgentRemoteSettingsPage({
           return {
             ...prev,
             binary: next.binary,
+            localServer: next.localServer,
+            syncedEntryIds: next.syncedEntryIds,
             settings: {
               ...prev.settings,
               localServer: {
                 ...prev.settings.localServer,
                 exposeLocalRuntime: next.settings.localServer.exposeLocalRuntime,
+                enabledLocalAgents: next.settings.localServer.enabledLocalAgents,
               },
             },
           };
@@ -1870,6 +1879,7 @@ export function AgentRemoteSettingsPage({
               localServer: {
                 ...next.settings.localServer,
                 exposeLocalRuntime: prev.settings.localServer.exposeLocalRuntime,
+                enabledLocalAgents: prev.settings.localServer.enabledLocalAgents,
               },
             },
           };
@@ -2167,9 +2177,29 @@ export function AgentRemoteSettingsPage({
           padding: 14px 0;
           min-width: 0;
         }
+        .ar-settings-features > section.ar-feature-expanded {
+          grid-column: 1 / -1;
+          flex-direction: column;
+          align-items: stretch;
+          gap: 10px;
+          padding-inline-end: 0;
+        }
+        .ar-settings-features > section.ar-feature-expanded + section {
+          grid-column: 1 / -1;
+          border-top: 0.5px solid var(--dsw-alias-border-l2);
+          border-inline-start: none;
+          padding-inline-start: 0;
+        }
+        .ar-local-agent-list {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding-top: 8px;
+          border-top: 0.5px solid var(--dsw-alias-border-l2);
+        }
         @container (min-width: 521px) {
-          .ar-settings-features > section:first-child { padding-inline-end: 16px; }
-          .ar-settings-features > section + section {
+          .ar-settings-features > section:first-child:not(.ar-feature-expanded) { padding-inline-end: 16px; }
+          .ar-settings-features > section:not(.ar-feature-expanded) + section {
             border-top: none;
             padding-inline-start: 16px;
             border-inline-start: 0.5px solid var(--dsw-alias-border-l2);
@@ -2719,72 +2749,136 @@ export function AgentRemoteSettingsPage({
       <SettingsGroup data-testid="local-features-section">
         <GroupSummary title={t.local.featuresTitle} />
         <div className="ar-settings-list ar-settings-features">
-          <section data-testid="local-expose-runtime-section" aria-busy={Boolean(pendingRows.runtime)}>
-            <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0, flex: 1 }}>
-              <h3 style={styles.itemTitle}>{t.local.exposeRuntimeTitle}</h3>
-              <span style={styles.muted}>{t.local.exposeRuntimeDescription}</span>
-              {(sharingEnabled(localCfg) || localServer.agents.length > 0) && (
+          <section
+            data-testid="local-expose-runtime-section"
+            className={localCfg.exposeLocalRuntime ? "ar-feature-expanded" : undefined}
+            aria-busy={Boolean(pendingRows.runtime)}
+          >
+            {localCfg.exposeLocalRuntime ? (
+              <>
                 <div style={styles.rowBetween}>
-                  <div
-                    className="ar-agent-tags"
-                    data-testid="local-agent-badges"
-                  >
-                    {localServer.agents.length > 0 ? (
-                      localServer.agents.map((agent) => (
-                        <Tag key={agent.id} tone="neutral">
-                          {agent.name}
-                        </Tag>
-                      ))
-                    ) : (
-                      <span style={styles.muted}>{t.local.noAgents}</span>
-                    )}
+                  <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0, flex: 1 }}>
+                    <h3 style={styles.itemTitle}>{t.local.exposeRuntimeTitle}</h3>
+                    <span style={styles.muted}>{t.local.exposeRuntimeDescription}</span>
                   </div>
+                  <div style={styles.row}>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      data-testid="local-refresh-agents-btn"
+                      disabled={Boolean(pendingRows.runtime) || busy}
+                      onClick={() =>
+                        void runRowAction("runtime", "probe", () =>
+                          api.probeLocalAgents(),
+                        )
+                      }
+                    >
+                      {pendingRows.runtime === "probe"
+                        ? t.local.scanningAgents
+                        : t.local.rescanAgents}
+                    </Button>
+                    <span data-testid="local-expose-switch">
+                      <Switch
+                        checked={true}
+                        disabled={Boolean(pendingRows.runtime)}
+                        label={t.local.exposeRuntimeTitle}
+                        onChange={(next) =>
+                          void runRowAction("runtime", "toggle", () =>
+                            api.updateLocalServer(
+                              next
+                                ? { exposeLocalRuntime: true, enabledLocalAgents: [] }
+                                : { exposeLocalRuntime: false, enabledLocalAgents: [] },
+                            ),
+                          )
+                        }
+                      />
+                    </span>
+                  </div>
+                </div>
+                {binary.state !== "ready" && (
+                  <div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="local-runtime-download-btn"
+                      disabled={busy || manualDownloadActive || isBinaryDownloading}
+                      onClick={triggerManualBinaryDownload}
+                    >
+                      {t.local.downloadComponent}
+                    </Button>
+                  </div>
+                )}
+                <div className="ar-local-agent-list" data-testid="local-agent-badges">
+                  {localServer.agents.length > 0 ? (
+                    localServer.agents.map((agent) => {
+                      const enabledIds = localCfg.enabledLocalAgents ?? [];
+                      const checked = enabledIds.includes(agent.id);
+                      return (
+                        <div
+                          key={agent.id}
+                          style={styles.rowBetween}
+                          data-testid={`local-agent-toggle-${agent.id}`}
+                        >
+                          <div style={styles.row}>
+                            <span style={styles.rowTitle}>{agent.name}</span>
+                            {agent.version && (
+                              <span style={styles.muted}>{agent.version}</span>
+                            )}
+                          </div>
+                          <Switch
+                            checked={checked}
+                            disabled={Boolean(pendingRows.runtime)}
+                            label={agent.name}
+                            onChange={(nextChecked) => {
+                              const nextIds = nextChecked
+                                ? [...new Set([...enabledIds, agent.id])]
+                                : enabledIds.filter((id) => id !== agent.id);
+                              void runRowAction("runtime", "toggle", () =>
+                                api.updateLocalServer({ enabledLocalAgents: nextIds }),
+                              );
+                            }}
+                          />
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <span style={styles.muted}>{t.local.noAgents}</span>
+                  )}
+                </div>
+                {rowErrors.runtime && <span role="alert" style={styles.errorText}>{rowErrors.runtime}</span>}
+              </>
+            ) : (
+              <>
+                <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0, flex: 1 }}>
+                  <h3 style={styles.itemTitle}>{t.local.exposeRuntimeTitle}</h3>
+                  <span style={styles.muted}>{t.local.exposeRuntimeDescription}</span>
+                  {rowErrors.runtime && <span role="alert" style={styles.errorText}>{rowErrors.runtime}</span>}
+                </div>
+                <div style={styles.row}>
                   <Button
                     type="button"
-                    variant="ghost"
+                    variant="outline"
                     size="sm"
-                    data-testid="local-refresh-agents-btn"
-                    disabled={localBusy || busy}
+                    data-testid="local-scan-agents-btn"
+                    disabled={Boolean(pendingRows.runtime) || busy}
                     onClick={() =>
-                      void runRowAction("local", "probe", () =>
-                        api.probeLocalAgents(),
+                      void runRowAction("runtime", "probe", () =>
+                        api.updateLocalServer({
+                          exposeLocalRuntime: true,
+                          enabledLocalAgents: [],
+                        }),
                       )
                     }
                   >
-                    {pendingRows.local === "probe"
-                      ? t.local.refreshingAgents
-                      : t.local.refreshAgents}
+                    {pendingRows.runtime === "probe"
+                      ? t.local.scanningAgents
+                      : t.local.scanAgents}
                   </Button>
                 </div>
-              )}
-              {localCfg.exposeLocalRuntime && binary.state !== "ready" && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="local-runtime-download-btn"
-                  disabled={busy || manualDownloadActive || isBinaryDownloading}
-                  onClick={triggerManualBinaryDownload}
-                >
-                  {t.local.downloadComponent}
-                </Button>
-              )}
-              {rowErrors.runtime && <span role="alert" style={styles.errorText}>{rowErrors.runtime}</span>}
-            </div>
-            <div style={styles.row}>
-              <span data-testid="local-expose-switch">
-                <Switch
-                  checked={localCfg.exposeLocalRuntime}
-                  disabled={Boolean(pendingRows.runtime)}
-                  label={t.local.exposeRuntimeTitle}
-                  onChange={(next) =>
-                    void runRowAction("runtime", "toggle", () =>
-                      api.updateLocalServer({ exposeLocalRuntime: next }),
-                    )
-                  }
-                />
-              </span>
-            </div>
+              </>
+            )}
           </section>
 
           <section data-testid="sandbox-feature-section" aria-busy={Boolean(pendingRows.sandbox)}>
