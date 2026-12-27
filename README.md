@@ -78,44 +78,10 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
 不需要。同一局域网或 Tailscale 下用 IP 直连；跨网络用 DS Harness Remote。
 
-**朋友不用 DSH，也能用吗？**
-
-可以，但需要你在一台长期在线的机器上部署独立服务端，见下文。
-
-## 进阶：在服务器上长期共享
-
-如果你想在一台常开的电脑或服务器上，给多位朋友分别开账号、按人分配可用的 Agent，可以直接运行独立服务端。它自带 Web 管理面板，朋友登录后能一键复制 DSH、[`acpc`](https://github.com/AkaraChen/acpc)（终端）或 Lody 的接入命令。
-
-<p align="center">
-  <img src="assets/ui-connect.png" alt="连接面板" width="100%" />
-</p>
-
-从 [Releases](https://github.com/AkaraChen/agent-share/releases/latest) 下载对应平台的 `agent-remote`，然后运行：
-
-```sh
-agent-remote serve --ssh-host 0.0.0.0
-```
-
-首次启动时，终端会打印 `admin` 的初始密码。Web 面板默认只监听 `127.0.0.1:3000`，需要远程访问时，建议通过 Tailscale、Cloudflare Tunnel 或 HTTPS 反向代理暴露。
-
-<details>
-<summary>全部参数</summary>
-
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `--web-host` / `--web-port` | `127.0.0.1` / `3000` | Web 面板监听地址 |
-| `--ssh-host` / `--ssh-port` | `127.0.0.1` / `2222` | 朋友连接用的地址，对外共享时改成 `0.0.0.0` |
-| `--db` | `./agent-remote.db` | 数据库文件 |
-| `--data-dir` | `./data` | 会话与运行数据目录 |
-| `--trust-proxy` | 关闭 | 部署在反向代理后面时打开 |
-
-</details>
-
 ## 相关项目
 
 - [`ds-harness-remote`](https://github.com/liguobao/ds-harness-remote)：跨设备远程访问 DSH，Agent Share 借助它实现免公网共享。
 - [`@zaimokuza/dsh-acp-adapter`](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter)：让共享的 Agent 出现在 DSH 主会话的模型选择器里。
-- [`acpc`](https://github.com/AkaraChen/acpc)：终端里的 ACP 客户端，适合不用 DSH 的朋友。
 
 想了解实现原理或参与开发，请看[技术白皮书](docs/whitepaper/README.md)和[架构说明](docs/architecture.md)。
 
