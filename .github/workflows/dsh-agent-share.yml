@@ -23,12 +23,13 @@ jobs:
         with:
           node-version: '24'
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+      - uses: dtolnay/rust-toolchain@stable
       - run: bun install --frozen-lockfile
-      - run: bun run --cwd dsh build
+      # Use the release path so the test gateway includes its target's MXC assets.
+      - run: bun run compile
       - run: bun run --cwd dsh typecheck
-      - name: Compile the CLI for the SSH integration test
-        working-directory: agent-remote
-        run: bun build src/cli/index.ts --compile --external cpu-features --outfile dist/agent-remote
       - run: bun test agent-remote/test/oar-session-options.test.ts dsh/test/remote-target.test.ts dsh/test/plugin-stream-e2e.test.ts dsh/test/client-ui.test.tsx dsh/test/network-and-skill.test.ts dsh/test/stage19-ux-flows.test.ts
         env:
           TEST_AGENT_REMOTE_BIN: ${{ github.workspace }}/agent-remote/dist/agent-remote
@@ -57,6 +58,8 @@ jobs:
         with:
           node-version: '24'
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
       - name: Ensure npm supports OIDC Trusted Publishing
         run: npm install -g npm@latest
       - run: bun install --frozen-lockfile
