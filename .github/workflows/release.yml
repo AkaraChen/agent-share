@@ -88,7 +88,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Generate SHA256SUMS (raw binaries)
         shell: bash
         run: |
           cd release-assets
@@ -102,7 +102,7 @@ jobs:
           path: release-assets/
           if-no-files-found: error
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (raw binaries, non-blocking)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
@@ -110,3 +110,40 @@ jobs:
           files: |
             release-assets/agent-remote-*
             release-assets/SHA256SUMS
+
+  compress:
+    name: Compress & Append .zst Assets
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download raw release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets
+
+      - name: Compress release binaries with zstd -19
+        shell: bash
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zstd
+          fi
+          cd release-assets
+          for f in agent-remote-*; do
+            [[ "$f" == *.zst ]] && continue
+            zstd -19 -T0 -k -f "$f" -o "${f}.zst"
+          done
+          LC_ALL=C sha256sum agent-remote-* | sort -k 2 > SHA256SUMS
+          ls -lh agent-remote-*
+          cat SHA256SUMS
+
+      - name: Upload .zst assets then atomically update SHA256SUMS
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release-assets
+          # Upload compressed assets first so SHA256SUMS never points to missing .zst files
+          gh release upload "${GITHUB_REF_NAME}" agent-remote-*.zst --repo "${GITHUB_REPOSITORY}" --clobber
+          gh release upload "${GITHUB_REF_NAME}" SHA256SUMS --repo "${GITHUB_REPOSITORY}" --clobber

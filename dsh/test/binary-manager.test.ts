@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "bun:test";
 import {
   BinaryManager,
@@ -171,5 +172,175 @@ describe("BinaryManager", () => {
     });
     expect(await m2.ensureBinary()).toBe(envBin);
     expect(m2.getStatus().source).toBe("env");
+  });
+
+  it("prefers .zst compressed asset when listed in SHA256SUMS, streams decompress, and verifies both hashes", async () => {
+    const dshHome = createTempDir("dsh-bin-zst-");
+    const assetName = mapPlatformAssetName(process.platform, process.arch);
+    const zstAssetName = `${assetName}.zst`;
+    const rawPayload = Buffer.from(`#!/bin/sh\necho zstd-ok-${"x".repeat(4096)}\n`, "utf8");
+    const zstPayload = Buffer.from(Bun.zstdCompressSync(rawPayload));
+    const rawSha = createHash("sha256").update(rawPayload).digest("hex");
+    const zstSha = createHash("sha256").update(zstPayload).digest("hex");
+    const sumsBody = `${rawSha}  ${assetName}\n${zstSha}  ${zstAssetName}\n`;
+
+    let rawRequests = 0;
+    let zstRequests = 0;
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/SHA256SUMS") {
+          return new Response(sumsBody, { status: 200 });
+        }
+        if (url.pathname === `/${zstAssetName}`) {
+          zstRequests += 1;
+          return new Response(zstPayload, {
+            status: 200,
+            headers: { "content-length": String(zstPayload.byteLength) },
+          });
+        }
+        if (url.pathname === `/${assetName}`) {
+          rawRequests += 1;
+          return new Response(rawPayload, { status: 200 });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const manager = new BinaryManager({
+        dshHome,
+        version: "0.2.2",
+        releaseBaseUrl: `http://127.0.0.1:${server.port}`,
+        env: {},
+      });
+
+      const resolved = await manager.ensureBinary();
+      const expectedCachePath = getCachedBinaryPath(dshHome, "0.2.2", process.platform);
+      expect(resolved).toBe(expectedCachePath);
+      expect(fs.readFileSync(expectedCachePath)).toEqual(rawPayload);
+
+      const hasNativeZstd =
+        typeof (zlib as unknown as { createZstdDecompress?: unknown }).createZstdDecompress ===
+        "function";
+      if (hasNativeZstd) {
+        expect(zstRequests).toBe(1);
+        expect(rawRequests).toBe(0);
+      } else {
+        expect(rawRequests).toBe(1);
+      }
+      expect(manager.getStatus().state).toBe("ready");
+      expect(manager.getStatus().source).toBe("download");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  it("falls back to uncompressed binary when .zst returns 404", async () => {
+    const dshHome = createTempDir("dsh-bin-zst-fallback-");
+    const assetName = mapPlatformAssetName(process.platform, process.arch);
+    const zstAssetName = `${assetName}.zst`;
+    const rawPayload = Buffer.from("#!/bin/sh\necho fallback-ok\n", "utf8");
+    const rawSha = createHash("sha256").update(rawPayload).digest("hex");
+    const dummyZstSha = "a".repeat(64);
+    const sumsBody = `${rawSha}  ${assetName}\n${dummyZstSha}  ${zstAssetName}\n`;
+
+    let rawRequests = 0;
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/SHA256SUMS") {
+          return new Response(sumsBody, { status: 200 });
+        }
+        if (url.pathname === `/${zstAssetName}`) {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (url.pathname === `/${assetName}`) {
+          rawRequests += 1;
+          return new Response(rawPayload, {
+            status: 200,
+            headers: { "content-length": String(rawPayload.byteLength) },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const manager = new BinaryManager({
+        dshHome,
+        version: "0.2.2",
+        releaseBaseUrl: `http://127.0.0.1:${server.port}`,
+        env: {},
+      });
+
+      const resolved = await manager.ensureBinary();
+      expect(fs.readFileSync(resolved)).toEqual(rawPayload);
+      expect(rawRequests).toBe(1);
+      expect(manager.getStatus().state).toBe("ready");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  it("fails closed on corrupt .zst payload, closes stream cleanly, and deletes .tmp", async () => {
+    const hasNativeZstd =
+      typeof (zlib as unknown as { createZstdDecompress?: unknown }).createZstdDecompress ===
+      "function";
+    if (!hasNativeZstd) {
+      return;
+    }
+
+    const dshHome = createTempDir("dsh-bin-zst-corrupt-");
+    const assetName = mapPlatformAssetName(process.platform, process.arch);
+    const zstAssetName = `${assetName}.zst`;
+    const corruptPayload = Buffer.from("not-a-valid-zstd-frame-at-all", "utf8");
+    const corruptSha = createHash("sha256").update(corruptPayload).digest("hex");
+    const sumsBody = `${"b".repeat(64)}  ${assetName}\n${corruptSha}  ${zstAssetName}\n`;
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/SHA256SUMS") {
+          return new Response(sumsBody, { status: 200 });
+        }
+        if (url.pathname === `/${zstAssetName}`) {
+          return new Response(corruptPayload, {
+            status: 200,
+            headers: { "content-length": String(corruptPayload.byteLength) },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const manager = new BinaryManager({
+        dshHome,
+        version: "0.2.2",
+        releaseBaseUrl: `http://127.0.0.1:${server.port}`,
+        env: {},
+      });
+
+      await expect(manager.ensureBinary()).rejects.toThrow();
+      expect(manager.getStatus().state).toBe("error");
+
+      const cachePath = getCachedBinaryPath(dshHome, "0.2.2", process.platform);
+      expect(fs.existsSync(cachePath)).toBe(false);
+      const cacheDir = path.dirname(cachePath);
+      if (fs.existsSync(cacheDir)) {
+        expect(fs.readdirSync(cacheDir)).toEqual([]);
+      }
+    } finally {
+      server.stop(true);
+    }
   });
 });

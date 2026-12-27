@@ -748,7 +748,7 @@ const netInterfacesCommand = defineCommand({
 export const mainCommand = defineCommand({
   meta: {
     name: "agent-remote",
-    version: "0.2.1",
+    version: "0.2.2",
     description: "Remote coding agent server & client over SSH + Machine-as-Tool MCP",
   },
   args: connectArgs,
