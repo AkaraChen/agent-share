@@ -130,6 +130,12 @@ export interface AcpGatewayOptions {
   localMode?: {
     allowHome?: boolean;
   };
+  /**
+   * Opt-in gate for routing `Bash` through ACP client `terminal/*` RPCs when
+   * the client advertises `clientCapabilities.terminal: true`. Disabled by
+   * default so clients like DSH do not render Bash calls as background jobs.
+   */
+  enableClientTerminal?: boolean;
   /** Additional host paths explicitly denied inside sandboxes (e.g. server SQLite DB directory). */
   extraDeniedPaths?: readonly string[];
   runtimes?: readonly Runtime[];
@@ -1522,7 +1528,9 @@ export async function serveAcpOverChannel(
       // A binary choice lets the DSH adapter forward each decision to native approval.
       const name = params.clientInfo?.name;
       isDshClient = name === "@zaimokuza/dsh-acp-adapter" || name === "dsh-agent-share";
-      clientSupportsTerminal = Boolean(params.clientCapabilities?.terminal);
+      clientSupportsTerminal = Boolean(
+        options.enableClientTerminal && params.clientCapabilities?.terminal,
+      );
       clientSupportsFormElicitation = Boolean(params.clientCapabilities?.elicitation?.form);
       return {
         protocolVersion: PROTOCOL_VERSION,

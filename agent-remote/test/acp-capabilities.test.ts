@@ -290,6 +290,7 @@ async function connectClient(options: {
   dataDir: string;
   localMode?: { allowHome?: boolean };
   tools?: "client" | "sandbox";
+  enableClientTerminal?: boolean;
   clientCapabilities?: Record<string, unknown>;
   onUpdate?: (sessionId: string, update: SessionUpdate) => void;
   onElicitation?: (req: CreateElicitationRequest) => Promise<CreateElicitationResponse>;
@@ -325,6 +326,7 @@ async function connectClient(options: {
     },
     dataDir: options.dataDir,
     localMode: options.localMode,
+    enableClientTerminal: options.enableClientTerminal,
     runtimes: [options.runtime],
     probeAgents: async () => [
       {
@@ -715,6 +717,7 @@ describe("ACP v1 extended capabilities", () => {
       dataDir,
       localMode: { allowHome: true },
       tools: "client",
+      enableClientTerminal: true,
       clientCapabilities: { terminal: true },
       onUpdate: (_sessionId, update) => {
         if (
@@ -776,6 +779,69 @@ describe("ACP v1 extended capabilities", () => {
       });
       expect(res2.stopReason).toBe("end_turn");
       expect(terminalCalls).toEqual(["create:printf fallback_ok"]);
+    } finally {
+      await client.close();
+      dbCtx.sqlite.close();
+    }
+  });
+
+  it("keeps ACP terminal/* dormant by default even when client advertises terminal: true", async () => {
+    let terminalCreateCalled = false;
+    const runtime = createCapabilitiesMockRuntime({
+      id: "caps-term-default-off",
+      onPrompt: async ({ input, emitText, mcpUrl, mcpToken }) => {
+        const rpcRes = await fetch(mcpUrl!, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${mcpToken}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "Bash",
+              arguments: { command: input },
+            },
+          }),
+        });
+        emitText(await rpcRes.text());
+      },
+    });
+
+    const { dbCtx, user } = createTestDbAndUser();
+    const dataDir = createTempDir("ar-caps-term-off-");
+    const workDir = createTempDir("ar-caps-term-off-work-");
+
+    const client = await connectClient({
+      runtime,
+      dbCtx,
+      user,
+      dataDir,
+      localMode: { allowHome: true },
+      tools: "client",
+      clientCapabilities: { terminal: true },
+      terminalHandlers: {
+        create: async () => {
+          terminalCreateCalled = true;
+          return { terminalId: "should_never_happen" };
+        },
+      },
+    });
+
+    try {
+      const { sessionId } = await client.clientConn.request("session/new", {
+        cwd: workDir,
+        mcpServers: [],
+      });
+      const res = await client.clientConn.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: "printf default_mcp_ok" }],
+      });
+      expect(res.stopReason).toBe("end_turn");
+      expect(terminalCreateCalled).toBe(false);
     } finally {
       await client.close();
       dbCtx.sqlite.close();
