@@ -180,8 +180,37 @@ function isValidSelectOptionValue(
   return false;
 }
 
-function extractPromptText(blocks: readonly ContentBlock[]): string {
+const PROMPT_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+};
+
+const MAX_PROMPT_IMAGES = 20;
+const MAX_PROMPT_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_PROMPT_TOTAL_IMAGE_BYTES = 50 * 1024 * 1024;
+
+interface ExtractedPromptImage {
+  readonly data: string;
+  readonly mediaType: string;
+  readonly ext: string;
+}
+
+function normalizeImageMediaType(raw: string): string {
+  const base = raw.trim().toLowerCase().split(";")[0]?.trim() ?? "";
+  return base === "image/jpg" ? "image/jpeg" : base;
+}
+
+function extractPromptBlocks(
+  blocks: readonly ContentBlock[],
+  options: { supportsImages: boolean; agentId: string; placement: string },
+): {
+  text: string;
+  images: ExtractedPromptImage[];
+} {
   const parts: string[] = [];
+  const images: ExtractedPromptImage[] = [];
   for (const block of blocks) {
     if (block.type === "text") {
       parts.push(block.text);
@@ -189,9 +218,109 @@ function extractPromptText(blocks: readonly ContentBlock[]): string {
       parts.push(block.resource.text);
     } else if (block.type === "resource_link") {
       parts.push(block.uri);
+    } else if (block.type === "image") {
+      if (!options.supportsImages) {
+        throw RequestError.invalidParams(
+          `Agent "${options.agentId}" does not support image prompts in placement "${options.placement}".`,
+        );
+      }
+      const mediaType = normalizeImageMediaType(block.mimeType ?? "");
+      const ext = PROMPT_IMAGE_EXTENSIONS[mediaType];
+      if (!ext) {
+        throw RequestError.invalidParams(
+          `Unsupported image MIME type "${block.mimeType}". Supported types: image/png, image/jpeg, image/gif, image/webp.`,
+        );
+      }
+      if (typeof block.data !== "string" || block.data.trim().length === 0) {
+        throw RequestError.invalidParams("Image prompt block must contain base64 data.");
+      }
+      images.push({ data: block.data, mediaType, ext });
     }
   }
-  return parts.join("\n");
+  return { text: parts.join("\n"), images };
+}
+
+function materializePromptImages(
+  managed: ActiveManagedSession,
+  images: readonly ExtractedPromptImage[],
+): Array<{ path: string; mediaType: string }> {
+  if (images.length === 0) return [];
+  if (images.length > MAX_PROMPT_IMAGES) {
+    throw RequestError.invalidParams(
+      `Too many images in a single prompt (${images.length}; max ${MAX_PROMPT_IMAGES}).`,
+    );
+  }
+
+  const decoded: Array<{ bytes: Buffer; mediaType: string; ext: string }> = [];
+  let totalBytes = 0;
+  for (const img of images) {
+    const compact = img.data.replace(/\s+/g, "");
+    if (
+      compact.length === 0 ||
+      compact.length % 4 === 1 ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)
+    ) {
+      throw RequestError.invalidParams("Image prompt block contains invalid base64 data.");
+    }
+    const estimatedBytes = Math.floor((compact.length * 3) / 4);
+    if (estimatedBytes > MAX_PROMPT_IMAGE_BYTES + 3) {
+      throw RequestError.invalidParams(
+        `Image exceeds maximum allowed size (${MAX_PROMPT_IMAGE_BYTES} bytes).`,
+      );
+    }
+    const bytes = Buffer.from(compact, "base64");
+    if (bytes.byteLength === 0) {
+      throw RequestError.invalidParams("Image prompt block decoded to empty data.");
+    }
+    if (bytes.byteLength > MAX_PROMPT_IMAGE_BYTES) {
+      throw RequestError.invalidParams(
+        `Image exceeds maximum allowed size (${MAX_PROMPT_IMAGE_BYTES} bytes).`,
+      );
+    }
+    totalBytes += bytes.byteLength;
+    if (totalBytes > MAX_PROMPT_TOTAL_IMAGE_BYTES) {
+      throw RequestError.invalidParams(
+        `Total image payload exceeds maximum allowed size (${MAX_PROMPT_TOTAL_IMAGE_BYTES} bytes).`,
+      );
+    }
+    decoded.push({ bytes, mediaType: img.mediaType, ext: img.ext });
+  }
+
+  if (!managed.sessionTempDir) {
+    managed.sessionTempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "agent-remote-sess-"),
+    );
+    if (process.platform !== "win32") {
+      fs.chmodSync(managed.sessionTempDir, 0o700);
+    }
+  }
+
+  const imagesDir = path.join(managed.sessionTempDir, "prompt-images");
+  fs.mkdirSync(imagesDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    fs.chmodSync(imagesDir, 0o700);
+  }
+
+  const turnToken = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const materialized: Array<{ path: string; mediaType: string }> = [];
+  try {
+    for (let i = 0; i < decoded.length; i++) {
+      const item = decoded[i]!;
+      const filePath = path.join(imagesDir, `${turnToken}-${i}${item.ext}`);
+      fs.writeFileSync(filePath, item.bytes, { mode: 0o600 });
+      if (process.platform !== "win32") {
+        fs.chmodSync(filePath, 0o600);
+      }
+      materialized.push({ path: filePath, mediaType: item.mediaType });
+    }
+  } catch (err) {
+    for (const item of materialized) {
+      fs.rmSync(item.path, { force: true });
+    }
+    throw err;
+  }
+
+  return materialized;
 }
 
 function toolKindForName(toolName: string): ToolKind {
@@ -1139,9 +1268,13 @@ export async function serveAcpOverChannel(
     }
   };
 
-  const supportsNativeFork = !installedSessionCapabilities(
-    admission.runtime, admission.installation,
-  ).refusedSessionOptions?.fork;
+  const installedCaps = installedSessionCapabilities(
+    admission.runtime,
+    admission.installation,
+  );
+  const supportsNativeFork = !installedCaps.refusedSessionOptions?.fork;
+  const supportsImagePrompt =
+    options.execCommand.placement === "outside" && Boolean(installedCaps.images);
 
   const acpApp = createAcpAgentApp({ name: "agent-remote" })
     .onRequest("initialize", async ({ params }) => {
@@ -1152,6 +1285,7 @@ export async function serveAcpOverChannel(
         protocolVersion: PROTOCOL_VERSION,
         agentCapabilities: {
           loadSession: true,
+          ...(supportsImagePrompt ? { promptCapabilities: { image: true } } : {}),
           mcpCapabilities: {
             http: true,
           },
@@ -1540,9 +1674,16 @@ export async function serveAcpOverChannel(
       }
 
       if (managed.activeTurnAbort) throw RequestError.invalidParams("Session already has an active turn.");
-      const promptText = extractPromptText(params.prompt);
-      if (!promptText) {
-        throw RequestError.invalidParams("Prompt must contain at least one text block.");
+      const { text: promptText, images: rawPromptImages } = extractPromptBlocks(
+        params.prompt,
+        {
+          supportsImages: supportsImagePrompt,
+          agentId: options.execCommand.agentId,
+          placement: options.execCommand.placement,
+        },
+      );
+      if (!promptText && rawPromptImages.length === 0) {
+        throw RequestError.invalidParams("Prompt must contain at least one text or image block.");
       }
 
       const row = getUserAcpSession(options.db, {
@@ -1552,6 +1693,11 @@ export async function serveAcpOverChannel(
       const history = row.pendingForkSeq === null ? undefined
         : forkHistory(getAcpSessionEvents(options.db, row.id, row.pendingForkSeq));
       if (row.pendingForkSeq !== null && !history) throw RequestError.invalidParams("Fork history is unavailable.");
+
+      const promptImages = materializePromptImages(managed, rawPromptImages);
+      const historyText =
+        promptText ||
+        (promptImages.length === 1 ? "[Image]" : `[${promptImages.length} images]`);
 
       // Persist user message chunk in acpSessionEvents (not re-sent as agent output,
       // only stored for session/load history replay).
@@ -1563,7 +1709,7 @@ export async function serveAcpOverChannel(
           sessionUpdate: "user_message_chunk",
           content: {
             type: "text",
-            text: promptText,
+            text: historyText,
           },
         },
       });
@@ -1576,8 +1722,12 @@ export async function serveAcpOverChannel(
       try {
         managed.latestTurnTokens = null;
         const liveOarSession = await ensureLiveOarSession(managed, client);
-        const run = await promptAndWait(liveOarSession, history ? withForkHistory(history, promptText) : promptText, {
+        const promptInput = history
+          ? withForkHistory(history, promptText || historyText)
+          : promptText;
+        const run = await promptAndWait(liveOarSession, promptInput, {
           signal: turnAbort.signal,
+          ...(promptImages.length > 0 ? { images: promptImages } : {}),
         });
 
         await managed.pendingUpdates;
@@ -1591,7 +1741,7 @@ export async function serveAcpOverChannel(
         updateAcpSession(options.db, managed.sessionId, {
           nativeSessionId: liveOarSession.id,
           ...(history && run.kind === "ended" && run.outcome.kind === "completed" ? { pendingForkSeq: null } : {}),
-          ...(!existingRow?.title ? { title: deriveSessionTitle(promptText) } : {}),
+          ...(!existingRow?.title ? { title: deriveSessionTitle(historyText) } : {}),
         });
 
         if (
