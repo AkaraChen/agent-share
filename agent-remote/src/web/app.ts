@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { Runtime } from "@botiverse/oar";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { secureHeaders } from "hono/secure-headers";
 import { probeHostAgents, type AgentProbeFn } from "../agents/index.ts";
@@ -25,6 +26,8 @@ import { createMeRoutes } from "./routes/me.ts";
 export interface CreateWebAppOptions {
   db: AppDatabase;
   auth: AppAuth;
+  dataDir?: string;
+  runtimes?: readonly Runtime[];
   probeAgents?: AgentProbeFn;
   resolveHostApiKey?: HostApiKeyResolverFn;
   loginRateLimit?: LoginRateLimitOptions;
@@ -103,7 +106,7 @@ function resolveDiskWebAsset(reqPath: string): EmbeddedWebAsset | null {
 }
 
 export function createWebApp(options: CreateWebAppOptions) {
-  const probeAgents = options.probeAgents ?? (() => probeHostAgents());
+  const probeAgents = options.probeAgents ?? (() => probeHostAgents({ runtimes: options.runtimes }));
   const { middleware: loginRateLimitMiddleware } = createLoginRateLimiter(
     options.loginRateLimit,
   );
@@ -126,6 +129,8 @@ export function createWebApp(options: CreateWebAppOptions) {
   const adminRoutes = createAdminRoutes({
     db: options.db,
     auth: options.auth,
+    dataDir: options.dataDir,
+    runtimes: options.runtimes,
     probeAgents,
     resolveHostApiKey: options.resolveHostApiKey,
   });

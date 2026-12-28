@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Runtime } from "@botiverse/oar";
 import { zValidator } from "@hono/zod-validator";
 import { APIError } from "better-auth/api";
 import { and, asc, eq } from "drizzle-orm";
@@ -24,10 +25,13 @@ import {
 } from "../../db/settings.ts";
 import { toSshKeyDto, toUserDto } from "../mappers.ts";
 import { requireAdminMiddleware, type AuthVariables } from "../middleware.ts";
+import { createAdminModelRoutes } from "./admin-models.ts";
 
 export interface AdminRoutesDeps {
   db: AppDatabase;
   auth: AppAuth;
+  dataDir?: string;
+  runtimes?: readonly Runtime[];
   probeAgents: AgentProbeFn;
   resolveHostApiKey?: HostApiKeyResolverFn;
 }
@@ -50,6 +54,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
 
   return new Hono<{ Variables: AuthVariables }>()
     .use("*", requireAdminMiddleware)
+    .route("/", createAdminModelRoutes(db, deps.dataDir, deps.runtimes))
     .get("/users", (c) => {
       const rows = db.select().from(user).orderBy(asc(user.createdAt)).all();
       return c.json({ users: rows.map(toUserDto) });

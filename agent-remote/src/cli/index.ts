@@ -143,6 +143,7 @@ const serveCommand = defineCommand({
     const webApp = createWebApp({
       db: dbCtx.db,
       auth,
+      dataDir,
       trustedOrigins,
       trustProxy,
       isLoopbackRequest,

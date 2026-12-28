@@ -3,6 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { defineRuntime } from "@botiverse/oar";
 import { hc } from "hono/client";
 import {
   ACPC_INSTALL_UNIX,
@@ -320,6 +321,63 @@ describe("Stage 1: Control Plane End-to-End", () => {
     }
   });
 
+  test("an admin can list usable models for one local agent without opening a session", async () => {
+    const dbCtx = openDatabase(":memory:");
+    try {
+      const auth = createAuth({ db: dbCtx.db });
+      await ensureDefaultAdmin(dbCtx.db, auth, { adminPassword: "AdminPassword123!" });
+      const controlToken = crypto.randomUUID();
+      const directories: (string | undefined)[] = [];
+      const installation = async () => ({ kind: "available", via: "bundled" } as const);
+      const session = async () => {
+        throw new Error("Model discovery should not open a session");
+      };
+      const app = createWebApp({
+        db: dbCtx.db,
+        auth,
+        controlToken,
+        isLoopbackRequest: () => true,
+        dataDir: tmpdir(),
+        runtimes: [
+          defineRuntime({
+            id: "pi",
+            installation,
+            listModels: async (_installation, options) => {
+              directories.push(options?.cwd);
+              return {
+                kind: "ok" as const,
+                models: [
+                  { id: "lab/team/model-a", displayName: "Model A", resolvedId: "native-a" },
+                  { id: "disabled", disabled: { reason: "deprecated" } },
+                ],
+              };
+            },
+            session,
+          }),
+          defineRuntime({ id: "no-catalog", installation, session }),
+          defineRuntime({
+            id: "missing",
+            installation: async () => ({ kind: "not_found" as const }),
+            session,
+          }),
+        ],
+      });
+      const getModels = (agentId: string) => app.request(`/api/admin/agents/${agentId}/models`, {
+        headers: { authorization: `Bearer ${controlToken}` },
+      });
+      expect((await app.request("/api/admin/agents/pi/models")).status).toBe(401);
+      expect((await getModels("unknown")).status).toBe(404);
+      expect((await getModels("missing")).status).toBe(404);
+      expect(await (await getModels("no-catalog")).json()).toEqual({ models: [] });
+      const expected = { models: [{ id: "lab/team/model-a", name: "Model A" }] };
+      expect(await (await getModels("pi")).json()).toEqual(expected);
+      expect(await (await getModels("pi")).json()).toEqual(expected);
+      expect(directories).toEqual([tmpdir()]);
+    } finally {
+      dbCtx.close();
+    }
+  });
+
   test("Admin user lifecycle via better-auth API, RBAC 401/403, Argon2id verifier, agent disable intersection, and static API key placement", async () => {
     const dbPath = createTempDbPath();
     const dbCtx = openDatabase(dbPath);
@@ -406,6 +464,31 @@ describe("Stage 1: Control Plane End-to-End", () => {
         fetch: (input: RequestInfo | URL, init?: RequestInit) => app.request(input, init),
       });
 
+      const permissions = adminClient.api.admin.users[":userId"]["allowed-models"];
+      const param = { userId: aliceId };
+      const policy = { enabled: true, models: { pi: ["lab/team/model-a"], claude: [] } };
+      const initial = await permissions.$get({ param });
+      expect(await initial.json()).toEqual({ allowedModels: { enabled: false, models: {} } });
+
+      const alicePermissions = aliceClient.api.admin.users[":userId"]["allowed-models"];
+      expect((await alicePermissions.$get({ param })).status).toBe(403);
+      expect((await alicePermissions.$put({ param, json: policy })).status).toBe(403);
+      expect((await aliceClient.api.admin.agents[":agentId"].models.$get({
+        param: { agentId: "pi" },
+      })).status).toBe(403);
+
+      const saved = await permissions.$put({
+        param,
+        json: { enabled: true, models: { pi: ["lab/team/model-a", "lab/team/model-a"], claude: [] } },
+      });
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toEqual({ allowedModels: policy });
+      const invalid = await permissions.$put({ param, json: { enabled: true, models: { pi: [" "] } } });
+      expect(invalid.status).toBe(400);
+      const missing = { userId: "missing" };
+      expect((await permissions.$get({ param: missing })).status).toBe(404);
+      expect((await permissions.$put({ param: missing, json: policy })).status).toBe(404);
+
       // Regular user attempting /api/admin/* -> 403 Forbidden
       const forbiddenRes = await aliceClient.api.admin.users.$get();
       expect(forbiddenRes.status).toBe(403);
@@ -453,6 +536,8 @@ describe("Stage 1: Control Plane End-to-End", () => {
       const aliceMeRes = await aliceClient.api.me.$get();
       expect(aliceMeRes.status).toBe(200);
       const aliceMe = await aliceMeRes.json();
+      expect(aliceMe.user.disabledAgents).toEqual(["bottega"]);
+      expect(aliceMe.user).not.toHaveProperty("allowedModels");
       expect(aliceMe.effectiveAgents.map((a) => a.id)).toEqual(["claude"]);
       expect(aliceMe.effectiveAgents[0]?.agentPlacement).toEqual(["outside", "inside"]);
 
@@ -464,6 +549,7 @@ describe("Stage 1: Control Plane End-to-End", () => {
         json: { disabledAgents: [] },
       });
       expect(updateDisabledRes.status).toBe(200);
+      expect(await (await permissions.$get({ param })).json()).toEqual({ allowedModels: policy });
 
       const aliceMeAfter = await (await aliceClient.api.me.$get()).json();
       const byId = Object.fromEntries(aliceMeAfter.effectiveAgents.map((a) => [a.id, a]));
