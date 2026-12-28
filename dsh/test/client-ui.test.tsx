@@ -15,6 +15,7 @@ import { act } from "react";
 import type { Root } from "react-dom/client";
 import type {
   AgentRemoteRpcApi,
+  AllowedModels,
   DshRemoteDeviceInfo,
   PluginStateSnapshot,
   RemoteServerInput,
@@ -79,6 +80,32 @@ function createMockDshPrimitives() {
       className,
       onClick: () => onChange(!checked),
     });
+  }
+
+  function Checkbox({
+    checked,
+    onChange,
+    label,
+    title,
+    className,
+  }: {
+    checked: boolean;
+    onChange: (next: boolean) => void;
+    label: string;
+    title?: string;
+    className?: string;
+  }) {
+    return React.createElement(
+      "label",
+      { title, className, "data-dsh-primitive": "Checkbox" },
+      React.createElement("input", {
+        type: "checkbox",
+        checked,
+        onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+          onChange(event.currentTarget.checked),
+      }),
+      label,
+    );
   }
 
   const Input = React.forwardRef<
@@ -337,6 +364,7 @@ function createMockDshPrimitives() {
   return {
     Button,
     Switch,
+    Checkbox,
     Input,
     SegmentedControl,
     SegmentedTabs: undefined,
@@ -392,6 +420,7 @@ const noSharedModels = {
 function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
   let state: PluginStateSnapshot = structuredClone(initial);
   const calls: string[] = [];
+  const modelPolicies = new Map<string, AllowedModels>();
   const sessionSandboxes = new Map<string, SessionSandboxState>();
 
   const getOrCreateSandbox = (sessionId: string): SessionSandboxState => {
@@ -432,7 +461,19 @@ function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
   };
 
   const namespace = {
-    ...noSharedModels,
+    async listLocalAgentModels(agentId: string) {
+      calls.push(`listLocalAgentModels:${agentId}`);
+      return ok([{ id: "lab/sonnet", name: "Sonnet" }, { id: "lab/opus", name: "Opus" }]);
+    },
+    async getSharedMemberAllowedModels(userId: string) {
+      calls.push(`getSharedMemberAllowedModels:${userId}`);
+      return ok(modelPolicies.get(userId) ?? { enabled: false, models: {} });
+    },
+    async setSharedMemberAllowedModels(userId: string, policy: AllowedModels) {
+      calls.push(`setSharedMemberAllowedModels:${userId}`);
+      modelPolicies.set(userId, structuredClone(policy));
+      return ok(policy);
+    },
     async getState(): Promise<RemoteResult<PluginStateSnapshot>> {
       calls.push("getState");
       return ok(structuredClone(state));
@@ -713,7 +754,7 @@ function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
     },
   };
 
-  return { namespace, calls };
+  return { namespace, calls, modelPolicies };
 }
 
 const PATCHED_GLOBAL_KEYS = [
@@ -860,7 +901,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(loadedModule).toBeTruthy();
       expect(loadedModule!.inject).toEqual(["remote", "slots", "locale"]);
 
-      const { namespace, calls } = createMockTypertRemoteNamespace({
+      const { namespace, calls, modelPolicies } = createMockTypertRemoteNamespace({
         hostname: "67010581079e",
         settings: {
           binaryPath: "/opt/agent-remote",
@@ -942,6 +983,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
               version: "2.0.0",
               agentPlacement: ["outside"],
             },
+            { id: "pi", name: "Pi", via: "executable", version: null, agentPlacement: ["outside"] },
           ],
           sandboxAvailable: true,
         },
@@ -996,7 +1038,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
             id: "mem-alice",
             username: "alice",
             banned: false,
-            disabledAgents: [],
+            disabledAgents: ["pi"],
             shareSecret: "aliceSecretToken24Chars1",
           },
           {
@@ -1464,6 +1506,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       });
       const memberFields = local.querySelector(".ar-member-fields")!;
       expect(memberFields.querySelector("#ar-member-username")).toBeTruthy();
+      expect(memberFields.querySelector('[data-testid="member-models-field"]')).toBeNull();
+      expect(calls.some(call => call.startsWith("getSharedMemberAllowedModels:"))).toBe(false);
       const permission = memberFields.querySelector<HTMLElement>('[data-testid="member-agent-toggle-claude"]')!;
       expect(permission.closest(".ar-inline-editor")).toBeTruthy();
       expect(local.querySelector('[role="dialog"]')).toBeNull();
@@ -1917,6 +1961,69 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       await clickAction("member-modal-save");
       expect(container!.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain("Duplicate member");
       await clickAction("member-modal-cancel");
+
+      const toggleModels = () => act(async () =>
+        container!.querySelector<HTMLButtonElement>('[data-testid="member-models-field"] [role="switch"]')!.click());
+      const modelInputs = () => [...container!.querySelectorAll<HTMLInputElement>(
+        '[data-testid="member-models-picker"] input[type="checkbox"]',
+      )];
+      const beforeEdit = calls.length;
+      await clickAction("member-edit-mem-alice");
+      expect(calls.slice(beforeEdit)).toEqual(["getSharedMemberAllowedModels:mem-alice"]);
+      await toggleModels();
+      expect(calls.at(-1)).toBe("listLocalAgentModels:claude");
+      expect(modelInputs().map(input => input.checked)).toEqual([true, true]);
+      await act(async () => {
+        domWindow!.dispatchEvent(new domWindow!.KeyboardEvent("keydown", { key: "Escape" }));
+      });
+      expect(container!.querySelector('[data-testid="member-models-picker"]')).toBeNull();
+      expect(container!.querySelector('[data-testid="shared-member-modal"]')).toBeTruthy();
+      await toggleModels();
+      await clickAction("member-models-none-claude");
+      expect(modelInputs().map(input => input.checked)).toEqual([false, false]);
+      await clickAction("member-models-confirm");
+      expect(modelPolicies.has("mem-alice")).toBe(false);
+      await clickAction("member-modal-save");
+      expect(modelPolicies.get("mem-alice")).toEqual({ enabled: true, models: { claude: [] } });
+
+      await clickAction("member-edit-mem-alice");
+      await clickAction("member-models-edit");
+      expect(modelInputs().map(input => input.checked)).toEqual([false, false]);
+      await clickAction("member-models-all-claude");
+      expect(modelInputs().map(input => input.checked)).toEqual([true, true]);
+      await act(async () => modelInputs()[1]!.click());
+      await clickAction("member-models-confirm");
+      expect(container!.querySelector('[data-testid="member-models-field"]')?.textContent).toContain("1");
+      await clickAction("member-modal-save");
+      expect(modelPolicies.get("mem-alice")).toEqual({ enabled: true, models: { claude: ["lab/sonnet"] } });
+      await clickAction("member-edit-mem-alice");
+      await toggleModels();
+      await clickAction("member-modal-save");
+      expect(modelPolicies.get("mem-alice")).toEqual({ enabled: false, models: { claude: ["lab/sonnet"] } });
+
+      modelPolicies.set("mem-alice", { enabled: true, models: { claude: ["lab/retired"], pi: ["lab/other"] } });
+      await clickAction("member-edit-mem-alice");
+      await clickAction("member-models-edit");
+      expect(modelInputs().map(input => input.checked)).toEqual([false, false, true]);
+      expect(container!.querySelector('[data-testid="member-models-picker"]')?.textContent).toContain("lab/retired");
+      await clickAction("member-models-none-claude");
+      await clickAction("member-models-confirm");
+      await clickAction("member-modal-save");
+      expect(modelPolicies.get("mem-alice")).toEqual({ enabled: true, models: { claude: [], pi: ["lab/other"] } });
+
+      // The two agents report the same model IDs. Bulk actions only affect their own group.
+      await clickAction("member-edit-dsh-test-device");
+      await toggleModels();
+      await clickAction("member-models-none-pi");
+      expect(modelInputs().map(input => input.checked)).toEqual([true, true, false, false]);
+      await clickAction("member-models-none-claude");
+      await clickAction("member-models-all-pi");
+      expect(modelInputs().map(input => input.checked)).toEqual([false, false, true, true]);
+      await clickAction("member-models-confirm");
+      await clickAction("member-modal-save");
+      expect(modelPolicies.get("dsh-test-device")?.models).toEqual({ claude: [], pi: ["lab/sonnet", "lab/opus"] });
+      expect(calls.slice(beforeEdit).some(call => call.startsWith("updateSharedMember:"))).toBe(false);
+
       await act(async () => container!.querySelector<HTMLButtonElement>("#ar-tab-remote")!.click());
       expect(container!.querySelectorAll(".ar-tab-panels > [role=tabpanel]")).toHaveLength(3);
       expect(container!.querySelectorAll('.ar-tab-panel[aria-hidden="true"]')).toHaveLength(2);

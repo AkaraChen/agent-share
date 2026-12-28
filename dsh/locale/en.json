@@ -200,6 +200,21 @@
     "delete": "Delete",
     "allAgents": "All local agents",
     "noAllowedAgents": "No agents allowed",
+    "models": {
+      "title": "Specify Allowed Models",
+      "unrestricted": "All models allowed",
+      "selected": "Selected models ({count})",
+      "edit": "Select Models",
+      "all": "Select All",
+      "none": "Deselect All",
+      "empty": "No models available",
+      "unavailable": "Unavailable",
+      "blocked": "Agents with no models selected will be unavailable.",
+      "loading": "Loading…",
+      "loadFailed": "Could not load model permissions",
+      "listFailed": "Could not load models",
+      "confirm": "Confirm"
+    },
     "modal": {
       "addTitle": "Add Shared Member",
       "editTitle": "Edit Shared Member",

@@ -22,6 +22,7 @@ import {
   ACP_ADAPTER_PACKAGE,
   sharingEnabled,
   type AgentRemoteRpcApi,
+  type AllowedModels,
   type CreateSharedMemberInput,
   type DshRemoteDeviceInfo,
   type LocalServerConfig,
@@ -39,6 +40,7 @@ import {
   type UpdateSharedMemberInput,
 } from "../shared/types.ts";
 import { getLocaleBundle, type LocaleBundle } from "./i18n.ts";
+import { MemberModelPicker, useMemberModels } from "./member-models.tsx";
 import {
   emitSandboxBinaryReady,
   emitSandboxFeatureEnabled,
@@ -1435,7 +1437,8 @@ function LocalServerEditor({
 }
 
 function SharedMemberEditor({
-  inviteApi,
+  api,
+  canShare,
   initial,
   localAgents,
   t,
@@ -1444,15 +1447,17 @@ function SharedMemberEditor({
   onCreate,
   onUpdate,
 }: {
-  inviteApi?: AgentRemoteRpcApi;
+  api: AgentRemoteRpcApi;
+  canShare: boolean;
   initial: SharedMemberInfo | null;
   localAgents: ProbedAgentInfo[];
   t: LocaleBundle;
   busy: boolean;
   onClose: () => void;
   onCreate: (input: CreateSharedMemberInput) => Promise<boolean>;
-  onUpdate: (input: UpdateSharedMemberInput) => Promise<boolean>;
+  onUpdate: (input: UpdateSharedMemberInput, models?: AllowedModels) => Promise<boolean>;
 }) {
+  const inviteApi = canShare ? api : undefined;
   const [transport, setTransport] = React.useState<"direct" | "dsh-remote-p2p">("direct");
   const inviting = !initial && !!inviteApi && transport === "dsh-remote-p2p";
   const invitation = useShareInvite(inviteApi);
@@ -1463,6 +1468,10 @@ function SharedMemberEditor({
   );
   const [rotatedNotice, setRotatedNotice] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const { value: policy, draft, setDraft, failed, retry } = useMemberModels(api, initial?.id);
+  const [pickerAgents, setPickerAgents] = React.useState<ProbedAgentInfo[]>();
+  const allowedAgents = localAgents.filter(agent => !disabledAgents.has(agent.id) && agent.installed !== false);
+  const selectedCount = allowedAgents.reduce((count, agent) => count + (policy?.models[agent.id]?.length ?? 0), 0);
 
   const toggleAgent = (agentId: string, allowed: boolean) => {
     setDisabledAgents((prev) => {
@@ -1481,10 +1490,13 @@ function SharedMemberEditor({
     setError(null);
     const nextDisabled = [...disabledAgents];
     if (initial) {
+      const agentsChanged = initial.disabledAgents.length !== disabledAgents.size ||
+        initial.disabledAgents.some(id => !disabledAgents.has(id));
+      if (!agentsChanged && !draft) return onClose();
       const ok = await onUpdate({
         userId: initial.id,
-        disabledAgents: nextDisabled,
-      });
+        disabledAgents: agentsChanged ? nextDisabled : undefined,
+      }, draft);
       if (ok) onClose();
     } else {
       const trimmed = username.trim();
@@ -1514,7 +1526,7 @@ function SharedMemberEditor({
 
   return (
     <SettingsEditor
-      onClose={onClose}
+      onClose={pickerAgents ? () => setPickerAgents(undefined) : onClose}
       title={initial ? t.members.modal.editTitle : t.members.modal.addTitle}
       footer={
         <div style={{ ...styles.row, justifyContent: "flex-end" }}>
@@ -1629,6 +1641,48 @@ function SharedMemberEditor({
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {initial && (
+            <div style={{ ...styles.flatSubSection, ...styles.field }} data-testid="member-models-field">
+              <div style={styles.rowBetween}>
+                <span style={styles.label}>{t.members.models.title}</span>
+                <Switch
+                  label={t.members.models.title}
+                  checked={!!policy?.enabled || !!pickerAgents}
+                  disabled={busy || !policy}
+                  onChange={next => {
+                    if (next) setPickerAgents(allowedAgents);
+                    else if (policy) setDraft({ ...policy, enabled: false });
+                  }}
+                />
+              </div>
+              {failed ? (
+                <div style={styles.row} role="alert">
+                  <span style={styles.errorText}>{t.members.models.loadFailed}</span>
+                  <Button type="button" variant="ghost" size="sm" onClick={retry}>{t.binary.retry}</Button>
+                </div>
+              ) : policy?.enabled ? (
+                <div style={styles.row}>
+                  <span style={styles.muted}>{t.members.models.selected.replace("{count}", String(selectedCount))}</span>
+                  <Button type="button" variant="outline" size="sm" data-testid="member-models-edit"
+                    disabled={busy} onClick={() => setPickerAgents(allowedAgents)}>
+                    {t.members.models.edit}
+                  </Button>
+                </div>
+              ) : (
+                <span style={styles.muted}>{policy ? t.members.models.unrestricted : t.members.models.loading}</span>
+              )}
+              {pickerAgents && policy && (
+                <MemberModelPicker api={api} agents={pickerAgents} initial={policy} t={t}
+                  onClose={() => setPickerAgents(undefined)}
+                  onConfirm={value => {
+                    setDraft(value);
+                    setPickerAgents(undefined);
+                  }}
+                />
+              )}
             </div>
           )}
         </div>
@@ -1760,13 +1814,13 @@ export function AgentRemoteSettingsPage({
     };
   }, [api, shouldPollBinary]);
 
-  const runAction = async (fn: () => Promise<PluginStateSnapshot>): Promise<boolean> => {
+  const runAction = async (fn: () => Promise<PluginStateSnapshot | undefined>): Promise<boolean> => {
     setBusy(true);
     setErrorMsg(null);
     setDialogFailure(undefined);
     try {
       const next = await fn();
-      syncDrafts(next);
+      if (next) syncDrafts(next);
       return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -2105,6 +2159,22 @@ export function AgentRemoteSettingsPage({
           grid-template-columns: repeat(auto-fill, minmax(min(100%, 144px), 1fr));
           gap: 12px 24px;
         }
+        .ar-member-model-group { display: grid; gap: 8px; }
+        .ar-member-model-group + .ar-member-model-group {
+          border-top: 0.5px solid var(--dsw-alias-border-l2);
+          padding-top: 12px;
+        }
+        .ar-member-model-group h3 {
+          margin: 0;
+          font-size: 14px;
+          font-weight: 500;
+          color: var(--dsw-alias-label-primary);
+        }
+        .ar-member-model-group .ar-member-model-option {
+          font-size: inherit;
+          font-weight: 500;
+          color: inherit;
+        }
         .ar-agent-tags { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
         .ar-agent-tags > *, .ar-transport-tag { max-width: 100%; white-space: normal; }
         .ar-transport-tag { display: inline-flex; }
@@ -2405,14 +2475,23 @@ export function AgentRemoteSettingsPage({
               <div className="ar-settings-list">
                 <SharedMemberEditor
                   key={editor.member?.id ?? (canShare ? `invite-${snapshot.dshRemoteHost.deviceId}` : "new")}
-                  inviteApi={canShare ? api : undefined}
+                  api={api}
+                  canShare={canShare}
                   initial={editor.member}
                   localAgents={localServer.agents}
                   t={t}
                   busy={busy}
                   onClose={() => setEditor(current => current === editor ? null : current)}
                   onCreate={(input) => runAction(() => api.createSharedMember(input))}
-                  onUpdate={(input) => runAction(() => api.updateSharedMember(input))}
+                  onUpdate={(input, models) => runAction(async () => {
+                    if (!models) return api.updateSharedMember(input);
+                    // Apply restrictions before granting agent access, and lift them last.
+                    const saveModels = () => api.setSharedMemberAllowedModels(input.userId, models);
+                    if (models.enabled) await saveModels();
+                    const next = input.disabledAgents ? await api.updateSharedMember(input) : undefined;
+                    if (!models.enabled) await saveModels();
+                    return next;
+                  })}
                 />
               </div>
             )}

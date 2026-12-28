@@ -25,6 +25,14 @@ declare module "@deepseek-ai/dsh-client-ui-primitives/client" {
       RefAttributes<HTMLButtonElement>
   >;
 
+  export function Checkbox(props: {
+    checked: boolean;
+    onChange: (next: boolean) => void;
+    label: string;
+    title?: string | undefined;
+    className?: string | undefined;
+  }): JSX.Element;
+
   export function Switch(props: {
     checked: boolean;
     onChange: (next: boolean) => void;
