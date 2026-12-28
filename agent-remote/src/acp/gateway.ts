@@ -13,6 +13,7 @@ import {
   RequestError,
   type AgentConnection,
   type AgentContext,
+  type AvailableCommand,
   type ContentBlock,
   type PermissionOption,
   type QuotaPool,
@@ -31,7 +32,7 @@ import {
   type TokenTotals,
 } from "@botiverse/oar";
 import type { ServedMcpTools } from "@botiverse/oar/mcp";
-import { approvalOf, promptAndWait } from "@botiverse/oar/observe";
+import { approvalOf, promptAndWait, userQuestionOf } from "@botiverse/oar/observe";
 import { eq } from "drizzle-orm";
 import {
   computeEffectiveAgents,
@@ -70,8 +71,18 @@ import {
   assertPlacementAllowed,
   probeSandboxCapabilities,
 } from "../sandbox/index.ts";
-import { serveWorkspaceMcp, type AuthorizeToolCallFn } from "../tools/index.ts";
+import {
+  serveWorkspaceMcp,
+  type AuthorizeToolCallFn,
+  type ExecuteBashFn,
+} from "../tools/index.ts";
 import { assertSafeClientWorkspaceCwd } from "../tools/workspace-path.ts";
+import {
+  buildAcpFormElicitationRequest,
+  mapAcpElicitationResponseToOarAnswer,
+  mapOarCommandsToAcp,
+  resolveClientTerminalCwd,
+} from "./capabilities.ts";
 import {
   MODEL_CONFIG_ID,
   REASONING_EFFORT_CONFIG_ID,
@@ -85,11 +96,13 @@ import {
   appendAcpSessionEvent,
   copyAcpSessionEvents,
   createAcpSession,
+  deleteUserAcpSession,
   getAcpSessionEvents,
   getNextSessionEventSeq,
   getUserAcpSession,
   listUserAcpSessions,
   updateAcpSession,
+  type StoredAcpSessionRow,
 } from "./store.ts";
 
 export interface AuthenticatedSshUser {
@@ -440,6 +453,61 @@ export async function serveAcpOverChannel(
   const managedSessions = new Map<string, ActiveManagedSession>();
   let connectionClosed = false;
   let isDshClient = false;
+  let clientSupportsTerminal = false;
+  let clientSupportsFormElicitation = false;
+  let cachedAvailableCommands: AvailableCommand[] | null = null;
+  let pendingCommandsRead: Promise<AvailableCommand[]> | null = null;
+
+  const readAvailableCommands = async (cwd: string): Promise<AvailableCommand[]> => {
+    if (cachedAvailableCommands !== null) {
+      return cachedAvailableCommands;
+    }
+    const reader = admission.runtime.commands;
+    if (typeof reader !== "function") {
+      cachedAvailableCommands = [];
+      return cachedAvailableCommands;
+    }
+    if (!pendingCommandsRead) {
+      pendingCommandsRead = (async () => {
+        try {
+          const result = await reader(admission.installation, {
+            cwd,
+            timeoutMs: 5_000,
+          });
+          if (result.kind === "ok") {
+            cachedAvailableCommands = mapOarCommandsToAcp(result.items);
+          } else {
+            cachedAvailableCommands = [];
+          }
+        } catch {
+          cachedAvailableCommands = [];
+        }
+        return cachedAvailableCommands;
+      })();
+    }
+    return pendingCommandsRead;
+  };
+
+  const notifyAvailableCommands = (
+    managed: ActiveManagedSession,
+    client: AgentContext,
+  ): void => {
+    void (async () => {
+      const availableCommands = await readAvailableCommands(managed.workspaceRoot);
+      if (availableCommands.length === 0 || managed.disposed || connectionClosed) {
+        return;
+      }
+      await client
+        .notify("session/update", {
+          sessionId: managed.sessionId,
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands,
+          },
+        })
+        .catch(() => {});
+    })();
+  };
 
   const QUOTA_CACHE_TTL_MS = 30_000;
   let cachedQuotaPools: { pools: QuotaPool[]; fetchedAt: number } | null = null;
@@ -674,14 +742,42 @@ export async function serveAcpOverChannel(
       }
     });
 
-    // Route native OAR `approvals: "host"` toApp requests to ACP `session/request_permission`.
+    // Route native OAR `userQuestions: "host"` & `approvals: "host"` toApp requests.
     managed.unsubscribeRawEvents = oarSession.rawEvents((record) => {
       if (
-        record.kind === "request" &&
-        record.direction === "toApp" &&
-        record.body.kind === "native" &&
-        oarSession.answerApproval
+        record.kind !== "request" ||
+        record.direction !== "toApp" ||
+        record.body.kind !== "native"
       ) {
+        return;
+      }
+
+      if (oarSession.answerQuestion && clientSupportsFormElicitation) {
+        const questionPrompt = userQuestionOf(record.body.type, record.body.native);
+        if (questionPrompt) {
+          void (async () => {
+            try {
+              const elicitationReq = buildAcpFormElicitationRequest(
+                managed.sessionId,
+                questionPrompt,
+              );
+              const res = await client.request("elicitation/create", elicitationReq);
+              const answer = mapAcpElicitationResponseToOarAnswer(questionPrompt, res);
+              await oarSession.answerQuestion?.(record.id, answer);
+            } catch {
+              await oarSession
+                .answerQuestion?.(record.id, {
+                  kind: "declined",
+                  reason: "Question elicitation failed",
+                })
+                .catch(() => {});
+            }
+          })();
+          return;
+        }
+      }
+
+      if (oarSession.answerApproval) {
         const prompt = approvalOf(record.body.type, record.body.native);
         if (!prompt) return;
 
@@ -819,6 +915,7 @@ export async function serveAcpOverChannel(
       tokenFileDir: managed.sessionTempDir,
       env: managed.extraEnv,
       model,
+      enableUserQuestions: clientSupportsFormElicitation,
     };
 
     const tryOpen = (opts: { resume?: string; effort?: string }) =>
@@ -908,12 +1005,148 @@ export async function serveAcpOverChannel(
     return nextOarSession;
   };
 
+  const buildTerminalBashExecutor = (
+    sessionId: string,
+    sessionCwd: string,
+    client: AgentContext,
+  ): ExecuteBashFn | undefined => {
+    if (!clientSupportsTerminal) {
+      return undefined;
+    }
+    return async (req) => {
+      if (req.signal.aborted || connectionClosed) {
+        return { text: "aborted: true", isError: true };
+      }
+      const cwd = resolveClientTerminalCwd(sessionCwd, req.cwd);
+      let terminalId: string;
+      try {
+        const created = await client.request("terminal/create", {
+          sessionId,
+          command: req.command,
+          cwd,
+          outputByteLimit: 128 * 1024,
+        });
+        terminalId = created.terminalId;
+      } catch {
+        // Fall back seamlessly to regular MCP Bash if client rejects terminal/create.
+        return null;
+      }
+
+      const toolCallId = `term_${crypto.randomUUID()}`;
+      await client
+        .notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId,
+            title: req.command,
+            name: "Bash",
+            kind: "execute",
+            status: "in_progress",
+            content: [{ type: "terminal", terminalId }],
+          },
+        })
+        .catch(() => {});
+
+      let timedOut = false;
+      let aborted = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+      const killTerminal = () => {
+        void client.request("terminal/kill", { sessionId, terminalId }).catch(() => {});
+      };
+
+      const onAbort = () => {
+        aborted = true;
+        killTerminal();
+      };
+      req.signal.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        const waitPromise = client.request("terminal/wait_for_exit", {
+          sessionId,
+          terminalId,
+        });
+        const exitResult = await new Promise<{
+          exitCode?: number | null;
+          signal?: string | null;
+        }>((resolve, reject) => {
+          timeoutHandle = setTimeout(() => {
+            timedOut = true;
+            killTerminal();
+          }, req.timeoutMs);
+          waitPromise.then(resolve, reject);
+        });
+
+        let outputText = "";
+        let truncated = false;
+        try {
+          const outputRes = await client.request("terminal/output", {
+            sessionId,
+            terminalId,
+          });
+          outputText = outputRes.output;
+          truncated = Boolean(outputRes.truncated);
+        } catch {
+          // Best-effort output read
+        }
+
+        const exitCode = exitResult.exitCode ?? null;
+        const ok = exitCode === 0 && !timedOut && !aborted;
+
+        await client
+          .notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              status: ok ? "completed" : "failed",
+              content: [{ type: "terminal", terminalId }],
+            },
+          })
+          .catch(() => {});
+
+        const formatted = [
+          `exitCode: ${exitCode ?? "null"}`,
+          exitResult.signal ? `signal: ${exitResult.signal}` : null,
+          timedOut ? "timedOut: true" : null,
+          aborted ? "aborted: true" : null,
+          truncated ? "truncated: true" : null,
+          outputText ? `output:\n${outputText}` : null,
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        return { text: formatted, isError: !ok };
+      } catch (err) {
+        await client
+          .notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              status: "failed",
+              content: [{ type: "terminal", terminalId }],
+            },
+          })
+          .catch(() => {});
+        const msg = err instanceof Error ? err.message : String(err);
+        return { text: `terminal execution failed: ${msg}`, isError: true };
+      } finally {
+        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+        req.signal.removeEventListener("abort", onAbort);
+        await client.request("terminal/release", { sessionId, terminalId }).catch(() => {});
+      }
+    };
+  };
+
   const startToolsBackend = async (params: {
     sessionId: string;
     sessionCwd: string;
     tools: "client" | "sandbox";
     sessionTempDir?: string;
     authorizeToolCall: AuthorizeToolCallFn;
+    executeBash?: ExecuteBashFn;
     existingClientStubDir?: string;
   }): Promise<{
     workspaceRoot: string;
@@ -937,6 +1170,7 @@ export async function serveAcpOverChannel(
           workspaceRoot,
           bashMode: "host",
           authorizeToolCall: params.authorizeToolCall,
+          executeBash: params.executeBash,
         });
         const localAuthHeader = sandboxMcpServer.server.headers?.Authorization ?? "";
         const localToken = localAuthHeader.replace(/^Bearer\s+/i, "");
@@ -977,6 +1211,7 @@ export async function serveAcpOverChannel(
             clientMcpToken: options.execCommand.mcpToken,
             openReverseStream: options.openReverseStream,
             authorizeToolCall: params.authorizeToolCall,
+            executeBash: params.executeBash,
           });
           mcpEndpoint = {
             url: clientMcpBridge.url,
@@ -1157,12 +1392,18 @@ export async function serveAcpOverChannel(
     let mcpPortForRelay: number | undefined;
 
     try {
+      const executeBash = buildTerminalBashExecutor(
+        params.sessionId,
+        params.sessionCwd,
+        params.client,
+      );
       const backend = await startToolsBackend({
         sessionId: params.sessionId,
         sessionCwd: params.sessionCwd,
         tools: params.selectedTools,
         sessionTempDir,
         authorizeToolCall,
+        executeBash,
       });
       workspaceRoot = backend.workspaceRoot;
       clientStubDir = backend.clientStubDir;
@@ -1281,17 +1522,26 @@ export async function serveAcpOverChannel(
       // A binary choice lets the DSH adapter forward each decision to native approval.
       const name = params.clientInfo?.name;
       isDshClient = name === "@zaimokuza/dsh-acp-adapter" || name === "dsh-agent-share";
+      clientSupportsTerminal = Boolean(params.clientCapabilities?.terminal);
+      clientSupportsFormElicitation = Boolean(params.clientCapabilities?.elicitation?.form);
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentCapabilities: {
           loadSession: true,
-          ...(supportsImagePrompt ? { promptCapabilities: { image: true } } : {}),
+          promptCapabilities: {
+            embeddedContext: true,
+            ...(supportsImagePrompt ? { image: true } : {}),
+          },
           mcpCapabilities: {
             http: true,
           },
           sessionCapabilities: {
             list: {},
             fork: {},
+            resume: {},
+            close: {},
+            delete: {},
+            title: {},
           },
           ...(typeof admission.runtime.accountUsage === "function" ? { quota: {} } : {}),
         },
@@ -1344,6 +1594,7 @@ export async function serveAcpOverChannel(
           initialNextSeq: 0,
         });
         syncDshServers(managed, params.mcpServers);
+        notifyAvailableCommands(managed, client);
 
         return {
           sessionId,
@@ -1406,6 +1657,7 @@ export async function serveAcpOverChannel(
                 dshRoutes: [...(managed.clientMcpBridge?.dshRoutes.values() ?? [])],
                 tokenFileDir: managed.sessionTempDir, env: managed.extraEnv,
                 model: effective.model, effort: effective.effort, resumeNativeSessionId: nativeId,
+                enableUserQuestions: clientSupportsFormElicitation,
               }),
               fork: {},
             });
@@ -1447,13 +1699,14 @@ export async function serveAcpOverChannel(
           });
           copyAcpSessionEvents(tx, source.id, sessionId, { excludeUsageUpdates: !child });
         });
+        notifyAvailableCommands(managed, client);
         return { sessionId, configOptions: config.configOptions, _meta: { "agent-share/forkMode": child ? "native" : "text" } };
       } catch (error) {
         await disposeManagedSession(managed);
         throw error;
       }
     })
-    .onRequest("session/set_config_option", async ({ params }) => {
+    .onRequest("session/set_config_option", async ({ params, client }) => {
       const managed = managedSessions.get(params.sessionId);
       if (!managed || managed.disposed) {
         throw RequestError.invalidParams(
@@ -1542,6 +1795,11 @@ export async function serveAcpOverChannel(
             tools: nextTools,
             sessionTempDir: managed.sessionTempDir,
             authorizeToolCall: managed.authorizeToolCall,
+            executeBash: buildTerminalBashExecutor(
+              managed.sessionId,
+              managed.cwd,
+              client,
+            ),
             existingClientStubDir: managed.clientStubDir,
           });
 
@@ -1738,11 +1996,24 @@ export async function serveAcpOverChannel(
           userId: options.user.id,
           agentId: options.execCommand.agentId,
         });
+        const autoTitle = !existingRow?.title ? deriveSessionTitle(historyText) : undefined;
         updateAcpSession(options.db, managed.sessionId, {
           nativeSessionId: liveOarSession.id,
           ...(history && run.kind === "ended" && run.outcome.kind === "completed" ? { pendingForkSeq: null } : {}),
-          ...(!existingRow?.title ? { title: deriveSessionTitle(historyText) } : {}),
+          ...(autoTitle ? { title: autoTitle } : {}),
         });
+        if (autoTitle) {
+          await client
+            .notify("session/update", {
+              sessionId: managed.sessionId,
+              update: {
+                sessionUpdate: "session_info_update",
+                title: autoTitle,
+                updatedAt: new Date().toISOString(),
+              },
+            })
+            .catch(() => {});
+        }
 
         if (
           run.kind === "ended" &&
@@ -1847,53 +2118,162 @@ export async function serveAcpOverChannel(
         });
       }
 
-      let managed = managedSessions.get(row.id);
-      let configOptions = managed
-        ? buildSessionConfigOptions({
-            usableModels: managed.usableModels,
-            preferredModel: managed.selectedModel,
-            preferredEffort: managed.selectedEffort,
-            toolsConfig: buildToolsConfig(managed.selectedTools),
-          }).configOptions
-        : undefined;
-
-      if (!managed) {
-        const sessionCwd = params.cwd || row.cwd;
-        const restoredTools: "client" | "sandbox" =
-          row.toolsLocation === "sandbox" || row.toolsLocation === "client"
-            ? row.toolsLocation
-            : options.execCommand.tools;
-        if (options.localMode && restoredTools === "client") {
-          validateLocalClientCwd(sessionCwd, restoredTools);
-        }
-        const usableModels = await discoverModelsForCwd(sessionCwd, restoredTools);
-        const builtConfig = buildSessionConfigOptions({
-          usableModels,
-          preferredModel: row.model,
-          preferredEffort: row.effort,
-          toolsConfig: buildToolsConfig(restoredTools),
-        });
-        const nextSeq = getNextSessionEventSeq(options.db, row.id);
-        managed = await prepareManagedSession({
-          sessionId: row.id,
-          sessionCwd,
-          selectedTools: restoredTools,
-          client,
-          resumeNativeSessionId: row.nativeSessionId ?? undefined,
-          usableModels,
-          selectedModel: builtConfig.selectedModel,
-          selectedEffort: builtConfig.selectedEffort,
-          hasCompletedTurn:
-            row.pendingForkSeq === null &&
-            historyUpdates.some((u) => u.sessionUpdate !== "usage_update"),
-          initialNextSeq: nextSeq,
-        });
-        configOptions = builtConfig.configOptions;
+      const restored = await restoreManagedSession(
+        row,
+        { cwd: params.cwd, mcpServers: params.mcpServers },
+        client,
+        row.pendingForkSeq === null &&
+          historyUpdates.some((u) => u.sessionUpdate !== "usage_update"),
+      );
+      return restored.configOptions ? { configOptions: restored.configOptions } : {};
+    })
+    .onRequest("session/resume", async ({ params, client }) => {
+      const row = getUserAcpSession(options.db, {
+        sessionId: params.sessionId,
+        userId: options.user.id,
+        agentId: options.execCommand.agentId,
+      });
+      if (!row) {
+        throw RequestError.resourceNotFound(params.sessionId);
       }
-      syncDshServers(managed, params.mcpServers);
 
-      return configOptions ? { configOptions } : {};
+      requireDshWorkspace(row.toolsLocation);
+      const hasHistory =
+        row.pendingForkSeq === null &&
+        getAcpSessionEvents(options.db, row.id).some(
+          (u) => u.sessionUpdate !== "usage_update",
+        );
+      const restored = await restoreManagedSession(
+        row,
+        { cwd: params.cwd, mcpServers: params.mcpServers },
+        client,
+        hasHistory,
+      );
+      return restored.configOptions ? { configOptions: restored.configOptions } : {};
+    })
+    .onRequest("session/close", async ({ params }) => {
+      const row = getUserAcpSession(options.db, {
+        sessionId: params.sessionId,
+        userId: options.user.id,
+        agentId: options.execCommand.agentId,
+      });
+      if (!row) {
+        throw RequestError.resourceNotFound(params.sessionId);
+      }
+      const managed = managedSessions.get(row.id);
+      if (managed) {
+        await disposeManagedSession(managed);
+      }
+      return {};
+    })
+    .onRequest("session/delete", async ({ params }) => {
+      const row = getUserAcpSession(options.db, {
+        sessionId: params.sessionId,
+        userId: options.user.id,
+        agentId: options.execCommand.agentId,
+      });
+      if (!row) {
+        throw RequestError.resourceNotFound(params.sessionId);
+      }
+      const managed = managedSessions.get(row.id);
+      if (managed) {
+        await disposeManagedSession(managed);
+      }
+      deleteUserAcpSession(options.db, {
+        sessionId: row.id,
+        userId: options.user.id,
+        agentId: options.execCommand.agentId,
+      });
+      const stubDir = path.resolve(
+        options.dataDir,
+        "client-stubs",
+        options.user.id,
+        row.id,
+      );
+      fs.rmSync(stubDir, { recursive: true, force: true });
+      return {};
+    })
+    .onRequest("session/set_title", async ({ params, client }) => {
+      const row = getUserAcpSession(options.db, {
+        sessionId: params.sessionId,
+        userId: options.user.id,
+        agentId: options.execCommand.agentId,
+      });
+      if (!row) {
+        throw RequestError.resourceNotFound(params.sessionId);
+      }
+      const normalized = deriveSessionTitle(params.title);
+      if (!normalized) {
+        throw RequestError.invalidParams("Session title cannot be empty.");
+      }
+      updateAcpSession(options.db, row.id, { title: normalized });
+      await client
+        .notify("session/update", {
+          sessionId: row.id,
+          update: {
+            sessionUpdate: "session_info_update",
+            title: normalized,
+            updatedAt: new Date().toISOString(),
+          },
+        })
+        .catch(() => {});
+      return { title: normalized };
     });
+
+  async function restoreManagedSession(
+    row: StoredAcpSessionRow,
+    params: { cwd?: string; mcpServers?: unknown },
+    client: AgentContext,
+    hasCompletedTurn: boolean,
+  ): Promise<{
+    managed: ActiveManagedSession;
+    configOptions: ReturnType<typeof buildSessionConfigOptions>["configOptions"];
+  }> {
+    let managed = managedSessions.get(row.id);
+    let configOptions = managed
+      ? buildSessionConfigOptions({
+          usableModels: managed.usableModels,
+          preferredModel: managed.selectedModel,
+          preferredEffort: managed.selectedEffort,
+          toolsConfig: buildToolsConfig(managed.selectedTools),
+        }).configOptions
+      : undefined;
+
+    if (!managed) {
+      const sessionCwd = params.cwd || row.cwd;
+      const restoredTools: "client" | "sandbox" =
+        row.toolsLocation === "sandbox" || row.toolsLocation === "client"
+          ? row.toolsLocation
+          : options.execCommand.tools;
+      if (options.localMode && restoredTools === "client") {
+        validateLocalClientCwd(sessionCwd, restoredTools);
+      }
+      const usableModels = await discoverModelsForCwd(sessionCwd, restoredTools);
+      const builtConfig = buildSessionConfigOptions({
+        usableModels,
+        preferredModel: row.model,
+        preferredEffort: row.effort,
+        toolsConfig: buildToolsConfig(restoredTools),
+      });
+      const nextSeq = getNextSessionEventSeq(options.db, row.id);
+      managed = await prepareManagedSession({
+        sessionId: row.id,
+        sessionCwd,
+        selectedTools: restoredTools,
+        client,
+        resumeNativeSessionId: row.nativeSessionId ?? undefined,
+        usableModels,
+        selectedModel: builtConfig.selectedModel,
+        selectedEffort: builtConfig.selectedEffort,
+        hasCompletedTurn,
+        initialNextSeq: nextSeq,
+      });
+      configOptions = builtConfig.configOptions;
+    }
+    syncDshServers(managed, params.mcpServers);
+    notifyAvailableCommands(managed, client);
+    return { managed, configOptions };
+  }
 
   const isSplitTransport =
     "readable" in options.channel &&

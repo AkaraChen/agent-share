@@ -185,6 +185,33 @@ export function getUserAcpSession(
   return row ?? null;
 }
 
+export function deleteUserAcpSession(
+  db: AppDatabase,
+  params: {
+    sessionId: string;
+    userId: string;
+    agentId: string;
+  },
+): boolean {
+  const existing = getUserAcpSession(db, params);
+  if (!existing) {
+    return false;
+  }
+  db.delete(acpSessionEvents)
+    .where(eq(acpSessionEvents.sessionId, existing.id))
+    .run();
+  db.delete(acpSessions)
+    .where(
+      and(
+        eq(acpSessions.id, existing.id),
+        eq(acpSessions.userId, params.userId),
+        eq(acpSessions.agentId, params.agentId),
+      ),
+    )
+    .run();
+  return true;
+}
+
 export function getAcpSessionEvents(db: AppDatabase, sessionId: string, beforeSeq?: number): SessionUpdate[] {
   const rows = db
     .select()
