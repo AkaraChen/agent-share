@@ -1,4 +1,5 @@
 import { integer, sqliteTable, text, uniqueIndex, index } from "drizzle-orm/sqlite-core";
+import type { AllowedModels } from "../contracts/index.ts";
 
 export const user = sqliteTable("user", {
   id: text("id").primaryKey(),
@@ -15,6 +16,9 @@ export const user = sqliteTable("user", {
   banReason: text("ban_reason"),
   banExpires: integer("ban_expires", { mode: "timestamp_ms" }),
   disabledAgents: text("disabled_agents").notNull().default("[]"),
+  allowedModels: text("allowed_models")
+    .notNull()
+    .default(JSON.stringify({ enabled: false, models: {} } satisfies AllowedModels)),
 });
 
 export const session = sqliteTable(

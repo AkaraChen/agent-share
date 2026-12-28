@@ -18,6 +18,15 @@ export const UsernameSchema = z
 
 export const PasswordSchema = z.string().min(8).max(128);
 
+export const AllowedModelsSchema = z.strictObject({
+  enabled: z.boolean(),
+  models: z.record(
+    z.string().trim().min(1),
+    z.array(z.string().trim().min(1)).transform((ids) => [...new Set(ids)]),
+  ),
+});
+export type AllowedModels = z.infer<typeof AllowedModelsSchema>;
+
 export const OpenSshPublicKeySchema = z
   .string()
   .trim()
