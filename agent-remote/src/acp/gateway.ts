@@ -92,6 +92,7 @@ import {
   resolveEffectiveOarModelAndEffort,
 } from "./model-catalog.ts";
 import { forkHistory, withForkHistory } from "./fork-history.ts";
+import { createMemberModelFilter } from "./member-models.ts";
 import {
   appendAcpSessionEvent,
   copyAcpSessionEvents,
@@ -1522,6 +1523,12 @@ export async function serveAcpOverChannel(
   const supportsNativeFork = !installedCaps.refusedSessionOptions?.fork;
   const supportsImagePrompt =
     options.execCommand.placement === "outside" && Boolean(installedCaps.images);
+  const modelsForMember = createMemberModelFilter(
+    options.db,
+    options.user.id,
+    options.execCommand.agentId,
+    installedCaps.refusedSessionOptions,
+  );
 
   const acpApp = createAcpAgentApp({ name: "agent-remote" })
     .onRequest("initialize", async ({ params }) => {
@@ -1574,7 +1581,7 @@ export async function serveAcpOverChannel(
 
       const usableModels = await discoverModelsForCwd(sessionCwd, initialTools);
       const builtConfig = buildSessionConfigOptions({
-        usableModels,
+        usableModels: modelsForMember(usableModels),
         toolsConfig: buildToolsConfig(initialTools),
       });
 
@@ -1640,7 +1647,8 @@ export async function serveAcpOverChannel(
       const initialNextSeq = getNextSessionEventSeq(options.db, source.id);
       const usableModels = await discoverModelsForCwd(sessionCwd, selectedTools);
       const config = buildSessionConfigOptions({
-        usableModels, preferredModel: source.model, preferredEffort: source.effort,
+        usableModels: modelsForMember(usableModels),
+        preferredModel: source.model, preferredEffort: source.effort,
         toolsConfig: buildToolsConfig(selectedTools),
       });
       const sessionId = crypto.randomUUID();
@@ -1727,8 +1735,12 @@ export async function serveAcpOverChannel(
         );
       }
 
+      const usableModels = modelsForMember(
+        managed.usableModels,
+        params.configId === MODEL_CONFIG_ID ? undefined : managed.selectedModel,
+      );
       const currentBuilt = buildSessionConfigOptions({
-        usableModels: managed.usableModels,
+        usableModels,
         preferredModel: managed.selectedModel,
         preferredEffort: managed.selectedEffort,
         toolsConfig: buildToolsConfig(managed.selectedTools),
@@ -1856,7 +1868,7 @@ export async function serveAcpOverChannel(
         }
 
         const updatedBuilt = buildSessionConfigOptions({
-          usableModels: managed.usableModels,
+          usableModels,
           preferredModel: managed.selectedModel,
           preferredEffort: managed.selectedEffort,
           toolsConfig: buildToolsConfig(managed.selectedTools),
@@ -1894,6 +1906,8 @@ export async function serveAcpOverChannel(
         prevEffective.effort !== nextEffective.effort
       ) {
         if (typeof managed.oarSession.configure === "function") {
+          // If configure throws, the native session may still be using a revoked model.
+          managed.oarDirty = true;
           const outcome = await managed.oarSession.configure({
             ...(nextEffective.model !== undefined ? { model: nextEffective.model } : {}),
             effort: nextEffective.effort ?? null,
@@ -1913,7 +1927,7 @@ export async function serveAcpOverChannel(
       });
 
       const updatedBuilt = buildSessionConfigOptions({
-        usableModels: managed.usableModels,
+        usableModels,
         preferredModel: managed.selectedModel,
         preferredEffort: managed.selectedEffort,
         toolsConfig: buildToolsConfig(managed.selectedTools),
@@ -1956,6 +1970,7 @@ export async function serveAcpOverChannel(
         sessionId: managed.sessionId, userId: options.user.id, agentId: options.execCommand.agentId,
       });
       if (!row) throw RequestError.resourceNotFound(managed.sessionId);
+      modelsForMember(managed.usableModels, managed.selectedModel);
       const history = row.pendingForkSeq === null ? undefined
         : forkHistory(getAcpSessionEvents(options.db, row.id, row.pendingForkSeq));
       if (row.pendingForkSeq !== null && !history) throw RequestError.invalidParams("Fork history is unavailable.");
@@ -2238,14 +2253,15 @@ export async function serveAcpOverChannel(
     configOptions: ReturnType<typeof buildSessionConfigOptions>["configOptions"];
   }> {
     let managed = managedSessions.get(row.id);
-    let configOptions = managed
+    const restored = managed
       ? buildSessionConfigOptions({
-          usableModels: managed.usableModels,
+          usableModels: modelsForMember(managed.usableModels),
           preferredModel: managed.selectedModel,
           preferredEffort: managed.selectedEffort,
           toolsConfig: buildToolsConfig(managed.selectedTools),
-        }).configOptions
+        })
       : undefined;
+    let configOptions = restored?.configOptions;
 
     if (!managed) {
       const sessionCwd = params.cwd || row.cwd;
@@ -2258,7 +2274,7 @@ export async function serveAcpOverChannel(
       }
       const usableModels = await discoverModelsForCwd(sessionCwd, restoredTools);
       const builtConfig = buildSessionConfigOptions({
-        usableModels,
+        usableModels: modelsForMember(usableModels),
         preferredModel: row.model,
         preferredEffort: row.effort,
         toolsConfig: buildToolsConfig(restoredTools),
@@ -2277,6 +2293,17 @@ export async function serveAcpOverChannel(
         initialNextSeq: nextSeq,
       });
       configOptions = builtConfig.configOptions;
+    } else if (
+      restored &&
+      (managed.selectedModel !== restored.selectedModel || managed.selectedEffort !== restored.selectedEffort)
+    ) {
+      // A permission change can invalidate the model in an already open session.
+      if (managed.activeTurnAbort) {
+        throw RequestError.invalidParams("Cannot change session configuration while a turn is running.");
+      }
+      managed.selectedModel = restored.selectedModel;
+      managed.selectedEffort = restored.selectedEffort;
+      managed.oarDirty = true;
     }
     syncDshServers(managed, params.mcpServers);
     notifyAvailableCommands(managed, client);

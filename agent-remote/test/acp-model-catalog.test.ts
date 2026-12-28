@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { rejects } from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,6 +8,7 @@ import {
   client as createAcpClientApp,
   ndJsonStream,
   PROTOCOL_VERSION,
+  type NewSessionRequest,
   type SessionConfigOption,
 } from "@agentclientprotocol/sdk";
 import {
@@ -21,6 +23,7 @@ import {
   type SessionConfiguration,
   type SessionOptions,
 } from "@botiverse/oar";
+import { eq } from "drizzle-orm";
 import {
   DEFAULT_MODEL_CACHE_TTL_MS,
   WORKSPACE_TOOLS_CONFIG_ID,
@@ -32,6 +35,7 @@ import {
   warmModelCatalogsInBackground,
   type AuthenticatedSshUser,
 } from "../src/acp/index.ts";
+import type { AllowedModels } from "../src/contracts/index.ts";
 import { acpSessions, openDatabase, user as userTable, type DatabaseContext } from "../src/db/index.ts";
 import { runEmbeddedMigrations } from "../src/db/migrate.ts";
 import { probeSandboxCapabilities } from "../src/sandbox/index.ts";
@@ -81,6 +85,13 @@ function createTestDbAndUser(): { dbCtx: DatabaseContext; user: AuthenticatedSsh
   return { dbCtx, user: testUser };
 }
 
+function setAllowedModels({ db }: DatabaseContext, userId: string, policy: AllowedModels) {
+  db.update(userTable)
+    .set({ allowedModels: JSON.stringify(policy) })
+    .where(eq(userTable.id, userId))
+    .run();
+}
+
 function createInMemoryDuplexPair() {
   const c2s = new PassThrough();
   const s2c = new PassThrough();
@@ -102,6 +113,7 @@ function createCatalogTestRuntime(params: {
   id?: string;
   listModelsResult?: ListModelsResult | (() => Promise<ListModelsResult>);
   omitListModels?: boolean;
+  refuseModel?: boolean;
   configureMode?: "none" | "accept" | "reject";
   failResumeOnce?: boolean;
   failOnEffort?: boolean;
@@ -114,6 +126,7 @@ function createCatalogTestRuntime(params: {
 
   const baseDef = {
     id,
+    ...(params.refuseModel ? { refusedSessionOptions: { model: "unsupported" } } : {}),
     installation: async () => ({
       kind: "available" as const,
       via: "executable" as const,
@@ -766,6 +779,148 @@ describe("ACP gateway configOptions & session/set_config_option E2E", () => {
       expect(recordedOpens[2]!.options.effort).toBeUndefined();
     } finally {
       await conn2.close();
+      dbCtx.close();
+    }
+  });
+
+  it("applies live model permissions to selection, prompts, session/load and session/resume", async () => {
+    const cwd = createTempDir("acp-allowed-models-");
+    const { dbCtx, user } = createTestDbAndUser();
+    const recordedOpens: RecordedSessionOpen[] = [];
+    const runtime = createCatalogTestRuntime({
+      listModelsResult: { kind: "ok", models: sampleModels },
+      recordedOpens,
+    });
+    const allow = (...ids: string[]) =>
+      setAllowedModels(dbCtx, user.id, { enabled: true, models: { [runtime.id]: ids } });
+    allow("claude-opus", "orchestrator");
+
+    const conn = await connectAcpClient(runtime, dbCtx, user, cwd);
+    const client = conn.clientConn;
+    const session: NewSessionRequest = { cwd, mcpServers: [] };
+    let sessionId: string;
+    try {
+      const created = await client.request("session/new", session);
+      sessionId = created.sessionId;
+      expect(created.configOptions).toMatchObject([
+        { id: "model", currentValue: "claude-opus", options: [{ value: "claude-opus" }, { value: "orchestrator" }] },
+        { id: "reasoning_effort", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
+      ]);
+
+      const select = (value: string) =>
+        client.request("session/set_config_option", { sessionId, configId: "model", value });
+      const prompt = () =>
+        client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "hello" }] });
+      await rejects(select("gemini-neon"), { code: -32602 });
+      await select("orchestrator");
+      await prompt();
+      expect(recordedOpens[0]?.options.model).toBe("orchestrator");
+
+      allow("claude-opus");
+      await rejects(prompt(), { code: -32602 });
+      await rejects(select("orchestrator"), { code: -32602 });
+      const loaded = await client.request("session/load", { sessionId, ...session });
+      expect(loaded.configOptions?.[0]).toMatchObject({ currentValue: "claude-opus" });
+      await prompt();
+      expect(recordedOpens[1]?.options.model).toBe("claude-opus");
+
+      allow("orchestrator");
+      const resumed = await client.request("session/resume", { sessionId, ...session });
+      expect(resumed.configOptions?.[0]).toMatchObject({
+        currentValue: "orchestrator",
+        options: [{ value: "orchestrator" }],
+      });
+      await prompt();
+      expect(recordedOpens[2]?.options.model).toBe("orchestrator");
+    } finally {
+      await conn.close();
+    }
+
+    allow("gemini-neon");
+    const reconnected = await connectAcpClient(runtime, dbCtx, user, cwd);
+    try {
+      const loaded = await reconnected.clientConn.request("session/load", { sessionId, ...session });
+      expect(loaded.configOptions?.[0]).toMatchObject({
+        currentValue: "gemini-neon", options: [{ value: "gemini-neon" }],
+      });
+      allow("claude-opus");
+      const changed = await reconnected.clientConn.request("session/set_config_option", {
+        sessionId, configId: "model", value: "claude-opus",
+      });
+      expect(changed.configOptions[0]).toMatchObject({
+        currentValue: "claude-opus", options: [{ value: "claude-opus" }],
+      });
+    } finally {
+      await reconnected.close();
+      dbCtx.close();
+    }
+  });
+
+  it("shares discovery but keeps each member's model selection private", async () => {
+    const cwd = createTempDir("acp-model-cache-");
+    const { dbCtx, user } = createTestDbAndUser();
+    const other = { ...user, id: "other", username: "other", role: "user" };
+    const now = new Date();
+    dbCtx.db.insert(userTable).values({
+      id: other.id, name: other.name, username: other.username, email: "other@example.com",
+      createdAt: now, updatedAt: now,
+    }).run();
+
+    let calls = 0;
+    const runtime = createCatalogTestRuntime({
+      listModelsResult: async () => {
+        calls++;
+        return { kind: "ok", models: sampleModels };
+      },
+      recordedOpens: [],
+    });
+    const models = { [runtime.id]: ["claude-opus"] };
+    setAllowedModels(dbCtx, user.id, { enabled: true, models });
+    setAllowedModels(dbCtx, other.id, { enabled: false, models });
+    const restricted = await connectAcpClient(runtime, dbCtx, user, cwd);
+    const unrestricted = await connectAcpClient(runtime, dbCtx, other, cwd);
+    try {
+      const session: NewSessionRequest = { cwd, mcpServers: [] };
+      const first = await restricted.clientConn.request("session/new", session);
+      const second = await unrestricted.clientConn.request("session/new", session);
+      expect(first.configOptions?.[0]).toMatchObject({ options: [{ value: "claude-opus" }] });
+      expect(second.configOptions?.[0]).toMatchObject({
+        options: sampleModels.map(({ id }) => ({ value: id })),
+      });
+      expect(calls).toBe(1);
+    } finally {
+      await restricted.close();
+      await unrestricted.close();
+      dbCtx.close();
+    }
+  });
+
+  it("never falls back to the runtime default when no permitted model can be selected", async () => {
+    const cwd = createTempDir("acp-model-denied-");
+    const { dbCtx, user } = createTestDbAndUser();
+    const recordedOpens: RecordedSessionOpen[] = [];
+    const listModelsResult = { kind: "ok", models: sampleModels } as const;
+    const available = createCatalogTestRuntime({ recordedOpens, listModelsResult });
+    const models = { [available.id]: ["claude-opus"] };
+    try {
+      for (const [runtime, selection] of [
+        [available, { other: ["claude-opus"] }],
+        [available, { [available.id]: [] }],
+        [available, { [available.id]: ["unknown"] }],
+        [createCatalogTestRuntime({ recordedOpens, omitListModels: true }), models],
+        [createCatalogTestRuntime({ recordedOpens, listModelsResult, refuseModel: true }), models],
+      ] satisfies [Runtime, AllowedModels["models"]][]) {
+        setAllowedModels(dbCtx, user.id, { enabled: true, models: selection });
+        const conn = await connectAcpClient(runtime, dbCtx, user, cwd);
+        try {
+          await rejects(conn.clientConn.request("session/new", { cwd, mcpServers: [] }), { code: -32602 });
+        } finally {
+          await conn.close();
+        }
+      }
+      expect(recordedOpens).toHaveLength(0);
+      expect(dbCtx.db.select().from(acpSessions).all()).toHaveLength(0);
+    } finally {
       dbCtx.close();
     }
   });
