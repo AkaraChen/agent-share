@@ -3,7 +3,7 @@ import type { DshRoute } from "./dsh-mcp.ts";
 import * as crypto from "node:crypto";
 import * as http from "node:http";
 import type { Duplex } from "node:stream";
-import type { AuthorizeToolCallFn } from "../tools/index.ts";
+import type { AuthorizeToolCallFn, ExecuteBashFn } from "../tools/index.ts";
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 export const ACP_GATED_TOOLS = ["Write", "Edit", "Bash"] as const;
@@ -30,6 +30,8 @@ export interface StartClientMcpBridgeOptions {
   openReverseStream: OpenReverseTunnelStreamFn;
   /** Called before forwarding destructive `tools/call` requests to the client. */
   authorizeToolCall?: AuthorizeToolCallFn;
+  /** Optional handler to run `Bash` calls via ACP `terminal/*` instead of the SSH MCP tunnel. Returning `null` falls back to the tunnel. */
+  executeBash?: ExecuteBashFn;
 }
 
 export interface ClientMcpBridge {
@@ -157,44 +159,42 @@ export async function startClientMcpBridge(
       const signal = activeAbortController.signal;
 
       // Intercept destructive tools/call before touching the SSH tunnel.
-      if (!dsh && req.method === "POST" && options.authorizeToolCall) {
-        const toolCall = tryParseToolCall(body);
-        if (toolCall) {
-          const readOnly = !isDestructiveWorkspaceTool(toolCall.toolName);
-          if (!readOnly) {
-            let decision: { allowed: true } | { allowed: false; reason?: string };
-            try {
-              decision = await options.authorizeToolCall({
-                toolName: toolCall.toolName,
-                input: toolCall.args,
-                readOnly: false,
-                signal,
-              });
-            } catch (err) {
-              decision = {
-                allowed: false,
-                reason: err instanceof Error ? err.message : "Permission request failed",
-              };
-            }
+      const toolCall = !dsh && req.method === "POST" ? tryParseToolCall(body) : null;
+      if (toolCall && options.authorizeToolCall) {
+        const readOnly = !isDestructiveWorkspaceTool(toolCall.toolName);
+        if (!readOnly) {
+          let decision: { allowed: true } | { allowed: false; reason?: string };
+          try {
+            decision = await options.authorizeToolCall({
+              toolName: toolCall.toolName,
+              input: toolCall.args,
+              readOnly: false,
+              signal,
+            });
+          } catch (err) {
+            decision = {
+              allowed: false,
+              reason: err instanceof Error ? err.message : "Permission request failed",
+            };
+          }
 
-            if (!decision.allowed) {
-              const denialText =
-                decision.reason || `Tool "${toolCall.toolName}" was rejected by the user.`;
-              const rpcPayload = JSON.stringify({
-                jsonrpc: "2.0",
-                id: toolCall.id,
-                result: {
-                  isError: true,
-                  content: [{ type: "text", text: denialText }],
-                },
-              });
-              res.writeHead(200, {
-                "content-type": "application/json",
-                "content-length": String(Buffer.byteLength(rpcPayload, "utf8")),
-              });
-              res.end(rpcPayload);
-              return;
-            }
+          if (!decision.allowed) {
+            const denialText =
+              decision.reason || `Tool "${toolCall.toolName}" was rejected by the user.`;
+            const rpcPayload = JSON.stringify({
+              jsonrpc: "2.0",
+              id: toolCall.id,
+              result: {
+                isError: true,
+                content: [{ type: "text", text: denialText }],
+              },
+            });
+            res.writeHead(200, {
+              "content-type": "application/json",
+              "content-length": String(Buffer.byteLength(rpcPayload, "utf8")),
+            });
+            res.end(rpcPayload);
+            return;
           }
         }
       }
@@ -203,6 +203,46 @@ export async function startClientMcpBridge(
         res.writeHead(503, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "MCP request aborted" }));
         return;
+      }
+
+      // Optionally execute Bash via ACP client `terminal/*` for real-time streaming cards.
+      if (
+        toolCall &&
+        toolCall.toolName === "Bash" &&
+        options.executeBash &&
+        typeof toolCall.args.command === "string" &&
+        toolCall.args.command.trim().length > 0
+      ) {
+        const cwdArg =
+          typeof toolCall.args.cwd === "string" && toolCall.args.cwd.trim().length > 0
+            ? toolCall.args.cwd
+            : undefined;
+        const timeoutMs =
+          typeof toolCall.args.timeoutMs === "number" && Number.isFinite(toolCall.args.timeoutMs)
+            ? Math.min(Math.max(Math.trunc(toolCall.args.timeoutMs), 1000), 300_000)
+            : 30_000;
+        const delegated = await options.executeBash({
+          command: toolCall.args.command,
+          cwd: cwdArg,
+          timeoutMs,
+          signal,
+        });
+        if (delegated !== null) {
+          const rpcPayload = JSON.stringify({
+            jsonrpc: "2.0",
+            id: toolCall.id,
+            result: {
+              isError: delegated.isError,
+              content: [{ type: "text", text: delegated.text }],
+            },
+          });
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "content-length": String(Buffer.byteLength(rpcPayload, "utf8")),
+          });
+          res.end(rpcPayload);
+          return;
+        }
       }
 
       // Forward over SSH reverse tunnel (`forwardOut`) to client's `serveWorkspaceMcp`.

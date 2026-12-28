@@ -125,6 +125,7 @@ export function buildOarSessionOptions(params: {
   resumeNativeSessionId?: string;
   model?: string;
   effort?: string;
+  enableUserQuestions?: boolean;
   env?: Record<string, string | null>;
 }): SessionOptions {
   const caps = installedSessionCapabilities(params.runtime, params.installation);
@@ -187,6 +188,9 @@ export function buildOarSessionOptions(params: {
       ? { appendSystemPrompt: WORKSPACE_MCP_SYSTEM_PROMPT_APPENDIX }
       : {}),
     ...(!refused.approvals ? { approvals: "host" as const } : {}),
+    ...(params.enableUserQuestions && !refused.userQuestions
+      ? { userQuestions: "host" as const }
+      : {}),
     ...(!refused.env && env && Object.keys(env).length > 0
       ? { env }
       : {}),

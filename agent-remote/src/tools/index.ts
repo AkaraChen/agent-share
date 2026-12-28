@@ -41,11 +41,20 @@ export interface WorkspaceSandboxBashConfig {
   extraDeniedPaths?: readonly string[];
 }
 
+export type ExecuteBashFn = (req: {
+  command: string;
+  cwd?: string;
+  timeoutMs: number;
+  signal: AbortSignal;
+}) => Promise<{ text: string; isError: boolean } | null>;
+
 export interface CreateWorkspaceToolsOptions {
   workspaceRoot: string;
   bashMode?: "host" | "sandbox";
   sandbox?: WorkspaceSandboxBashConfig;
   authorizeToolCall?: AuthorizeToolCallFn;
+  /** Optional override for host Bash execution (e.g. ACP `terminal/*`). Returning `null` falls back to `runHostBash`. */
+  executeBash?: ExecuteBashFn;
 }
 
 export interface ServeWorkspaceMcpOptions extends CreateWorkspaceToolsOptions {
@@ -748,6 +757,18 @@ export function createWorkspaceTools(options: CreateWorkspaceToolsOptions): Host
         return result.exitCode === 0 && !result.timedOut
           ? textResult(output)
           : errorResult(output);
+      }
+
+      if (options.executeBash) {
+        const delegated = await options.executeBash({
+          command: input.command,
+          cwd: resolvedCwd,
+          timeoutMs,
+          signal: context.signal,
+        });
+        if (delegated !== null) {
+          return delegated.isError ? errorResult(delegated.text) : textResult(delegated.text);
+        }
       }
 
       const result = await runHostBash({
