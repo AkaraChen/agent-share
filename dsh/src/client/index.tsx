@@ -6,8 +6,10 @@ import {
   PLUGIN_ID,
   TYPERT_NAMESPACE,
   type AgentRemoteRpcApi,
+  type AllowedModels,
   type CreateSharedMemberInput,
   type DshRemoteDeviceInfo,
+  type LocalAgentModel,
   type LocalServerConfig,
   type PluginStateSnapshot,
   type RemoteServerInput,
@@ -342,6 +344,18 @@ function wrapRemoteNamespace(raw: RawRemoteNamespace): AgentRemoteRpcApi {
     },
     async clearSessionSandboxAudit(sessionId: string): Promise<SessionSandboxState> {
       return unwrapRemoteResult(await raw.clearSessionSandboxAudit(sessionId));
+    },
+    async listLocalAgentModels(agentId: string): Promise<LocalAgentModel[]> {
+      return unwrapRemoteResult(await raw.listLocalAgentModels(agentId));
+    },
+    async getSharedMemberAllowedModels(userId: string): Promise<AllowedModels> {
+      return unwrapRemoteResult(await raw.getSharedMemberAllowedModels(userId));
+    },
+    async setSharedMemberAllowedModels(
+      userId: string,
+      allowedModels: AllowedModels,
+    ): Promise<AllowedModels> {
+      return unwrapRemoteResult(await raw.setSharedMemberAllowedModels(userId, allowedModels));
     },
     async createSharedMember(
       input: CreateSharedMemberInput,

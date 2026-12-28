@@ -268,7 +268,7 @@ describe("Real DSH package & Typert manifest contracts", () => {
       events: [],
       objects: [],
     });
-    expect(typertHost.TYPERT.invocations.length).toBe(21);
+    expect(typertHost.TYPERT.invocations.length).toBe(24);
 
     for (const inv of typertHost.TYPERT.invocations) {
       if (inv.method === "updateLocalServer") {
@@ -319,6 +319,27 @@ describe("Real DSH package & Typert manifest contracts", () => {
     );
     expect(probeInv.parameters[1].acceptsUndefined).toBe(true);
     expect(probeInv.parameters[1].codec.schema.parse(undefined)).toBeUndefined();
+
+    const listModelsInv = typertHost.TYPERT.invocations.find(
+      (i: { method: string }) => i.method === "listLocalAgentModels",
+    );
+    const models = [{ id: "provider/model-a", name: "Model A" }];
+    expect(listModelsInv.parameters[0].codec.schema.safeParse(" ").success).toBe(false);
+    expect(listModelsInv.result.schema.parse(models)).toEqual(models);
+
+    const getAllowedModelsInv = typertHost.TYPERT.invocations.find(
+      (i: { method: string }) => i.method === "getSharedMemberAllowedModels",
+    );
+    const policy = { enabled: true, models: { pi: ["provider/model-a"], codex: [] } };
+    expect(getAllowedModelsInv.result.schema.parse(policy)).toEqual(policy);
+
+    const setAllowedModelsInv = typertHost.TYPERT.invocations.find(
+      (i: { method: string }) => i.method === "setSharedMemberAllowedModels",
+    );
+    const input = setAllowedModelsInv.parameters[1].codec.schema;
+    expect(input.parse(policy)).toEqual(policy);
+    expect(input.safeParse({ enabled: true, models: { pi: [" "] } }).success).toBe(false);
+    expect(setAllowedModelsInv.result.schema.parse(policy)).toEqual(policy);
   });
 });
 

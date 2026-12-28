@@ -341,6 +341,16 @@ describe("Stage 19 Path 3: Loopback web-host, sharedMembers CRUD, and skill reda
       expect(credKey).toMatch(/^[A-Z_][A-Z0-9_]*$/);
       expect(creds.get(credKey)).toBe(alice.shareSecret!);
 
+      const allowedModels = { enabled: true, models: { pi: ["provider/model-a"] } };
+      expect(await plugin.rpc.getSharedMemberAllowedModels(alice.id)).toEqual({ enabled: false, models: {} });
+      const saved = await plugin.rpc.setSharedMemberAllowedModels(alice.id, {
+        enabled: true,
+        models: { pi: ["provider/model-a", "provider/model-a"] },
+      });
+      expect(saved).toEqual(allowedModels);
+      expect(await plugin.rpc.getSharedMemberAllowedModels(alice.id)).toEqual(allowedModels);
+      await expect(plugin.rpc.listLocalAgentModels("unknown-agent")).rejects.toThrow("Agent not found");
+
       // Update disabledAgents, disable (ban), and rotate secret
       const updatedSnap = await plugin.rpc.updateSharedMember({
         userId: alice.id,
@@ -354,6 +364,7 @@ describe("Stage 19 Path 3: Loopback web-host, sharedMembers CRUD, and skill reda
       expect(updatedAlice.shareSecret).toBeTruthy();
       expect(updatedAlice.shareSecret).not.toBe(alice.shareSecret);
       expect(creds.get(credKey)).toBe(updatedAlice.shareSecret!);
+      expect(await plugin.rpc.getSharedMemberAllowedModels(alice.id)).toEqual(allowedModels);
 
       // agent_remote_manage tool strictly redacts shareSecret and ignores passwords in import_uri
       const tool = createAgentRemoteManageTool(plugin.rpc);

@@ -1,7 +1,10 @@
 import { randomBytes } from "node:crypto";
+import { AllowedModelsSchema, LocalAgentModelsSchema } from "../shared/models.ts";
 import type {
+  AllowedModels,
   CreateSharedMemberInput,
   DshCredentialsService,
+  LocalAgentModel,
   SharedMemberInfo,
   UpdateSharedMemberInput,
 } from "../shared/types.ts";
@@ -11,6 +14,10 @@ import {
 } from "./remote-servers.ts";
 
 const USERNAME_RE = /^[a-zA-Z0-9_-]{2,32}$/;
+
+function allowedModelsPath(userId: string): string {
+  return `/api/admin/users/${encodeURIComponent(userId)}/allowed-models`;
+}
 
 export function getSharedMemberSecretCredentialKey(userId: string): string {
   const upper = userId
@@ -200,6 +207,26 @@ export class LocalMembersManager {
     }
 
     return (parsed ?? {}) as T;
+  }
+
+  async listAgentModels(agentId: string): Promise<LocalAgentModel[]> {
+    const res = await this.requestAdminJson<{ models: unknown }>(
+      `/api/admin/agents/${encodeURIComponent(agentId)}/models`,
+    );
+    return LocalAgentModelsSchema.parse(res.models);
+  }
+
+  async getAllowedModels(userId: string): Promise<AllowedModels> {
+    const res = await this.requestAdminJson<{ allowedModels: unknown }>(allowedModelsPath(userId));
+    return AllowedModelsSchema.parse(res.allowedModels);
+  }
+
+  async setAllowedModels(userId: string, allowedModels: AllowedModels): Promise<AllowedModels> {
+    const res = await this.requestAdminJson<{ allowedModels: unknown }>(
+      allowedModelsPath(userId),
+      { method: "PUT", body: allowedModels },
+    );
+    return AllowedModelsSchema.parse(res.allowedModels);
   }
 
   async listMembers(): Promise<SharedMemberInfo[]> {

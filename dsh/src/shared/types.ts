@@ -1,3 +1,7 @@
+import type { AllowedModels, LocalAgentModel } from "./models.ts";
+
+export type { AllowedModels, LocalAgentModel };
+
 export type AgentPlacement = "outside" | "inside";
 export type ToolsLocation = "client" | "sandbox";
 export type RemoteAuthMode = "password" | "identity" | "device";
@@ -292,6 +296,9 @@ export interface AgentRemoteRpcApi {
     patch: UpdateSessionSandboxInput,
   ): Promise<SessionSandboxState>;
   clearSessionSandboxAudit(sessionId: string): Promise<SessionSandboxState>;
+  listLocalAgentModels(agentId: string): Promise<LocalAgentModel[]>;
+  getSharedMemberAllowedModels(userId: string): Promise<AllowedModels>;
+  setSharedMemberAllowedModels(userId: string, allowedModels: AllowedModels): Promise<AllowedModels>;
   createSharedMember(input: CreateSharedMemberInput): Promise<PluginStateSnapshot>;
   updateSharedMember(input: UpdateSharedMemberInput): Promise<PluginStateSnapshot>;
   deleteSharedMember(userId: string): Promise<PluginStateSnapshot>;

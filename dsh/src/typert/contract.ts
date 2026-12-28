@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AllowedModelsSchema, LocalAgentModelsSchema } from "../shared/models.ts";
 import { PLUGIN_ID, TYPERT_NAMESPACE } from "../shared/types.ts";
 
 export const AgentPlacementSchema = z.enum(["outside", "inside"]);
@@ -405,6 +406,24 @@ export const TYPERT_INVOCATIONS: readonly TypertInvocationDescriptor[] = Object.
     "clearSessionSandboxAudit",
     [{ name: "sessionId", schema: z.string() }],
     SessionSandboxStateSchema,
+  ),
+  defineDirectInvocation(
+    "listLocalAgentModels",
+    [{ name: "agentId", schema: z.string().trim().min(1) }],
+    LocalAgentModelsSchema,
+  ),
+  defineDirectInvocation(
+    "getSharedMemberAllowedModels",
+    [{ name: "userId", schema: z.string().trim().min(1) }],
+    AllowedModelsSchema,
+  ),
+  defineDirectInvocation(
+    "setSharedMemberAllowedModels",
+    [
+      { name: "userId", schema: z.string().trim().min(1) },
+      { name: "allowedModels", schema: AllowedModelsSchema },
+    ],
+    AllowedModelsSchema,
   ),
   defineDirectInvocation(
     "createSharedMember",

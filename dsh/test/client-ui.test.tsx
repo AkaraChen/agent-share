@@ -383,6 +383,12 @@ const noInvites = {
   async acceptAgentShareInvite(): Promise<never> { throw new Error("Unsupported"); },
 };
 
+const noSharedModels = {
+  async listLocalAgentModels(): Promise<never> { throw new Error("Unsupported"); },
+  async getSharedMemberAllowedModels(): Promise<never> { throw new Error("Unsupported"); },
+  async setSharedMemberAllowedModels(): Promise<never> { throw new Error("Unsupported"); },
+};
+
 function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
   let state: PluginStateSnapshot = structuredClone(initial);
   const calls: string[] = [];
@@ -426,6 +432,7 @@ function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
   };
 
   const namespace = {
+    ...noSharedModels,
     async getState(): Promise<RemoteResult<PluginStateSnapshot>> {
       calls.push("getState");
       return ok(structuredClone(state));
@@ -1028,7 +1035,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         {
           async $mount(descriptor: { package: string; descriptors: unknown[] }) {
             expect(descriptor.package).toBe("dsh-agent-share");
-            expect(descriptor.descriptors.length).toBe(21);
+            expect(descriptor.descriptors.length).toBe(24);
             remoteMounted = true;
             remoteNamespaceService = namespace;
             return async () => {
@@ -2130,6 +2137,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
 
     const mockApi: AgentRemoteRpcApi = {
       ...noInvites,
+      ...noSharedModels,
       async getState() {
         return {
           hostname: "dev-mac.local",
@@ -2451,6 +2459,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     try {
       const mockApi: AgentRemoteRpcApi = {
         ...noInvites,
+        ...noSharedModels,
         async getState() {
           return {
             hostname: "prod-http-box",
@@ -3395,6 +3404,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
 
     const mockApi: AgentRemoteRpcApi = {
       ...noInvites,
+      ...noSharedModels,
       async getState() {
         if (binaryState === "checking") {
           pollCount += 1;
@@ -3673,6 +3683,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
 
     const mockApi: AgentRemoteRpcApi = {
       ...noInvites,
+      ...noSharedModels,
       async getState() {
         return {
           hostname: "stage19-reg-box",

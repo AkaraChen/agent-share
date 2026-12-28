@@ -103,6 +103,7 @@ import {
   TYPERT_NAMESPACE,
   readCtxService,
   type AgentRemoteRpcApi,
+  type AllowedModels,
   type CreateSharedMemberInput,
   type DshCredentialsService,
   type DshPluginContext,
@@ -779,6 +780,18 @@ export async function createAgentRemotePlugin(
 
     async clearSessionSandboxAudit(sessionId: string) {
       return sessionSandbox.clearAudit(sessionId);
+    },
+
+    async listLocalAgentModels(agentId: string) {
+      return localMembersManager.listAgentModels(agentId);
+    },
+
+    async getSharedMemberAllowedModels(userId: string) {
+      return localMembersManager.getAllowedModels(userId);
+    },
+
+    async setSharedMemberAllowedModels(userId: string, allowedModels: AllowedModels) {
+      return localMembersManager.setAllowedModels(userId, allowedModels);
     },
 
     async createSharedMember(input: CreateSharedMemberInput) {
