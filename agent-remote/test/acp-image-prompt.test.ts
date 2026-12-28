@@ -1,0 +1,423 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { PassThrough, Readable, Writable } from "node:stream";
+import {
+  client as createAcpClientApp,
+  ndJsonStream,
+  PROTOCOL_VERSION,
+} from "@agentclientprotocol/sdk/unstable";
+import {
+  defineRuntime,
+  type ControlOutcome,
+  type Event as OarEvent,
+  type RawEvent,
+  type Runtime,
+  type Session as OarSession,
+} from "@botiverse/oar";
+import {
+  getUserAcpSession,
+  serveAcpOverChannel,
+  type AuthenticatedSshUser,
+} from "../src/acp/index.ts";
+import {
+  openDatabase,
+  user as userTable,
+  type DatabaseContext,
+} from "../src/db/index.ts";
+
+const ONE_PIXEL_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createTestDbAndUser(): { dbCtx: DatabaseContext; user: AuthenticatedSshUser } {
+  const dbCtx = openDatabase(":memory:");
+  const now = new Date();
+  const testUser: AuthenticatedSshUser = {
+    id: "user-image-prompt-test",
+    username: "tester",
+    name: "Tester",
+    role: "admin",
+    disabledAgents: [],
+  };
+  dbCtx.db
+    .insert(userTable)
+    .values({
+      id: testUser.id,
+      name: testUser.name,
+      email: "tester@example.com",
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+      username: testUser.username,
+      displayUsername: testUser.username,
+      role: testUser.role,
+      banned: false,
+      disabledAgents: "[]",
+    })
+    .run();
+  return { dbCtx, user: testUser };
+}
+
+interface CapturedPrompt {
+  input: string;
+  images?: ReadonlyArray<{ path: string; mediaType?: string; bytes: Buffer }>;
+}
+
+function createImageMockRuntime(params: {
+  id: string;
+  supportsImages: boolean;
+  captured?: CapturedPrompt[];
+}): Runtime {
+  const baseDef = {
+    id: params.id,
+    installation: async () => ({
+      kind: "available" as const,
+      via: "executable" as const,
+      command: "/usr/bin/true",
+      version: "1.0.0",
+    }),
+    sessionCapabilities: () => ({
+      images: params.supportsImages,
+    }),
+    session: async (): Promise<OarSession> => {
+      const sessionId = `native_${crypto.randomUUID()}`;
+      const rawRecords: RawEvent[] = [];
+      const eventObservers = new Set<(e: OarEvent) => void>();
+      const rawObservers = new Set<(r: RawEvent) => void>();
+      let seq = 0;
+
+      const emitFrame = (events: Array<Record<string, unknown>>) => {
+        const currentSeq = seq++;
+        const now = Date.now();
+        const frame = {
+          kind: "frame",
+          sessionId,
+          agentPath: [],
+          seq: currentSeq,
+          receivedAt: now,
+          body: { type: "test", native: null, events },
+        } as unknown as RawEvent;
+        rawRecords.push(frame);
+        for (const obs of rawObservers) obs(frame);
+        for (const ev of events) {
+          const full = {
+            ...ev,
+            sessionId,
+            agentPath: [],
+            seq: currentSeq,
+            receivedAt: now,
+          } as unknown as OarEvent;
+          for (const obs of eventObservers) obs(full);
+        }
+      };
+
+      return {
+        id: sessionId,
+        placement: "in_process" as const,
+        capabilities: {
+          queue: { durable: false },
+          attribution: "none" as const,
+          images: params.supportsImages,
+        },
+        events(observer: (e: OarEvent) => void) {
+          eventObservers.add(observer);
+          return () => {
+            eventObservers.delete(observer);
+          };
+        },
+        rawEvents(observer: (r: RawEvent) => void) {
+          rawObservers.add(observer);
+          return () => {
+            rawObservers.delete(observer);
+          };
+        },
+        records: () => rawRecords,
+        graph: () => ({ rootId: sessionId, nodes: {}, edges: [] }),
+        model: () => ({ value: null, seq: -1 }),
+        effort: () => ({ value: null, seq: -1 }),
+        serviceTier: () => ({ value: null, seq: -1 }),
+        usage: () => ({ value: { total: null }, seq }),
+        contextUsage: () => ({ value: null, seq: -1 }),
+        status: () => ({ value: { kind: "idle" as const }, seq: -1 }),
+        prompt: async (
+          input: string,
+          promptOpts?: {
+            inputId?: string;
+            images?: ReadonlyArray<{ path: string; mediaType?: string }>;
+          },
+        ) => {
+          const reqSeq = seq++;
+          const resSeq = seq++;
+          const requestId = `prompt_${reqSeq}`;
+          const reqRec = {
+            kind: "request",
+            id: requestId,
+            direction: "toRuntime",
+            sessionId,
+            agentPath: [],
+            seq: reqSeq,
+            receivedAt: Date.now(),
+            body: { kind: "prompt", input, ...(promptOpts?.inputId ? { inputId: promptOpts.inputId } : {}) },
+          } as unknown as RawEvent;
+          const resRec = {
+            kind: "response",
+            requestId,
+            sessionId,
+            agentPath: [],
+            seq: resSeq,
+            receivedAt: Date.now(),
+            body: { kind: "accepted" },
+          } as unknown as RawEvent;
+          rawRecords.push(reqRec, resRec);
+          for (const obs of rawObservers) {
+            obs(reqRec);
+            obs(resRec);
+          }
+
+          params.captured?.push({
+            input,
+            images: promptOpts?.images?.map((img) => ({
+              path: img.path,
+              mediaType: img.mediaType,
+              bytes: fs.readFileSync(img.path),
+            })),
+          });
+
+          void (async () => {
+            await Promise.resolve();
+            emitFrame([
+              {
+                kind: "text_delta",
+                text: `images=${promptOpts?.images?.length ?? 0};text=${input}`,
+              },
+            ]);
+            emitFrame([{ kind: "turn_ended", outcome: { kind: "completed" } }]);
+          })();
+
+          return {
+            kind: "accepted" as const,
+            seq: reqSeq,
+            requestId,
+            request: reqRec,
+            response: resRec,
+          } as unknown as ControlOutcome;
+        },
+        queue: async () => {
+          throw new Error("not implemented");
+        },
+        steerOrQueue: async () => {
+          throw new Error("not implemented");
+        },
+        deliver: async () => {
+          throw new Error("not implemented");
+        },
+        abort: async () => ({ kind: "accepted" }) as unknown as ControlOutcome,
+        dispose: async () => {},
+      } as unknown as OarSession;
+    },
+  };
+
+  return defineRuntime(baseDef as Parameters<typeof defineRuntime>[0]);
+}
+
+async function connectAcpClient(
+  runtime: Runtime,
+  dbCtx: DatabaseContext,
+  user: AuthenticatedSshUser,
+  dataDir: string,
+) {
+  const c2s = new PassThrough();
+  const s2c = new PassThrough();
+  const gateway = await serveAcpOverChannel({
+    channel: { readable: c2s as Readable, writable: s2c as Writable },
+    db: dbCtx.db,
+    user,
+    execCommand: {
+      agentId: runtime.id,
+      placement: "outside",
+      tools: "client",
+    },
+    dataDir,
+    runtimes: [runtime],
+    resolveHostApiKey: () => null,
+  });
+
+  const clientApp = createAcpClientApp({ name: "@zaimokuza/dsh-acp-adapter" }).onNotification(
+    "session/update",
+    async () => {},
+  );
+
+  const clientStream = ndJsonStream(
+    Writable.toWeb(c2s) as unknown as WritableStream<Uint8Array>,
+    Readable.toWeb(s2c) as unknown as ReadableStream<Uint8Array>,
+  );
+  const clientConn = clientApp.connect(clientStream);
+
+  const initRes = await clientConn.agent.request("initialize", {
+    protocolVersion: PROTOCOL_VERSION,
+    clientCapabilities: {},
+    clientInfo: { name: "@zaimokuza/dsh-acp-adapter", version: "0.4.0-rc.1.2" },
+  });
+
+  return {
+    initRes,
+    clientConn: clientConn.agent,
+    close: async () => {
+      c2s.end();
+      s2c.end();
+      await gateway.dispose();
+    },
+  };
+}
+
+describe("ACP image prompt support", () => {
+  it("advertises promptCapabilities.image only when runtime supports images", async () => {
+    const withImages = createImageMockRuntime({ id: "img-yes", supportsImages: true });
+    const withoutImages = createImageMockRuntime({ id: "img-no", supportsImages: false });
+
+    const { dbCtx, user } = createTestDbAndUser();
+    const dataDir = createTempDir("ar-img-cap-");
+    const c1 = await connectAcpClient(withImages, dbCtx, user, dataDir);
+    const c2 = await connectAcpClient(withoutImages, dbCtx, user, dataDir);
+    try {
+      expect(c1.initRes.agentCapabilities?.promptCapabilities?.image).toBe(true);
+      expect(c2.initRes.agentCapabilities?.promptCapabilities?.image).toBeUndefined();
+    } finally {
+      await c1.close();
+      await c2.close();
+      dbCtx.sqlite.close();
+    }
+  });
+
+  it("materializes ACP image blocks to temp files, delivers them to OAR, and cleans them up on close", async () => {
+    const captured: CapturedPrompt[] = [];
+    const runtime = createImageMockRuntime({
+      id: "img-deliver",
+      supportsImages: true,
+      captured,
+    });
+    const { dbCtx, user } = createTestDbAndUser();
+    const dataDir = createTempDir("ar-img-deliver-");
+    const workDir = createTempDir("ar-img-work-");
+    const client = await connectAcpClient(runtime, dbCtx, user, dataDir);
+    let imagePath = "";
+    try {
+      const { sessionId } = await client.clientConn.request("session/new", {
+        cwd: workDir,
+        mcpServers: [],
+      });
+
+      const res1 = await client.clientConn.request("session/prompt", {
+        sessionId,
+        prompt: [
+          { type: "text", text: "Describe this image" },
+          { type: "image", data: ONE_PIXEL_PNG_BASE64, mimeType: "image/png" },
+        ],
+      });
+      expect(res1.stopReason).toBe("end_turn");
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.input).toBe("Describe this image");
+      expect(captured[0]!.images).toHaveLength(1);
+      imagePath = captured[0]!.images![0]!.path;
+      expect(captured[0]!.images![0]!.mediaType).toBe("image/png");
+      expect(captured[0]!.images![0]!.bytes).toEqual(Buffer.from(ONE_PIXEL_PNG_BASE64, "base64"));
+      expect(fs.existsSync(imagePath)).toBe(true);
+
+      // Image-only prompt (no text block)
+      const { sessionId: imgOnlySessionId } = await client.clientConn.request("session/new", {
+        cwd: workDir,
+        mcpServers: [],
+      });
+      const res2 = await client.clientConn.request("session/prompt", {
+        sessionId: imgOnlySessionId,
+        prompt: [
+          { type: "image", data: ONE_PIXEL_PNG_BASE64, mimeType: "image/jpg" },
+        ],
+      });
+      expect(res2.stopReason).toBe("end_turn");
+      expect(captured).toHaveLength(2);
+      expect(captured[1]!.input).toBe("");
+      expect(captured[1]!.images![0]!.mediaType).toBe("image/jpeg");
+      const savedRow = getUserAcpSession(dbCtx.db, {
+        sessionId: imgOnlySessionId,
+        userId: user.id,
+        agentId: runtime.id,
+      });
+      expect(savedRow?.title).toBe("[Image]");
+    } finally {
+      await client.close();
+      dbCtx.sqlite.close();
+    }
+    expect(fs.existsSync(imagePath)).toBe(false);
+  });
+
+  it("rejects unsupported image MIME types, invalid base64, and image prompts on non-image runtimes", async () => {
+    const withImages = createImageMockRuntime({ id: "img-validate", supportsImages: true });
+    const withoutImages = createImageMockRuntime({ id: "img-unsupported", supportsImages: false });
+    const { dbCtx, user } = createTestDbAndUser();
+    const dataDir = createTempDir("ar-img-err-");
+    const workDir = createTempDir("ar-img-err-work-");
+    const c1 = await connectAcpClient(withImages, dbCtx, user, dataDir);
+    const c2 = await connectAcpClient(withoutImages, dbCtx, user, dataDir);
+    try {
+      const expectInvalidParams = async (promise: Promise<unknown>, pattern: RegExp) => {
+        let caught: unknown;
+        try {
+          await promise;
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeDefined();
+        const rpcErr = caught as { code?: number; message?: string; data?: unknown };
+        expect(rpcErr.code).toBe(-32602);
+        expect(`${rpcErr.message ?? ""} ${String(rpcErr.data ?? "")}`).toMatch(pattern);
+      };
+
+      const s1 = await c1.clientConn.request("session/new", { cwd: workDir, mcpServers: [] });
+      await expectInvalidParams(
+        c1.clientConn.request("session/prompt", {
+          sessionId: s1.sessionId,
+          prompt: [{ type: "image", data: ONE_PIXEL_PNG_BASE64, mimeType: "image/svg+xml" }],
+        }),
+        /Unsupported image MIME type/,
+      );
+
+      await expectInvalidParams(
+        c1.clientConn.request("session/prompt", {
+          sessionId: s1.sessionId,
+          prompt: [{ type: "image", data: "!!!not-base64!!!", mimeType: "image/png" }],
+        }),
+        /invalid base64/,
+      );
+
+      const s2 = await c2.clientConn.request("session/new", { cwd: workDir, mcpServers: [] });
+      await expectInvalidParams(
+        c2.clientConn.request("session/prompt", {
+          sessionId: s2.sessionId,
+          prompt: [{ type: "image", data: ONE_PIXEL_PNG_BASE64, mimeType: "image/png" }],
+        }),
+        /does not support image prompts/,
+      );
+    } finally {
+      await c1.close();
+      await c2.close();
+      dbCtx.sqlite.close();
+    }
+  });
+});
