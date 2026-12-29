@@ -57,13 +57,28 @@ export class SandboxCapabilityError extends Error {
 export function assertPlacementAllowed(params: {
   placement: AgentPlacement;
   hasStaticApiKey: boolean;
+  sandboxAvailable?: boolean;
 }): void {
   if (params.placement === "inside" && !params.hasStaticApiKey) {
     throw new SandboxPlacementError(
       'Agent placement "inside" requires a configured static API key. Subscription-authenticated agents must run "outside" the sandbox.',
     );
   }
+  if (params.placement === "inside" && params.sandboxAvailable === false) {
+    throw new SandboxCapabilityError(
+      'Agent placement "inside" is unavailable because no usable sandbox backend is available on this host.',
+    );
+  }
 }
+
+import {
+  checkLinuxBubblewrapExecution,
+  isHostSandboxAvailable,
+  resetSandboxProbeCacheForTests,
+  setCachedHostSandboxAvailable,
+} from "./host-check.ts";
+
+export { isHostSandboxAvailable, resetSandboxProbeCacheForTests };
 
 export interface SandboxCapabilities {
   platform: NodeJS.Platform;
@@ -123,11 +138,30 @@ function reconcilePlatformSupportWithBackends(
 export function probeSandboxCapabilities(): SandboxCapabilities {
   ensureNativeAssetsExtracted();
   const rawSupport = getPlatformSupport();
-  const backends = getAvailableBackends();
+  let backends = getAvailableBackends();
   const platform = process.platform;
-  const support = reconcilePlatformSupportWithBackends(rawSupport, backends, platform);
+  let support = reconcilePlatformSupportWithBackends(rawSupport, backends, platform);
+
+  if (platform === "linux" && support.availableMethods.includes("bubblewrap")) {
+    const bwrapExec = checkLinuxBubblewrapExecution();
+    if (!bwrapExec.ok) {
+      const remaining = support.availableMethods.filter((method) => method !== "bubblewrap");
+      backends = backends.filter((entry) => entry.backend !== "bubblewrap");
+      support = {
+        ...support,
+        isSupported: remaining.length > 0,
+        reason: remaining.length > 0 ? support.reason : bwrapExec.reason,
+        availableMethods: remaining,
+        unavailableReasons: {
+          ...support.unavailableReasons,
+          bubblewrap: bwrapExec.reason,
+        },
+      };
+    }
+  }
 
   const canEnforceNoneNetwork = support.isSupported && support.availableMethods.length > 0;
+  setCachedHostSandboxAvailable(canEnforceNoneNetwork);
 
   let canEnforcePublicOnlyNetwork = false;
   let publicOnlyUnavailableReason: string | null = null;

@@ -5,6 +5,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { PlatformSupport } from "@microsoft/mxc-sdk/v1";
 import {
+  computeAgentPlacement,
+  computeEffectiveAgents,
+} from "../src/agents/index.ts";
+import {
   FORBIDDEN_EGRESS_CIDRS,
   getHostInterfaceIps,
 } from "../src/network/ip-guard.ts";
@@ -64,6 +68,47 @@ describe("sandbox placement & network policy invariants", () => {
     expect(() =>
       assertPlacementAllowed({ placement: "inside", hasStaticApiKey: false }),
     ).toThrow(SandboxPlacementError);
+    expect(() =>
+      assertPlacementAllowed({
+        placement: "inside",
+        hasStaticApiKey: true,
+        sandboxAvailable: false,
+      }),
+    ).toThrow(SandboxCapabilityError);
+    expect(() =>
+      assertPlacementAllowed({
+        placement: "outside",
+        hasStaticApiKey: true,
+        sandboxAvailable: false,
+      }),
+    ).not.toThrow();
+    expect(computeAgentPlacement(true, true)).toEqual(["outside", "inside"]);
+    expect(computeAgentPlacement(true, false)).toEqual(["outside"]);
+    expect(
+      computeEffectiveAgents(
+        [
+          {
+            id: "codex",
+            name: "Codex",
+            installed: true,
+            installationKind: "available",
+            via: "executable",
+            command: "/usr/local/bin/codex",
+            version: "0.180.0",
+            reason: null,
+          },
+        ],
+        { globalDisabledAgents: [], publicSshHost: "", updatedAt: new Date() },
+        [],
+        () => ({
+          provider: "openai",
+          apiKey: "sk-test",
+          upstreamBaseUrl: "https://api.openai.com",
+          source: "environment",
+        }),
+        false,
+      )[0]?.agentPlacement,
+    ).toEqual(["outside"]);
   });
 
   test("buildSandboxNetworkPolicy emits all FORBIDDEN_EGRESS_CIDRS and hostLoopback deny when supported", () => {
