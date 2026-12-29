@@ -25,6 +25,7 @@ import {
   getOrCreateSshHostPrivateKeyPem,
   getServerSettingsRaw,
   getSshHostKeyFingerprint,
+  parseAllowedModels,
   parseJsonStringArray,
 } from "../db/settings.ts";
 import {
@@ -464,6 +465,7 @@ export async function startSshGatewayServer(
                 .select({
                   banned: user.banned,
                   disabledAgents: user.disabledAgents,
+                  allowedModels: user.allowedModels,
                 })
                 .from(user)
                 .where(eq(user.id, authenticatedUser.id))
@@ -492,6 +494,7 @@ export async function startSshGatewayServer(
                   settings,
                   effectiveDisabled,
                   resolveHostApiKey,
+                  parseAllowedModels(freshUser.allowedModels),
                 );
                 const payload = JSON.stringify({
                   username: authenticatedUser.username,

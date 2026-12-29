@@ -325,6 +325,16 @@ describe("Glue CLI JSON probes & SSH acp-agents", () => {
     };
     expect(savedParsed.username).toBe("alice");
     expect(savedParsed.agents.map((a) => a.id)).toEqual(["claude"]);
+
+    // 6. The probe returns no agents when the only allowed model belongs to a disabled agent.
+    dbCtx.db
+      .update(user)
+      .set({ allowedModels: JSON.stringify({ enabled: true, models: { codex: ["model-a"] } }) })
+      .where(eq(user.username, "alice"))
+      .run();
+    const restrictedProbe = await runCli(["remote-agents", "--host", hostArg, "--json"]);
+    expect(restrictedProbe.exitCode).toBe(0);
+    expect(JSON.parse(restrictedProbe.stdout).agents).toEqual([]);
   }, 30_000);
 });
 

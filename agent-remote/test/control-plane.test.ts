@@ -466,7 +466,7 @@ describe("Stage 1: Control Plane End-to-End", () => {
 
       const permissions = adminClient.api.admin.users[":userId"]["allowed-models"];
       const param = { userId: aliceId };
-      const policy = { enabled: true, models: { pi: ["lab/team/model-a"], claude: [] } };
+      const policy = { enabled: true, models: { claude: ["lab/team/model-a"], codex: [] } };
       const initial = await permissions.$get({ param });
       expect(await initial.json()).toEqual({ allowedModels: { enabled: false, models: {} } });
 
@@ -479,10 +479,14 @@ describe("Stage 1: Control Plane End-to-End", () => {
 
       const saved = await permissions.$put({
         param,
-        json: { enabled: true, models: { pi: ["lab/team/model-a", "lab/team/model-a"], claude: [] } },
+        json: { enabled: true, models: { claude: ["lab/team/model-a", "lab/team/model-a"], codex: [] } },
       });
       expect(saved.status).toBe(200);
       expect(await saved.json()).toEqual({ allowedModels: policy });
+      const restricted = await (await aliceClient.api.me.$get()).json();
+      expect(restricted.effectiveAgents.map((a) => a.id)).toEqual(["claude"]);
+      const { snippets } = await (await aliceClient.api.me["acpc-snippets"].$get()).json();
+      expect(snippets.agents.map((a) => a.agentId)).toEqual(["claude"]);
       const invalid = await permissions.$put({ param, json: { enabled: true, models: { pi: [" "] } } });
       expect(invalid.status).toBe(400);
       const missing = { userId: "missing" };
@@ -550,6 +554,11 @@ describe("Stage 1: Control Plane End-to-End", () => {
       });
       expect(updateDisabledRes.status).toBe(200);
       expect(await (await permissions.$get({ param })).json()).toEqual({ allowedModels: policy });
+
+      // Bottega has no entry in the model policy, even after the agent is re-enabled.
+      const stillRestricted = await (await aliceClient.api.me.$get()).json();
+      expect(stillRestricted.effectiveAgents.map((a) => a.id)).toEqual(["claude"]);
+      expect((await permissions.$put({ param, json: { ...policy, enabled: false } })).status).toBe(200);
 
       const aliceMeAfter = await (await aliceClient.api.me.$get()).json();
       const byId = Object.fromEntries(aliceMeAfter.effectiveAgents.map((a) => [a.id, a]));

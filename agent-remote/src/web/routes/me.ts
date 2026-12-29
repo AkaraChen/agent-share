@@ -17,7 +17,7 @@ import {
   parseOpenSshPublicKey,
 } from "../../contracts/index.ts";
 import { userSshKeys, type AppDatabase } from "../../db/index.ts";
-import { getServerSettingsRaw, parseJsonStringArray } from "../../db/settings.ts";
+import { getServerSettingsRaw, parseAllowedModels, parseJsonStringArray } from "../../db/settings.ts";
 import { toSshKeyDto, toUserDto } from "../mappers.ts";
 import type { AuthVariables } from "../middleware.ts";
 
@@ -42,6 +42,7 @@ export function createMeRoutes(deps: MeRoutesDeps) {
         settings,
         userDisabled,
         resolveHostApiKey,
+        parseAllowedModels(currentUser.allowedModels),
       );
 
       return c.json({
@@ -152,6 +153,7 @@ export function createMeRoutes(deps: MeRoutesDeps) {
         settings,
         userDisabled,
         resolveHostApiKey,
+        parseAllowedModels(currentUser.allowedModels),
       );
 
       const snippets = buildAcpcConnectSnippets({

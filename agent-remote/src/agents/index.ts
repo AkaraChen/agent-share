@@ -2,6 +2,7 @@ import { defaultRuntimes, type Runtime } from "@botiverse/oar";
 import type {
   AcpcConnectSnippetsDto,
   AgentPlacement,
+  AllowedModels,
   EffectiveAgentDto,
   ProbedAgentDto,
 } from "../contracts/index.ts";
@@ -152,6 +153,8 @@ export function computeEffectiveAgents(
   settings: ParsedServerSettings,
   userDisabledAgents: readonly string[],
   resolveHostApiKey: HostApiKeyResolverFn = resolveHostStaticApiKeyForAgent,
+  // Only discovery supplies this policy. ACP checks it against the runtime catalog.
+  allowedModels?: AllowedModels,
 ): EffectiveAgentDto[] {
   const globalDisabled = new Set(settings.globalDisabledAgents);
   const userDisabled = new Set(userDisabledAgents);
@@ -159,7 +162,10 @@ export function computeEffectiveAgents(
   return probed
     .filter(
       (agent) =>
-        agent.installed && !globalDisabled.has(agent.id) && !userDisabled.has(agent.id),
+        agent.installed &&
+        !globalDisabled.has(agent.id) &&
+        !userDisabled.has(agent.id) &&
+        (!allowedModels?.enabled || (allowedModels.models[agent.id]?.length ?? 0) > 0),
     )
     .map((agent) => {
       const hasStaticApiKey = resolveHostApiKey(agent.id) !== null;

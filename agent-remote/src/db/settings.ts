@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { utils as sshUtils } from "ssh2";
-import type {
-  ServerSettingsDto,
-  UpdateServerSettingsInput,
+import {
+  AllowedModelsSchema,
+  type AllowedModels,
+  type ServerSettingsDto,
+  type UpdateServerSettingsInput,
 } from "../contracts/index.ts";
 import { serverSettings, type AppDatabase } from "./index.ts";
 
@@ -25,6 +27,15 @@ export function parseJsonStringArray(raw: string | null | undefined): string[] {
     ];
   } catch {
     return [];
+  }
+}
+
+export function parseAllowedModels(raw: string): AllowedModels {
+  try {
+    return AllowedModelsSchema.parse(JSON.parse(raw));
+  } catch {
+    // Do not expose stored model IDs or treat a corrupt policy as unrestricted.
+    throw new Error("Invalid model configuration for this member.");
   }
 }
 
