@@ -268,7 +268,7 @@ describe("Real DSH package & Typert manifest contracts", () => {
       events: [],
       objects: [],
     });
-    expect(typertHost.TYPERT.invocations.length).toBe(22);
+    expect(typertHost.TYPERT.invocations.length).toBe(23);
     const catalog = typertHost.TYPERT.invocations.find(
       (i: { method: string }) => i.method === "listLocalAgentModels",
     );

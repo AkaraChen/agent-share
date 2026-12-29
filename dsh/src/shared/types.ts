@@ -277,6 +277,16 @@ export interface PluginStateSnapshot {
   sharedMembers: SharedMemberInfo[];
 }
 
+export interface RefreshRemoteServersOptions {
+  force?: boolean;
+  minIntervalMs?: number;
+}
+
+export interface RefreshRemoteServersResult {
+  refreshed: boolean;
+  changed: boolean;
+}
+
 export interface AgentRemoteRpcApi {
   getState(): Promise<PluginStateSnapshot>;
   setBinaryPath(binaryPath: string): Promise<PluginStateSnapshot>;
@@ -291,6 +301,9 @@ export interface AgentRemoteRpcApi {
     id: string,
     options?: { trustNewFingerprint?: boolean },
   ): Promise<PluginStateSnapshot>;
+  refreshRemoteServers?(
+    options?: RefreshRemoteServersOptions,
+  ): Promise<RefreshRemoteServersResult>;
   createAgentShareInvite(): Promise<{ code: string; expiresAt: number }>;
   acceptAgentShareInvite(code: string): Promise<{ hostDeviceId: string; hostName: string }>;
   listDshRemoteDevices(): Promise<DshRemoteDeviceInfo[]>;

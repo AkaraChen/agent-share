@@ -1215,7 +1215,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         {
           async $mount(descriptor: { package: string; descriptors: unknown[] }) {
             expect(descriptor.package).toBe("dsh-agent-share");
-            expect(descriptor.descriptors.length).toBe(22);
+            expect(descriptor.descriptors.length).toBe(23);
             remoteMounted = true;
             remoteNamespaceService = namespace;
             return async () => {

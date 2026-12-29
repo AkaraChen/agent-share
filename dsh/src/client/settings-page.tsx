@@ -1710,7 +1710,25 @@ export function AgentRemoteSettingsPage({
     void api
       .getState()
       .then((res) => {
-        if (active) syncDrafts(res);
+        if (!active) return;
+        syncDrafts(res);
+        // Trigger 2: silently refresh enabled remote servers when opening settings (throttled on host).
+        if (
+          res.settings.remoteServers.some((srv) => srv.enabled) &&
+          typeof api.refreshRemoteServers === "function"
+        ) {
+          void api
+            .refreshRemoteServers()
+            .then((refreshRes) => {
+              if (!active || !refreshRes.changed) return;
+              return api.getState().then((updated) => {
+                if (active) syncDrafts(updated);
+              });
+            })
+            .catch(() => {
+              // Silent background refresh; keep cached state on transient errors.
+            });
+        }
       })
       .catch((err) => {
         if (active) setErrorMsg(err instanceof Error ? err.message : String(err));
