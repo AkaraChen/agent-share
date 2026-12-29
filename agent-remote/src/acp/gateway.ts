@@ -71,6 +71,7 @@ import {
 } from "../proxy/index.ts";
 import {
   assertPlacementAllowed,
+  isHostSandboxAvailable,
   probeSandboxCapabilities,
 } from "../sandbox/index.ts";
 import {
@@ -422,6 +423,7 @@ export async function validateAcpExecAdmission(options: {
   assertPlacementAllowed({
     placement: options.execCommand.placement,
     hasStaticApiKey,
+    sandboxAvailable: isHostSandboxAvailable(),
   });
 
   const runtime = runtimeList.find((rt) => rt.id === options.execCommand.agentId);

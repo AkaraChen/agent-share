@@ -10,6 +10,7 @@ import {
   type HostApiKeyResolverFn,
 } from "../credentials/index.ts";
 import type { ParsedServerSettings } from "../db/settings.ts";
+import { isHostSandboxAvailable } from "../sandbox/host-check.ts";
 
 export const ACPC_INSTALL_UNIX =
   "curl -fsSL https://raw.githubusercontent.com/AkaraChen/acpc/main/install.sh | sh";
@@ -35,8 +36,11 @@ export type AgentProbeFn = () => Promise<RawAgentProbeResult[]>;
  * - Only agents with a configured static API Key may run `"inside"` the sandbox.
  * - Subscription-authenticated agents are ALWAYS restricted to `["outside"]`.
  */
-export function computeAgentPlacement(hasStaticApiKey: boolean): AgentPlacement[] {
-  return hasStaticApiKey ? ["outside", "inside"] : ["outside"];
+export function computeAgentPlacement(
+  hasStaticApiKey: boolean,
+  sandboxAvailable = true,
+): AgentPlacement[] {
+  return hasStaticApiKey && sandboxAvailable ? ["outside", "inside"] : ["outside"];
 }
 
 async function probeSingleRuntime(
@@ -129,6 +133,7 @@ export function buildAdminAgentList(
   probed: readonly RawAgentProbeResult[],
   settings: ParsedServerSettings,
   resolveHostApiKey: HostApiKeyResolverFn = resolveHostStaticApiKeyForAgent,
+  sandboxAvailable: boolean = isHostSandboxAvailable(),
 ): ProbedAgentDto[] {
   const globalDisabled = new Set(settings.globalDisabledAgents);
   return probed.map((agent) => {
@@ -137,7 +142,7 @@ export function buildAdminAgentList(
       ...agent,
       globallyDisabled: globalDisabled.has(agent.id),
       hasStaticApiKey,
-      agentPlacement: computeAgentPlacement(hasStaticApiKey),
+      agentPlacement: computeAgentPlacement(hasStaticApiKey, sandboxAvailable),
     };
   });
 }
@@ -152,6 +157,7 @@ export function computeEffectiveAgents(
   settings: ParsedServerSettings,
   userDisabledAgents: readonly string[],
   resolveHostApiKey: HostApiKeyResolverFn = resolveHostStaticApiKeyForAgent,
+  sandboxAvailable: boolean = isHostSandboxAvailable(),
 ): EffectiveAgentDto[] {
   const globalDisabled = new Set(settings.globalDisabledAgents);
   const userDisabled = new Set(userDisabledAgents);
@@ -168,7 +174,7 @@ export function computeEffectiveAgents(
         name: agent.name,
         via: agent.via,
         version: agent.version,
-        agentPlacement: computeAgentPlacement(hasStaticApiKey),
+        agentPlacement: computeAgentPlacement(hasStaticApiKey, sandboxAvailable),
       };
     });
 }
