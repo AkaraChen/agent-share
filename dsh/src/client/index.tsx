@@ -61,10 +61,10 @@ export interface DshClientLocaleService {
 
 export type RawRemoteNamespace = {
   [K in keyof AgentRemoteRpcApi]: (
-    ...args: Parameters<AgentRemoteRpcApi[K]>
+    ...args: Parameters<NonNullable<AgentRemoteRpcApi[K]>>
   ) => Promise<
-    | Awaited<ReturnType<AgentRemoteRpcApi[K]>>
-    | RemoteResult<Awaited<ReturnType<AgentRemoteRpcApi[K]>>>
+    | Awaited<ReturnType<NonNullable<AgentRemoteRpcApi[K]>>>
+    | RemoteResult<Awaited<ReturnType<NonNullable<AgentRemoteRpcApi[K]>>>>
   >;
 };
 
@@ -82,8 +82,20 @@ export interface DshModelDirectoryLike {
   load?(): Promise<unknown> | void;
 }
 
+export interface DshModelCatalogStateLike {
+  subscribe?(listener: () => void): () => void;
+  getSnapshot?(): {
+    status?: string;
+    error?: unknown;
+    groups?: readonly { provider?: string; error?: unknown }[];
+  } | undefined;
+}
+
 export interface DshModelDirectoriesServiceLike {
   directoryFor?(sessionId: string): DshModelDirectoryLike;
+  pickerGroups?(groups: readonly unknown[]): readonly unknown[];
+  refreshCatalog?(): Promise<void>;
+  catalogState?: DshModelCatalogStateLike;
 }
 
 export interface DshLlmConfigurableProviderLike {
@@ -315,6 +327,15 @@ function wrapRemoteNamespace(raw: RawRemoteNamespace): AgentRemoteRpcApi {
       options?: { trustNewFingerprint?: boolean },
     ): Promise<PluginStateSnapshot> {
       return unwrapRemoteResult(await raw.probeRemoteServer(id, options));
+    },
+    async refreshRemoteServers(options?: {
+      force?: boolean;
+      minIntervalMs?: number;
+    }): Promise<{ refreshed: boolean; changed: boolean }> {
+      if (typeof raw.refreshRemoteServers !== "function") {
+        return { refreshed: false, changed: false };
+      }
+      return unwrapRemoteResult(await raw.refreshRemoteServers(options));
     },
     async createAgentShareInvite() {
       return unwrapRemoteResult(await raw.createAgentShareInvite());
@@ -556,6 +577,96 @@ export async function apply(
       fn();
     }
   };
+
+  let detachModelPickerHook: (() => void) | null = null;
+  const attachModelPickerRefreshHook = (
+    svc: DshModelDirectoriesServiceLike | undefined,
+  ) => {
+    detachModelPickerHook?.();
+    detachModelPickerHook = null;
+    if (!svc) return;
+
+    const triggerRefresh = (force: boolean) => {
+      if (cleanedUp) return;
+      const api = resolveRemoteApi(ctx);
+      if (!api?.refreshRemoteServers) return;
+      void api
+        .refreshRemoteServers(force ? { force: true } : undefined)
+        .then((res) => {
+          if (!cleanedUp && res.changed && typeof svc.refreshCatalog === "function") {
+            void svc.refreshCatalog().catch(() => {});
+          }
+        })
+        .catch(() => {});
+    };
+
+    const cleanups: Array<() => void> = [];
+
+    // Trigger 3: background refresh whenever the user opens/renders the model picker.
+    if (typeof svc.pickerGroups === "function") {
+      const originalPickerGroups = svc.pickerGroups.bind(svc);
+      const hadOwn = Object.prototype.hasOwnProperty.call(svc, "pickerGroups");
+      const ownDescriptor = hadOwn
+        ? Object.getOwnPropertyDescriptor(svc, "pickerGroups")
+        : undefined;
+      svc.pickerGroups = (groups: readonly unknown[]) => {
+        triggerRefresh(false);
+        return originalPickerGroups(groups);
+      };
+      cleanups.push(() => {
+        if (hadOwn && ownDescriptor) {
+          Object.defineProperty(svc, "pickerGroups", ownDescriptor);
+        } else {
+          delete svc.pickerGroups;
+        }
+      });
+    }
+
+    // Trigger 4: background refresh (with 10s safety floor) when an acp-ar-* provider errors.
+    if (typeof svc.catalogState?.subscribe === "function") {
+      let lastErrorSignature = "";
+      const checkCatalogErrors = () => {
+        const snap = svc.catalogState?.getSnapshot?.();
+        const failing = (snap?.groups ?? [])
+          .filter(
+            (g) =>
+              typeof g?.provider === "string" &&
+              g.provider.startsWith("acp-ar-") &&
+              Boolean(g.error),
+          )
+          .map((g) => `${g.provider}:${String(g.error)}`)
+          .sort()
+          .join("|");
+        if (failing && failing !== lastErrorSignature) {
+          lastErrorSignature = failing;
+          triggerRefresh(true);
+        } else if (!failing) {
+          lastErrorSignature = "";
+        }
+      };
+      const unsub = svc.catalogState.subscribe(checkCatalogErrors);
+      if (typeof unsub === "function") {
+        cleanups.push(unsub);
+      }
+    }
+
+    detachModelPickerHook = () => {
+      for (const fn of cleanups) {
+        try {
+          fn();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  };
+
+  attachModelPickerRefreshHook(modelDirectoriesSvc);
+  disposers.push(() => {
+    detachModelPickerHook?.();
+    detachModelPickerHook = null;
+  });
+
   if (typeof ctx.inject === "function") {
     const disposeModelDirsInject = ctx.inject(["modelDirectories"], (subCtx) => {
       modelDirectoriesSvc =
@@ -567,12 +678,14 @@ export async function apply(
           ctx,
           "modelDirectories",
         );
+      attachModelPickerRefreshHook(modelDirectoriesSvc);
       notifyModelDirListeners();
       return () => {
         modelDirectoriesSvc = readOptionalClientService<DshModelDirectoriesServiceLike>(
           ctx,
           "modelDirectories",
         );
+        attachModelPickerRefreshHook(modelDirectoriesSvc);
         notifyModelDirListeners();
       };
     });

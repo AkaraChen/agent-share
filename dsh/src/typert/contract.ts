@@ -257,6 +257,18 @@ export const ProbeRemoteOptionsSchema = z
   })
   .optional();
 
+export const RefreshRemoteServersOptionsSchema = z
+  .strictObject({
+    force: z.boolean().optional(),
+    minIntervalMs: z.number().int().nonnegative().optional(),
+  })
+  .optional();
+
+export const RefreshRemoteServersResultSchema = z.strictObject({
+  refreshed: z.boolean(),
+  changed: z.boolean(),
+});
+
 export interface TypertStrictCodec {
   mode: "strict";
   typeSymbol: string;
@@ -375,6 +387,17 @@ export const TYPERT_INVOCATIONS: readonly TypertInvocationDescriptor[] = Object.
       },
     ],
     PluginStateSnapshotSchema,
+  ),
+  defineDirectInvocation(
+    "refreshRemoteServers",
+    [
+      {
+        name: "options",
+        schema: RefreshRemoteServersOptionsSchema,
+        acceptsUndefined: true,
+      },
+    ],
+    RefreshRemoteServersResultSchema,
   ),
   defineDirectInvocation(
     "listDshRemoteDevices",

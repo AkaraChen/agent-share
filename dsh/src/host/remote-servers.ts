@@ -22,6 +22,8 @@ export interface RemoteServersManagerOptions {
   bridgeKey?: (id: string) => string | undefined;
   dshHome: string;
   ensureBinary: () => Promise<string>;
+  /** Returns true when a local binary is already cached/configured (so background refresh never triggers a download). */
+  hasExistingBinary?: () => boolean;
   credentials?: DshCredentialsService;
   initialCards?: RemoteServerCard[];
   resolveCardHost?: (
@@ -229,10 +231,27 @@ function writePrivateClientConfigFile(
   fs.renameSync(tmpPath, configPath);
 }
 
+const DEFAULT_BACKGROUND_REFRESH_INTERVAL_MS = 45_000;
+const MIN_FORCED_REFRESH_INTERVAL_MS = 10_000;
+
+function serializeCardProbeSignature(card: RemoteServerCard): string {
+  return JSON.stringify({
+    agents: card.agents.map((a) => ({
+      id: a.id,
+      version: a.version ?? null,
+      agentPlacement: a.agentPlacement ?? [],
+    })),
+    fingerprint: card.fingerprint ?? null,
+    fingerprintMismatch: card.fingerprintMismatch ?? null,
+    lastError: card.lastError ?? null,
+  });
+}
+
 export class RemoteServersManager {
   private readonly bridgeKey?: RemoteServersManagerOptions["bridgeKey"];
   private readonly dshHome: string;
   private readonly ensureBinary: () => Promise<string>;
+  private readonly hasExistingBinary?: () => boolean;
   private readonly credentials?: DshCredentialsService;
   private readonly resolveCardHost?: (
     card: RemoteServerCard,
@@ -241,11 +260,14 @@ export class RemoteServersManager {
   private readonly onProbeFinished?: (card: RemoteServerCard) => Promise<void> | void;
   private readonly onChange?: (cards: RemoteServerCard[]) => void | Promise<void>;
   private cards: RemoteServerCard[];
+  private lastBackgroundRefreshAt = 0;
+  private inFlightRefresh: Promise<{ refreshed: boolean; changed: boolean }> | null = null;
 
   constructor(options: RemoteServersManagerOptions) {
     this.bridgeKey = options.bridgeKey;
     this.dshHome = options.dshHome;
     this.ensureBinary = options.ensureBinary;
+    this.hasExistingBinary = options.hasExistingBinary;
     this.credentials = options.credentials;
     this.resolveCardHost = options.resolveCardHost;
     this.onProbeFinished = options.onProbeFinished;
@@ -588,5 +610,66 @@ export class RemoteServersManager {
         this.removeCardClientConfig(id);
       }
     }
+  }
+
+  /**
+   * Silently re-probes all enabled remote server cards in the background with
+   * cooldown throttling and in-flight deduplication. Never triggers a binary
+   * download when no binary is installed yet, and never throws on probe errors.
+   */
+  async refreshEnabledCards(
+    options: { force?: boolean; minIntervalMs?: number; now?: number } = {},
+  ): Promise<{ refreshed: boolean; changed: boolean }> {
+    const enabledCards = this.cards.filter((c) => c.enabled);
+    if (enabledCards.length === 0) {
+      return { refreshed: false, changed: false };
+    }
+    if (this.hasExistingBinary && !this.hasExistingBinary()) {
+      return { refreshed: false, changed: false };
+    }
+    if (this.inFlightRefresh) {
+      return this.inFlightRefresh;
+    }
+
+    const now = options.now ?? Date.now();
+    const minInterval =
+      options.minIntervalMs !== undefined
+        ? options.minIntervalMs
+        : options.force
+          ? MIN_FORCED_REFRESH_INTERVAL_MS
+          : DEFAULT_BACKGROUND_REFRESH_INTERVAL_MS;
+    if (
+      this.lastBackgroundRefreshAt > 0 &&
+      now - this.lastBackgroundRefreshAt < minInterval
+    ) {
+      return { refreshed: false, changed: false };
+    }
+
+    this.lastBackgroundRefreshAt = now;
+    const before = new Map<string, string>(
+      enabledCards.map((c) => [c.id, serializeCardProbeSignature(c)]),
+    );
+
+    const run = (async (): Promise<{ refreshed: boolean; changed: boolean }> => {
+      await Promise.allSettled(
+        enabledCards.map((c) => this.probeCard(c.id)),
+      );
+      let changed = false;
+      for (const [id, prevSig] of before) {
+        const afterCard = this.getCard(id);
+        if (!afterCard || serializeCardProbeSignature(afterCard) !== prevSig) {
+          changed = true;
+          break;
+        }
+      }
+      return { refreshed: true, changed };
+    })().finally(() => {
+      if (this.inFlightRefresh === run) {
+        this.inFlightRefresh = null;
+      }
+    });
+
+    this.inFlightRefresh = run;
+    return run;
   }
 }

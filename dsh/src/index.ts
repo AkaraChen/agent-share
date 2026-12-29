@@ -526,6 +526,7 @@ export async function createAgentRemotePlugin(
   const remoteServersManager = new RemoteServersManager({
     dshHome,
     ensureBinary: () => binaryManager.ensureBinary(),
+    hasExistingBinary: () => Boolean(binaryManager.resolveExistingBinaryPath()),
     credentials: credentialsSvc,
     initialCards: settings.remoteServers,
     bridgeKey: (id) => p2pBridgeManager.getBridgeKey(id),
@@ -698,6 +699,10 @@ export async function createAgentRemotePlugin(
     async probeRemoteServer(id: string, probeOpts?: { trustNewFingerprint?: boolean }) {
       await remoteServersManager.probeCard(id, probeOpts);
       return getSnapshot();
+    },
+
+    async refreshRemoteServers(refreshOpts?: { force?: boolean; minIntervalMs?: number }) {
+      return remoteServersManager.refreshEnabledCards(refreshOpts);
     },
 
 
@@ -948,6 +953,11 @@ export async function createAgentRemotePlugin(
           !localServerManager.hasProbedSandboxCapabilities()
         ) {
           await localServerManager.probeSandboxCapabilities().catch(() => {});
+        }
+        if (settings.remoteServers.some((c: RemoteServerCard) => c.enabled)) {
+          void remoteServersManager
+            .refreshEnabledCards({ force: true, minIntervalMs: 0 })
+            .catch(() => {});
         }
       } catch (err) {
         ctx.logger?.warn?.(
