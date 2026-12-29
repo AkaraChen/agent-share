@@ -38,6 +38,7 @@ import {
   type SuggestedLocalPorts,
   type UpdateSharedMemberInput,
 } from "../shared/types.ts";
+import { MemberModelPicker, memberModelSummary, useMemberModels } from "./member-models.tsx";
 import { getLocaleBundle, type LocaleBundle } from "./i18n.ts";
 import {
   emitSandboxBinaryReady,
@@ -1435,6 +1436,7 @@ function LocalServerEditor({
 }
 
 function SharedMemberEditor({
+  loadModels,
   inviteApi,
   initial,
   localAgents,
@@ -1444,6 +1446,7 @@ function SharedMemberEditor({
   onCreate,
   onUpdate,
 }: {
+  loadModels: AgentRemoteRpcApi["listLocalAgentModels"];
   inviteApi?: AgentRemoteRpcApi;
   initial: SharedMemberInfo | null;
   localAgents: ProbedAgentInfo[];
@@ -1461,10 +1464,12 @@ function SharedMemberEditor({
   const [disabledAgents, setDisabledAgents] = React.useState<Set<string>>(
     () => new Set(initial?.disabledAgents ?? []),
   );
+  const models = useMemberModels(initial?.allowedModels, disabledAgents, localAgents, loadModels);
   const [rotatedNotice, setRotatedNotice] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
   const toggleAgent = (agentId: string, allowed: boolean) => {
+    if (!allowed && models.expanded === agentId) models.toggle(agentId);
     setDisabledAgents((prev) => {
       const next = new Set(prev);
       if (allowed) {
@@ -1479,11 +1484,13 @@ function SharedMemberEditor({
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     setError(null);
+    if (busy || models.invalid) return;
     const nextDisabled = [...disabledAgents];
     if (initial) {
       const ok = await onUpdate({
         userId: initial.id,
         disabledAgents: nextDisabled,
+        allowedModels: models.allowedModels,
       });
       if (ok) onClose();
     } else {
@@ -1495,6 +1502,7 @@ function SharedMemberEditor({
       const ok = await onCreate({
         username: trimmed,
         disabledAgents: nextDisabled,
+        allowedModels: models.allowedModels,
       });
       if (ok) onClose();
     }
@@ -1543,7 +1551,7 @@ function SharedMemberEditor({
             variant="primary"
             size="sm"
             data-testid="member-modal-save"
-            disabled={busy || (!initial && !username.trim())}
+            disabled={busy || models.invalid || (!initial && !username.trim())}
             onClick={() => void handleSubmit()}
           >
             {t.members.modal.save}
@@ -1612,19 +1620,40 @@ function SharedMemberEditor({
               <div className="ar-member-agents">
                 {localAgents.map((agent) => {
                   const allowed = !disabledAgents.has(agent.id);
+                  const expanded = allowed && models.expanded === agent.id;
+                  const selected = models.selected[agent.id];
+                  const panelId = `ar-models-${agent.id}`;
+                  const summary = memberModelSummary(t.members.models, selected, models.catalogs[agent.id]);
                   return (
-                    <div
-                      key={agent.id}
-                      style={{ ...styles.row, flexWrap: "nowrap", justifyContent: "space-between", overflowWrap: "anywhere" }}
-                      data-testid={`member-agent-toggle-${agent.id}`}
-                    >
-                      <span style={{ ...styles.rowTitle, minWidth: 0 }}>{agent.name}</span>
-                      <Switch
-                        checked={allowed}
-                        disabled={busy}
-                        label={agent.name}
-                        onChange={(next) => toggleAgent(agent.id, next)}
-                      />
+                    <div key={agent.id}>
+                      <div
+                        style={{ ...styles.row, flexWrap: "nowrap", overflowWrap: "anywhere" }}
+                        data-testid={`member-agent-toggle-${agent.id}`}
+                      >
+                        <span style={{ ...styles.rowTitle, minWidth: 0, marginRight: "auto" }}>{agent.name}</span>
+                        {allowed && (
+                          <button type="button" className="ar-model-trigger"
+                            disabled={busy} aria-expanded={expanded} aria-controls={expanded ? panelId : undefined}
+                            aria-label={`${agent.name} · ${summary}`}
+                            data-restricted={!!selected} title={selected?.join(", ")}
+                            onClick={() => models.toggle(agent.id)}>
+                            <span>{summary}</span>
+                            <span aria-hidden="true">{expanded ? "▴" : "▾"}</span>
+                          </button>
+                        )}
+                        <Switch checked={allowed} disabled={busy} label={agent.name}
+                          onChange={next => toggleAgent(agent.id, next)} />
+                      </div>
+                      {expanded && (
+                        <div id={panelId} className="ar-model-panel">
+                          <MemberModelPicker agentId={agent.id} catalog={models.catalogs[agent.id]}
+                            selected={selected} onSelect={ids => models.select(agent.id, ids)}
+                            labels={t.members.models} busy={busy} />
+                        </div>
+                      )}
+                      {allowed && selected?.length === 0 && (
+                        <span role="alert" style={styles.errorText}>{t.members.models.required}</span>
+                      )}
                     </div>
                   );
                 })}
@@ -2098,13 +2127,30 @@ export function AgentRemoteSettingsPage({
           .ar-access-actions { grid-column: 1 / -1; }
         }
         .ar-member-fields { display: flex; flex-direction: column; gap: 12px; }
-        .ar-member-fields input { width: 100%; }
-        .ar-member-agents {
-          display: grid;
-          max-width: 344px;
-          grid-template-columns: repeat(auto-fill, minmax(min(100%, 144px), 1fr));
-          gap: 12px 24px;
+        .ar-member-fields input:not([type="checkbox"]) { width: 100%; box-sizing: border-box; }
+        .ar-member-agents { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+        .ar-model-trigger, .ar-model-toolbar > span > button {
+          border: 0; background: transparent; padding: 3px 2px; cursor: pointer;
+          color: var(--dsw-alias-link); font-size: 12px;
         }
+        .ar-model-trigger { display: flex; gap: 4px; max-width: 62%; min-width: 0; }
+        .ar-model-trigger > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .ar-model-trigger[data-restricted="false"] { color: var(--dsw-alias-label-secondary); }
+        .ar-model-trigger:hover, .ar-model-toolbar > span > button:hover { text-decoration: underline; }
+        .ar-model-panel {
+          display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px; margin-top: 6px;
+          border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; font-size: 12px;
+        }
+        .ar-model-toolbar { display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; align-items: center; }
+        .ar-model-options { max-height: 200px; overflow-y: auto; overscroll-behavior: contain; }
+        .ar-model-options label {
+          display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+          align-items: center; gap: 8px; padding: 6px 4px; cursor: pointer; overflow-wrap: anywhere;
+        }
+        .ar-model-options label:hover { background: var(--dsw-alias-bg-module-platform); }
+        .ar-model-options input { margin: 0; accent-color: var(--dsw-alias-brand-primary); }
+        .ar-model-options code { font: 11px var(--ds-font-family-code, ui-monospace, monospace); }
+        .ar-model-note, .ar-model-options code { color: var(--dsw-alias-label-secondary); }
         .ar-agent-tags { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
         .ar-agent-tags > *, .ar-transport-tag { max-width: 100%; white-space: normal; }
         .ar-transport-tag { display: inline-flex; }
@@ -2405,6 +2451,7 @@ export function AgentRemoteSettingsPage({
               <div className="ar-settings-list">
                 <SharedMemberEditor
                   key={editor.member?.id ?? (canShare ? `invite-${snapshot.dshRemoteHost.deviceId}` : "new")}
+                  loadModels={api.listLocalAgentModels}
                   inviteApi={canShare ? api : undefined}
                   initial={editor.member}
                   localAgents={localServer.agents}
@@ -2449,11 +2496,14 @@ export function AgentRemoteSettingsPage({
                         {localServer.agents.length > 0 && (
                           <div className="ar-agent-tags ar-access-agents">
                             {allowedAgents.length > 0 ? (
-                              allowedAgents.map((agent) => (
-                                <Tag key={agent.id} tone="neutral">
-                                  {agent.name}
-                                </Tag>
-                              ))
+                              allowedAgents.map(agent => {
+                                const ids = member.allowedModels?.[agent.id];
+                                return ids?.length ? (
+                                  <Tag key={agent.id} tone="info">
+                                    <span title={ids.join(", ")}>{agent.name} ({ids.length})</span>
+                                  </Tag>
+                                ) : <Tag key={agent.id} tone="neutral">{agent.name}</Tag>;
+                              })
                             ) : (
                               <span style={styles.muted}>
                                 {t.members.noAllowedAgents}

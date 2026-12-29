@@ -58,6 +58,12 @@ export function createAuth(options: CreateAuthOptions) {
     },
     user: {
       additionalFields: {
+        allowedModels: {
+          type: "string",
+          defaultValue: "{}",
+          required: false,
+          input: false,
+        },
         disabledAgents: {
           type: "string",
           defaultValue: "[]",

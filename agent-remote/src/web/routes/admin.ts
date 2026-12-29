@@ -1,15 +1,18 @@
 import { randomUUID } from "node:crypto";
+import { defaultRuntimes, type Runtime } from "@botiverse/oar";
 import { zValidator } from "@hono/zod-validator";
 import { APIError } from "better-auth/api";
 import { and, asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { discoverHostModels, formatModelLabel, hasMultipleProviders } from "../../acp/model-catalog.ts";
 import { buildAdminAgentList, type AgentProbeFn } from "../../agents/index.ts";
 import { hashPassword, type AppAuth } from "../../auth/index.ts";
 import type { HostApiKeyResolverFn } from "../../credentials/index.ts";
 import {
   CreateSshKeyInputSchema,
   CreateUserInputSchema,
+  type AllowedModels,
   parseOpenSshPublicKey,
   ResetPasswordInputSchema,
   SetDisabledAgentsInputSchema,
@@ -19,6 +22,7 @@ import {
 import { account, session, user, userSshKeys, type AppDatabase } from "../../db/index.ts";
 import {
   getServerSettingsRaw,
+  parseAllowedModels,
   toServerSettingsDto,
   updateServerSettings,
 } from "../../db/settings.ts";
@@ -29,6 +33,8 @@ export interface AdminRoutesDeps {
   db: AppDatabase;
   auth: AppAuth;
   probeAgents: AgentProbeFn;
+  dataDir?: string;
+  runtimes?: readonly Runtime[];
   resolveHostApiKey?: HostApiKeyResolverFn;
 }
 
@@ -47,6 +53,24 @@ function mapAuthError(err: unknown): { status: ContentfulStatusCode; message: st
 
 export function createAdminRoutes(deps: AdminRoutesDeps) {
   const { db, auth, probeAgents, resolveHostApiKey } = deps;
+
+  const modelsFor = async (agentId: string) => {
+    const runtime = (deps.runtimes ?? defaultRuntimes.list()).find((rt) => rt.id === agentId);
+    return runtime ? discoverHostModels(runtime, deps.dataDir) : [];
+  };
+
+  const serializeAllowedModels = async (allowed: AllowedModels, previous?: AllowedModels) => {
+    const entries = await Promise.all(Object.entries(allowed).map(async ([agent, ids]) => {
+      // An unrelated edit must not lift a restriction if the catalog has since shrunk.
+      const saved = previous?.[agent];
+      if (saved?.length !== ids.length || !ids.every(id => saved.includes(id))) {
+        const available = new Set((await modelsFor(agent)).map((model) => model.id));
+        if (available.size === ids.length && ids.every((id) => available.has(id))) return null;
+      }
+      return [agent, ids] as const;
+    }));
+    return JSON.stringify(Object.fromEntries(entries.filter((entry) => entry !== null)));
+  };
 
   return new Hono<{ Variables: AuthVariables }>()
     .use("*", requireAdminMiddleware)
@@ -79,6 +103,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
             data: {
               username: normalizedUsername,
               displayUsername: input.username,
+              allowedModels: await serializeAllowedModels(input.allowedModels),
               disabledAgents: JSON.stringify([...new Set(input.disabledAgents)]),
             },
           },
@@ -239,19 +264,21 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     .put(
       "/users/:userId/disabled-agents",
       zValidator("json", SetDisabledAgentsInputSchema),
-      (c) => {
+      async (c) => {
         const userId = c.req.param("userId");
-        const { disabledAgents } = c.req.valid("json");
+        const { disabledAgents, allowedModels } = c.req.valid("json");
 
         const target = db.select().from(user).where(eq(user.id, userId)).get();
         if (!target) {
           return c.json({ error: "User not found" }, 404);
         }
 
-        const uniqueDisabled = [...new Set(disabledAgents)];
         db.update(user)
           .set({
-            disabledAgents: JSON.stringify(uniqueDisabled),
+            disabledAgents: disabledAgents && JSON.stringify([...new Set(disabledAgents)]),
+            allowedModels: allowedModels && await serializeAllowedModels(
+              allowedModels, parseAllowedModels(target.allowedModels),
+            ),
             updatedAt: new Date(),
           })
           .where(eq(user.id, userId))
@@ -344,6 +371,15 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
 
       db.delete(userSshKeys).where(eq(userSshKeys.id, keyId)).run();
       return c.json({ ok: true });
+    })
+    .get("/agents/:agentId/models", async (c) => {
+      const models = await modelsFor(c.req.param("agentId"));
+      const showProvider = hasMultipleProviders(models);
+      return c.json({
+        models: models.map((model) => ({
+          id: model.id, name: formatModelLabel(model, showProvider),
+        })),
+      });
     })
     .get("/agents", async (c) => {
       const [probed, settings] = await Promise.all([

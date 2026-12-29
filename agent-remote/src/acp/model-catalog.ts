@@ -186,6 +186,24 @@ export interface DiscoverRuntimeModelsOptions {
   now?: number;
 }
 
+export async function discoverHostModels(
+  runtime: Runtime,
+  dataDir?: string,
+  timeoutMs?: number,
+): Promise<readonly ModelEntry[]> {
+  if (!runtime.installation || !runtime.listModels) return [];
+  try {
+    const installation = await runtime.installation({ timeoutMs: 3_000 });
+    if (installation.kind !== "available") return [];
+    return discoverRuntimeModels({
+      runtime, installation, agentId: runtime.id, placement: "outside",
+      cwd: dataDir, dataDir, timeoutMs,
+    });
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Non-blocking background pre-warmer for `agent-remote serve`: probes installed
  * runtimes and populates the in-memory model catalog cache so the first DSH
@@ -198,27 +216,7 @@ export async function warmModelCatalogsInBackground(options: {
 }): Promise<void> {
   const runtimeList = options.runtimes ?? defaultRuntimes.list();
   await Promise.allSettled(
-    runtimeList.map(async (runtime) => {
-      if (typeof runtime.installation !== "function" || typeof runtime.listModels !== "function") {
-        return;
-      }
-      try {
-        const snap = await runtime.installation({ timeoutMs: 3_000 });
-        if (snap.kind !== "available") return;
-        await discoverRuntimeModels({
-          runtime,
-          installation: snap,
-          agentId: runtime.id,
-          placement: "outside",
-          cwd: options.dataDir,
-          dataDir: options.dataDir,
-          useDiskCache: false,
-          timeoutMs: options.timeoutMs ?? 15_000,
-        });
-      } catch {
-        // Best-effort background warmup; never surface errors
-      }
-    }),
+    runtimeList.map((runtime) => discoverHostModels(runtime, options.dataDir, options.timeoutMs)),
   );
 }
 
@@ -292,6 +290,16 @@ export async function discoverRuntimeModels(
   } catch {
     return [];
   }
+}
+
+export function hasMultipleProviders(models: readonly ModelEntry[]): boolean {
+  const providers = new Set<string>();
+  for (const model of models) {
+    const key = model.provider?.id?.trim() || model.provider?.displayName?.trim();
+    if (key) providers.add(key);
+    if (providers.size > 1) return true;
+  }
+  return false;
 }
 
 export function formatModelLabel(
@@ -431,12 +439,7 @@ export function buildSessionConfigOptions(params: {
     return toolsOption ? { configOptions: [toolsOption] } : {};
   }
 
-  const distinctProviders = new Set<string>();
-  for (const m of usableModels) {
-    const key = m.provider?.id?.trim() || m.provider?.displayName?.trim();
-    if (key) distinctProviders.add(key);
-  }
-  const hasDistinctProviders = distinctProviders.size > 1;
+  const hasDistinctProviders = hasMultipleProviders(usableModels);
 
   const validModelIds = new Set(usableModels.map((m) => m.id));
   const selectedModel =

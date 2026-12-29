@@ -781,6 +781,9 @@ export async function createAgentRemotePlugin(
       return sessionSandbox.clearAudit(sessionId);
     },
 
+    async listLocalAgentModels(agentId: string) {
+      return localMembersManager.listAgentModels(agentId);
+    },
     async createSharedMember(input: CreateSharedMemberInput) {
       await localMembersManager.createMember(input);
       return getSnapshot();

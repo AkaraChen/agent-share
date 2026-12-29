@@ -3,6 +3,8 @@ import type {
   CreateSharedMemberInput,
   DshCredentialsService,
   SharedMemberInfo,
+  SharedAgentModel,
+  AllowedModels,
   UpdateSharedMemberInput,
 } from "../shared/types.ts";
 import {
@@ -48,6 +50,7 @@ interface AdminUserDto {
   role: string;
   banned: boolean;
   disabledAgents: string[];
+  allowedModels?: AllowedModels;
 }
 
 export interface LocalMembersManagerOptions {
@@ -94,10 +97,7 @@ export class LocalMembersManager {
   }
 
   getCachedMembers(): SharedMemberInfo[] {
-    return this.cachedMembers.map((m) => ({
-      ...m,
-      disabledAgents: [...m.disabledAgents],
-    }));
+    return structuredClone(this.cachedMembers);
   }
 
   clearCache(): void {
@@ -202,6 +202,14 @@ export class LocalMembersManager {
     return (parsed ?? {}) as T;
   }
 
+  async listAgentModels(agentId: string): Promise<SharedAgentModel[]> {
+    const { models } = await this.requestAdminJson<{ models: SharedAgentModel[] }>(
+      `/api/admin/agents/${encodeURIComponent(agentId)}/models`,
+    );
+    if (!Array.isArray(models)) throw new Error("Local agent model discovery is unavailable.");
+    return models;
+  }
+
   async listMembers(): Promise<SharedMemberInfo[]> {
     const webPort = this.getWebPort();
     if (!webPort) {
@@ -230,6 +238,7 @@ export class LocalMembersManager {
         username: displayUsername,
         ...(isDevice ? { isDevice: true } : {}),
         banned: Boolean(u.banned),
+        allowedModels: u.allowedModels ?? {},
         disabledAgents: Array.isArray(u.disabledAgents)
           ? [...u.disabledAgents]
           : [],
@@ -259,6 +268,7 @@ export class LocalMembersManager {
           password: secret,
           role: "user",
           disabledAgents,
+          allowedModels: input.allowedModels,
         },
       },
     );
@@ -280,13 +290,14 @@ export class LocalMembersManager {
       throw new Error("userId is required");
     }
 
-    if (input.disabledAgents !== undefined) {
+    if (input.disabledAgents !== undefined || input.allowedModels !== undefined) {
       await this.requestAdminJson(
         `/api/admin/users/${encodeURIComponent(userId)}/disabled-agents`,
         {
           method: "PUT",
           body: {
-            disabledAgents: [...new Set(input.disabledAgents)],
+            disabledAgents: input.disabledAgents && [...new Set(input.disabledAgents)],
+            allowedModels: input.allowedModels,
           },
         },
       );

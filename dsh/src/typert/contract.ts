@@ -208,6 +208,8 @@ export const PluginSettingsStateSchema = z.strictObject({
   remoteServers: z.array(RemoteServerCardSchema),
 });
 
+const AllowedModelsSchema = z.record(z.string().min(1), z.array(z.string().min(1)).min(1));
+
 export const SharedMemberInfoSchema = z.strictObject({
   id: z.string(),
   username: z.string(),
@@ -215,17 +217,20 @@ export const SharedMemberInfoSchema = z.strictObject({
   deviceName: z.string().optional(),
   devicePlatform: z.string().optional(),
   banned: z.boolean(),
+  allowedModels: AllowedModelsSchema.optional(),
   disabledAgents: z.array(z.string()),
   shareSecret: z.string().nullable(),
 });
 
 export const CreateSharedMemberInputSchema = z.strictObject({
   username: z.string(),
+  allowedModels: AllowedModelsSchema.optional(),
   disabledAgents: z.array(z.string()).optional(),
 });
 
 export const UpdateSharedMemberInputSchema = z.strictObject({
   userId: z.string(),
+  allowedModels: AllowedModelsSchema.optional(),
   disabledAgents: z.array(z.string()).optional(),
   enabled: z.boolean().optional(),
   rotateSecret: z.boolean().optional(),
@@ -405,6 +410,11 @@ export const TYPERT_INVOCATIONS: readonly TypertInvocationDescriptor[] = Object.
     "clearSessionSandboxAudit",
     [{ name: "sessionId", schema: z.string() }],
     SessionSandboxStateSchema,
+  ),
+  defineDirectInvocation(
+    "listLocalAgentModels",
+    [{ name: "agentId", schema: z.string().min(1) }],
+    z.array(z.strictObject({ id: z.string(), name: z.string() })),
   ),
   defineDirectInvocation(
     "createSharedMember",

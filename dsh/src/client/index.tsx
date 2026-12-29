@@ -343,6 +343,9 @@ function wrapRemoteNamespace(raw: RawRemoteNamespace): AgentRemoteRpcApi {
     async clearSessionSandboxAudit(sessionId: string): Promise<SessionSandboxState> {
       return unwrapRemoteResult(await raw.clearSessionSandboxAudit(sessionId));
     },
+    async listLocalAgentModels(agentId: string) {
+      return unwrapRemoteResult(await raw.listLocalAgentModels(agentId));
+    },
     async createSharedMember(
       input: CreateSharedMemberInput,
     ): Promise<PluginStateSnapshot> {

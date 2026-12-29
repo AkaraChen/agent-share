@@ -25,6 +25,17 @@ export const OpenSshPublicKeySchema = z
     message: "Invalid OpenSSH public key format",
   });
 
+export type AllowedModels = Record<string, string[]>;
+
+export const AllowedModelsSchema = z.record(
+  z.string().min(1),
+  z.array(z.string().min(1)).min(1).nullable(),
+).nullable().transform((value): AllowedModels => Object.fromEntries(
+  Object.entries(value ?? {}).flatMap(([agent, ids]) =>
+    ids === null ? [] : [[agent, [...new Set(ids)]]],
+  ),
+));
+
 export const CreateUserInputSchema = z.object({
   username: UsernameSchema,
   password: PasswordSchema,
@@ -32,6 +43,7 @@ export const CreateUserInputSchema = z.object({
   email: z.email().optional(),
   role: UserRoleSchema.default("user"),
   disabledAgents: z.array(z.string().min(1)).default([]),
+  allowedModels: AllowedModelsSchema.default({}),
 });
 export type CreateUserInput = z.infer<typeof CreateUserInputSchema>;
 
@@ -53,8 +65,9 @@ export const SetUserBanInputSchema = z.object({
 export type SetUserBanInput = z.infer<typeof SetUserBanInputSchema>;
 
 export const SetDisabledAgentsInputSchema = z.object({
-  disabledAgents: z.array(z.string().min(1)),
-});
+  disabledAgents: z.array(z.string().min(1)).optional(),
+  allowedModels: AllowedModelsSchema.optional(),
+}).refine((value) => value.disabledAgents !== undefined || value.allowedModels !== undefined);
 export type SetDisabledAgentsInput = z.infer<typeof SetDisabledAgentsInputSchema>;
 
 export const CreateSshKeyInputSchema = z.object({
@@ -80,6 +93,7 @@ export interface UserDto {
   banReason: string | null;
   banExpires: string | null;
   disabledAgents: string[];
+  allowedModels: AllowedModels;
   createdAt: string;
   updatedAt: string;
 }

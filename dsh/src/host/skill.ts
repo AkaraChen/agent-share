@@ -244,6 +244,7 @@ function redactSnapshotForTool(snapshot: PluginStateSnapshot) {
       username: member.username,
       banned: member.banned,
       disabledAgents: member.disabledAgents,
+      allowedModels: member.allowedModels ?? {},
       // Explicitly omit shareSecret from model-visible tool output
       hasShareSecret: Boolean(member.shareSecret),
     })),

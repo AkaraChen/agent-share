@@ -229,6 +229,13 @@ export interface PluginSettingsState {
   remoteServers: RemoteServerCard[];
 }
 
+export interface SharedAgentModel {
+  id: string;
+  name: string;
+}
+
+export type AllowedModels = Record<string, string[]>;
+
 export interface SharedMemberInfo {
   id: string;
   username: string;
@@ -237,17 +244,20 @@ export interface SharedMemberInfo {
   devicePlatform?: string;
   banned: boolean;
   disabledAgents: string[];
+  allowedModels?: AllowedModels;
   shareSecret: string | null;
 }
 
 export interface CreateSharedMemberInput {
   username: string;
   disabledAgents?: string[];
+  allowedModels?: AllowedModels;
 }
 
 export interface UpdateSharedMemberInput {
   userId: string;
   disabledAgents?: string[];
+  allowedModels?: AllowedModels;
   enabled?: boolean;
   rotateSecret?: boolean;
 }
@@ -292,6 +302,7 @@ export interface AgentRemoteRpcApi {
     patch: UpdateSessionSandboxInput,
   ): Promise<SessionSandboxState>;
   clearSessionSandboxAudit(sessionId: string): Promise<SessionSandboxState>;
+  listLocalAgentModels(agentId: string): Promise<SharedAgentModel[]>;
   createSharedMember(input: CreateSharedMemberInput): Promise<PluginStateSnapshot>;
   updateSharedMember(input: UpdateSharedMemberInput): Promise<PluginStateSnapshot>;
   deleteSharedMember(userId: string): Promise<PluginStateSnapshot>;
