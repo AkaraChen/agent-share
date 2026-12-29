@@ -120,9 +120,12 @@ function main(): void {
         "build",
         "src/cli/index.ts",
         "--compile",
-        "--minify",
-        // ssh2 checks channel.constructor.name === "Session" when an exec is denied.
-        "--keep-names",
+        "--minify-whitespace",
+        "--minify-syntax",
+        // ssh2/lib/utils.js checks channel.constructor.name === "Session" when a rejected
+        // exec channel closes. Bun < 1.5 --compile --minify --keep-names still mangles
+        // class Session, crashing `agent-remote serve`; whitespace + syntax minification
+        // preserves original class/function names across all Bun versions.
         "--trim",
         "--external",
         "cpu-features",

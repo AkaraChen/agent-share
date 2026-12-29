@@ -26,6 +26,7 @@ import {
   WORKSPACE_TOOLS_CONFIG_ID,
   buildSessionConfigOptions,
   clearModelCatalogCache,
+  discoverHostModels,
   discoverRuntimeModels,
   resolveEffectiveOarModelAndEffort,
   serveAcpOverChannel,
@@ -1221,5 +1222,55 @@ describe("ACP gateway configOptions & session/set_config_option E2E", () => {
       await conn2.close();
       dbCtx.close();
     }
+  });
+
+  it("deduplicates concurrent discoverRuntimeModels calls and persists discoverHostModels to disk cache", async () => {
+    const sample: readonly ModelEntry[] = [
+      { id: "gpt-6.3-astra", displayName: "GPT-6.3-Astra" },
+    ];
+    let calls = 0;
+    const runtime = createCatalogTestRuntime({
+      id: "dedup-agent",
+      recordedOpens: [],
+      listModelsResult: async () => {
+        calls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return { kind: "ok", models: sample };
+      },
+    });
+    const installation = {
+      kind: "available" as const,
+      via: "executable" as const,
+      command: "/usr/bin/true",
+      version: "1.2.3",
+    };
+
+    const [r1, r2, r3] = await Promise.all([
+      discoverRuntimeModels({ runtime, installation, agentId: "dedup-agent", placement: "outside" }),
+      discoverRuntimeModels({ runtime, installation, agentId: "dedup-agent", placement: "outside" }),
+      discoverRuntimeModels({ runtime, installation, agentId: "dedup-agent", placement: "outside" }),
+    ]);
+    expect(calls).toBe(1);
+    expect(r1).toEqual(sample);
+    expect(r2).toEqual(sample);
+    expect(r3).toEqual(sample);
+
+    clearModelCatalogCache();
+    calls = 0;
+    const dataDir = createTempDir("host-model-cache-");
+    const first = await discoverHostModels(runtime, dataDir);
+    expect(first).toEqual(sample);
+    expect(calls).toBe(1);
+
+    const cacheFile = path.join(dataDir, "model-cache", "dedup-agent.json");
+    expect(fs.existsSync(cacheFile)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(cacheFile).mode & 0o777).toBe(0o600);
+    }
+
+    clearModelCatalogCache();
+    const second = await discoverHostModels(runtime, dataDir);
+    expect(second).toEqual(sample);
+    expect(calls).toBe(1);
   });
 });
