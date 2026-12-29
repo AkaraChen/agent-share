@@ -34,6 +34,7 @@ import {
 import type { ServedMcpTools } from "@botiverse/oar/mcp";
 import { approvalOf, promptAndWait, userQuestionOf } from "@botiverse/oar/observe";
 import { eq } from "drizzle-orm";
+import type { AllowedModels } from "../contracts/index.ts";
 import {
   computeEffectiveAgents,
   probeHostAgents,
@@ -898,6 +899,11 @@ export async function serveAcpOverChannel(
     });
   };
 
+  const installedCaps = installedSessionCapabilities(
+    admission.runtime,
+    admission.installation,
+  );
+
   // Keep the unfiltered catalog per session. A member can gain or lose models
   // on an open channel, and the runtime cache is shared across members.
   function memberModels(catalog: readonly ModelEntry[]): readonly ModelEntry[] {
@@ -910,8 +916,22 @@ export async function serveAcpOverChannel(
     if (!user || user.banned || parseJsonStringArray(user.disabledAgents).includes(agentId)) {
       throw RequestError.invalidParams("Agent access revoked.");
     }
-    const ids = parseAllowedModels(user.allowedModels)[agentId];
-    if (!Array.isArray(ids) || catalog.length === 0) return catalog;
+    let allowedByAgent: AllowedModels;
+    try {
+      allowedByAgent = parseAllowedModels(user.allowedModels);
+    } catch {
+      throw RequestError.internalError("Invalid model configuration for this member.");
+    }
+    const ids = allowedByAgent[agentId];
+    if (!Array.isArray(ids)) return catalog;
+    if (
+      installedCaps.refusedSessionOptions &&
+      "model" in installedCaps.refusedSessionOptions &&
+      installedCaps.refusedSessionOptions.model
+    ) {
+      throw RequestError.invalidParams("This agent cannot enforce a specific model.");
+    }
+    if (catalog.length === 0) return catalog;
     const allowed = new Set(ids);
     const models = catalog.filter((model) => allowed.has(model.id));
     if (!models.length) {
@@ -1559,10 +1579,6 @@ export async function serveAcpOverChannel(
     }
   };
 
-  const installedCaps = installedSessionCapabilities(
-    admission.runtime,
-    admission.installation,
-  );
   const supportsNativeFork = !installedCaps.refusedSessionOptions?.fork;
   const supportsImagePrompt =
     options.execCommand.placement === "outside" && Boolean(installedCaps.images);

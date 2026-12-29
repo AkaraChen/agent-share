@@ -15,9 +15,14 @@ export interface ParsedServerSettings {
   updatedAt: Date;
 }
 
-// Invalid stored permissions must not silently grant access to every model.
+// Invalid stored permissions must not silently grant access to every model,
+// nor leak raw stored JSON or other agents' model IDs in error messages.
 export function parseAllowedModels(raw: string | null): AllowedModels {
-  return AllowedModelsSchema.parse(raw === null ? null : JSON.parse(raw));
+  try {
+    return AllowedModelsSchema.parse(raw === null ? null : JSON.parse(raw));
+  } catch {
+    throw new Error("Invalid model configuration for this member.");
+  }
 }
 
 export function parseJsonStringArray(raw: string | null | undefined): string[] {

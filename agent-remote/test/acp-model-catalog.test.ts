@@ -33,6 +33,7 @@ import {
   type AuthenticatedSshUser,
 } from "../src/acp/index.ts";
 import { acpSessions, openDatabase, user as userTable, type DatabaseContext } from "../src/db/index.ts";
+import { parseAllowedModels } from "../src/db/settings.ts";
 import { createAuth } from "../src/auth/index.ts";
 import { createWebApp } from "../src/web/index.ts";
 import { runEmbeddedMigrations } from "../src/db/migrate.ts";
@@ -104,6 +105,7 @@ function createCatalogTestRuntime(params: {
   id?: string;
   listModelsResult?: ListModelsResult | (() => Promise<ListModelsResult>);
   omitListModels?: boolean;
+  refuseModel?: boolean;
   configureMode?: "none" | "accept" | "reject";
   failResumeOnce?: boolean;
   failOnEffort?: boolean;
@@ -116,6 +118,7 @@ function createCatalogTestRuntime(params: {
 
   const baseDef = {
     id,
+    ...(params.refuseModel ? { refusedSessionOptions: { model: "unsupported" } } : {}),
     installation: async () => ({
       kind: "available" as const,
       via: "executable" as const,
@@ -767,6 +770,116 @@ describe("ACP gateway configOptions & session/set_config_option E2E", () => {
       });
       expect(recordedOpens).toHaveLength(1);
       expect(recordedOpens[0]?.options.model).toBeUndefined();
+    } finally {
+      await conn.close();
+      dbCtx.close();
+    }
+  });
+
+  it("hides models and rejects restricted members when runtime refuses the model option", async () => {
+    const cwd = createTempDir("acp-refuse-model-");
+    const { dbCtx, user } = createTestDbAndUser();
+    const recordedOpens: RecordedSessionOpen[] = [];
+    const runtime = createCatalogTestRuntime({
+      id: "fixed-agent",
+      refuseModel: true,
+      recordedOpens,
+      listModelsResult: { kind: "ok", models: sampleModels },
+    });
+    const controlToken = crypto.randomUUID();
+    const app = createWebApp({
+      db: dbCtx.db,
+      auth: createAuth({ db: dbCtx.db }),
+      runtimes: [runtime],
+      controlToken,
+      isLoopbackRequest: () => true,
+    });
+    const modelsRes = await app.request("/api/admin/agents/fixed-agent/models", {
+      headers: { authorization: "Bearer " + controlToken },
+    });
+    expect(modelsRes.status).toBe(200);
+    expect(await modelsRes.json()).toEqual({ models: [] });
+
+    const conn = await connectAcpClient(runtime, dbCtx, user, cwd);
+    try {
+      // Unrestricted member can still use the runtime normally.
+      dbCtx.db.update(userTable).set({ allowedModels: "{}" }).run();
+      const { sessionId } = await conn.clientConn.request("session/new", { cwd, mcpServers: [] });
+      await conn.clientConn.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: "hello" }],
+      });
+      expect(recordedOpens).toHaveLength(1);
+
+      // Restricted member fails closed because the runtime cannot enforce a specific model.
+      dbCtx.db
+        .update(userTable)
+        .set({ allowedModels: '{"fixed-agent":["claude-opus"]}' })
+        .run();
+      let err: { code?: number; message?: string; data?: unknown } | undefined;
+      try {
+        await conn.clientConn.request("session/new", { cwd, mcpServers: [] });
+      } catch (e) {
+        err = e as { code?: number; message?: string; data?: unknown };
+      }
+      expect(err?.code).toBe(-32602);
+      expect(JSON.stringify(err)).toMatch(/cannot enforce a specific model/i);
+    } finally {
+      await conn.close();
+      dbCtx.close();
+    }
+  });
+
+  it("sanitizes corrupt allowedModels errors and lets admins self-heal the row", async () => {
+    const cwd = createTempDir("acp-corrupt-models-");
+    const { dbCtx, user } = createTestDbAndUser();
+    const corrupt = '{"other-agent":["top-secret-model"],"pi":123}';
+    expect(() => parseAllowedModels(corrupt)).toThrow("Invalid model configuration for this member.");
+    try {
+      parseAllowedModels(corrupt);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).not.toContain("top-secret-model");
+      expect(msg).not.toContain("other-agent");
+    }
+
+    dbCtx.db.update(userTable).set({ allowedModels: corrupt }).run();
+    const runtime = createCatalogTestRuntime({
+      id: "pi",
+      recordedOpens: [],
+      listModelsResult: { kind: "ok", models: sampleModels },
+    });
+    const conn = await connectAcpClient(runtime, dbCtx, user, cwd);
+    try {
+      let acpErr: { code?: number; message?: string; data?: unknown } | undefined;
+      try {
+        await conn.clientConn.request("session/new", { cwd, mcpServers: [] });
+      } catch (e) {
+        acpErr = e as { code?: number; message?: string; data?: unknown };
+      }
+      expect(acpErr?.code).toBe(-32603);
+      expect(JSON.stringify(acpErr)).toContain("Invalid model configuration for this member.");
+      expect(JSON.stringify(acpErr)).not.toContain("top-secret-model");
+      expect(JSON.stringify(acpErr)).not.toContain("other-agent");
+
+      const controlToken = crypto.randomUUID();
+      const app = createWebApp({
+        db: dbCtx.db,
+        auth: createAuth({ db: dbCtx.db }),
+        runtimes: [runtime],
+        controlToken,
+        isLoopbackRequest: () => true,
+      });
+      const healRes = await app.request("/api/admin/users/" + user.id + "/disabled-agents", {
+        method: "PUT",
+        headers: {
+          authorization: "Bearer " + controlToken,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ allowedModels: { pi: ["claude-opus"] } }),
+      });
+      expect(healRes.status).toBe(200);
+      expect((await healRes.json()).user.allowedModels).toEqual({ pi: ["claude-opus"] });
     } finally {
       await conn.close();
       dbCtx.close();
