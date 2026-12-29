@@ -1671,9 +1671,9 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       await act(async () => {
         deviceRow.querySelector<HTMLButtonElement>('[data-testid="member-edit-dsh-test-device"]')!.click();
       });
-      const deviceLabel = local.querySelector('[data-testid="member-modal-username-readonly"]');
-      expect(deviceLabel?.textContent).toContain("Office Mac");
-      expect(deviceLabel?.textContent).toContain("DSH abcdef123456");
+      const modalTitle = local.textContent ?? "";
+      expect(modalTitle).toContain("Office Mac");
+      expect(modalTitle).toContain("DSH abcdef123456");
       await act(async () => {
         local.querySelector<HTMLButtonElement>('[data-testid="member-modal-cancel"]')!.click();
       });

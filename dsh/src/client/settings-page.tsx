@@ -1520,12 +1520,37 @@ function SharedMemberEditor({
     }
   };
 
+  const memberDisplayTitle = initial
+    ? initial.deviceName
+      ? `${initial.deviceName} · ${initial.username}`
+      : initial.username
+    : "";
+
   return (
     <SettingsEditor
       onClose={onClose}
-      title={initial ? t.members.modal.editTitle : t.members.modal.addTitle}
+      title={initial ? `${t.members.modal.editTitle} · ${memberDisplayTitle}` : t.members.modal.addTitle}
       footer={
-        <div style={{ ...styles.row, justifyContent: "flex-end" }}>
+        <div style={{ ...styles.row, justifyContent: "flex-end", width: "100%" }}>
+          {initial && !initial.isDevice && (
+            <div style={{ ...styles.row, marginRight: "auto", gap: "8px" }}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid="member-rotate-secret-btn"
+                disabled={busy}
+                onClick={() => void handleRotateSecret()}
+              >
+                {t.members.modal.rotateSecret}
+              </Button>
+              {rotatedNotice && (
+                <span style={styles.muted} data-testid="member-rotate-notice">
+                  {t.members.modal.rotateSecretDone}
+                </span>
+              )}
+            </div>
+          )}
           <Button
             type="button"
             variant="outline"
@@ -1593,25 +1618,7 @@ function SharedMemberEditor({
         onSubmit={(e) => void handleSubmit(e)}
       >
         <div className="ar-member-fields">
-          {initial ? (
-            <div className="ar-member-identity">
-              <strong data-testid="member-modal-username-readonly">
-                {initial.deviceName ?? initial.username}
-                {initial.deviceName && <span style={styles.monoAddress}> · {initial.username}</span>}
-              </strong>
-              {!initial.isDevice && (
-                <Button type="button" variant="ghost" size="sm" data-testid="member-rotate-secret-btn"
-                  disabled={busy} onClick={() => void handleRotateSecret()}>
-                  {t.members.modal.rotateSecret}
-                </Button>
-              )}
-              {rotatedNotice && (
-                <span style={styles.muted} data-testid="member-rotate-notice">
-                  {t.members.modal.rotateSecretDone}
-                </span>
-              )}
-            </div>
-          ) : (
+          {!initial && (
             <div style={styles.field}>
               <label style={styles.label} htmlFor="ar-member-username">
                 {t.members.modal.username}
@@ -2087,10 +2094,6 @@ export function AgentRemoteSettingsPage({
         }
         .ar-member-fields { display: flex; flex-direction: column; gap: 12px; }
         .ar-member-fields input:not([type="checkbox"]) { width: 100%; box-sizing: border-box; }
-        .ar-member-identity {
-          display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-          gap: 6px; overflow-wrap: anywhere; padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l2);
-        }
         .ar-member-agents { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
         [role="dialog"] .ar-member-agents {
           max-height: clamp(120px, 100dvh - 300px, 460px); overflow-y: auto; overscroll-behavior: contain;
