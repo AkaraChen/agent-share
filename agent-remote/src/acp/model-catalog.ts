@@ -46,9 +46,11 @@ interface DiskModelCachePayload {
 // Keyed per Runtime instance so production singletons share the 60s cache across
 // connections while isolated test runtimes never cross-contaminate.
 let memoryCache = new WeakMap<Runtime, Map<string, CachedModelEntry>>();
+let inFlightCache = new WeakMap<Runtime, Map<string, Promise<readonly ModelEntry[]>>>();
 
 export function clearModelCatalogCache(): void {
   memoryCache = new WeakMap<Runtime, Map<string, CachedModelEntry>>();
+  inFlightCache = new WeakMap<Runtime, Map<string, Promise<readonly ModelEntry[]>>>();
 }
 
 function buildCacheKey(
@@ -200,7 +202,7 @@ export async function discoverHostModels(
     if (refused && "model" in refused && refused.model) return [];
     return discoverRuntimeModels({
       runtime, installation, agentId: runtime.id, placement: "outside",
-      cwd: dataDir, dataDir, timeoutMs,
+      cwd: dataDir, dataDir, useDiskCache: Boolean(dataDir), timeoutMs,
     });
   } catch {
     return [];
@@ -266,32 +268,55 @@ export async function discoverRuntimeModels(
     }
   }
 
-  try {
-    const result = await options.runtime.listModels(options.installation, {
-      ...(options.cwd ? { cwd: options.cwd } : {}),
-      ...(options.env ? { env: options.env } : {}),
-      timeoutMs: options.timeoutMs ?? 15_000,
-    });
-    if (result.kind !== "ok") {
+  const existingInFlight = inFlightCache.get(options.runtime)?.get(cacheKey);
+  if (existingInFlight) {
+    return await existingInFlight;
+  }
+
+  const fetchPromise = (async (): Promise<readonly ModelEntry[]> => {
+    try {
+      const result = await options.runtime.listModels!(options.installation, {
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.env ? { env: options.env } : {}),
+        timeoutMs: options.timeoutMs ?? 15_000,
+      });
+      if (result.kind !== "ok") {
+        return [];
+      }
+      const usable = result.models.filter((m) => !m.disabled);
+      if (usable.length > 0) {
+        writeMemoryCache(options.runtime, cacheKey, usable, now, ttlMs);
+        if (options.useDiskCache && options.dataDir) {
+          writeDiskCache(
+            options.dataDir,
+            options.agentId,
+            options.placement,
+            version,
+            usable,
+            now,
+          );
+        }
+      }
+      return usable;
+    } catch {
       return [];
     }
-    const usable = result.models.filter((m) => !m.disabled);
-    if (usable.length > 0) {
-      writeMemoryCache(options.runtime, cacheKey, usable, now, ttlMs);
-      if (options.useDiskCache && options.dataDir) {
-        writeDiskCache(
-          options.dataDir,
-          options.agentId,
-          options.placement,
-          version,
-          usable,
-          now,
-        );
-      }
+  })();
+
+  let byKey = inFlightCache.get(options.runtime);
+  if (!byKey) {
+    byKey = new Map();
+    inFlightCache.set(options.runtime, byKey);
+  }
+  byKey.set(cacheKey, fetchPromise);
+
+  try {
+    return await fetchPromise;
+  } finally {
+    const current = inFlightCache.get(options.runtime);
+    if (current?.get(cacheKey) === fetchPromise) {
+      current.delete(cacheKey);
     }
-    return usable;
-  } catch {
-    return [];
   }
 }
 
