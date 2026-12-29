@@ -1287,7 +1287,10 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(components.querySelector("h2")?.textContent).toBe("Components");
       expect(components.querySelector('[data-testid="acp-adapter-status"]')?.textContent).toBe("Not installed");
       const rows = components.querySelectorAll(".ar-component-row");
-      expect(rows).toHaveLength(2);
+      expect(rows).toHaveLength(3);
+      expect(components.querySelector('[data-testid="dsh-remote-package"]')?.textContent).toBe("ds-harness-remote");
+      expect(components.querySelector('[data-testid="dsh-remote-status"]')?.textContent).toBe("Installed");
+      expect(components.querySelector('[data-testid="copy-dsh-remote-package"]')).toBeTruthy();
       for (const row of rows) {
         expect(row.querySelector("h3 + .ar-component-package + .ar-component-status")).toBeTruthy();
       }
@@ -1295,9 +1298,9 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(components.querySelector('[data-testid="binary-footer-section"]')).toBeTruthy();
       const features = container!.querySelector('[data-testid="local-features-section"]')!;
       expect(features.querySelector("h2")?.textContent).toBe("Local Features");
-      expect(features.querySelector('[data-testid="local-scan-agents-btn"]')).toBeTruthy();
+      expect(features.querySelector('.ar-feature-header > h3 + [data-testid="local-scan-agents-btn"]')).toBeTruthy();
       expect(features.querySelector('[data-testid="local-expose-switch"]')).toBeNull();
-      expect(features.querySelector('[data-testid="sandbox-feature-switch"]')).toBeTruthy();
+      expect(features.querySelector('.ar-feature-header > h3 + [data-testid="sandbox-feature-switch"]')).toBeTruthy();
       expect(features.querySelector('[data-testid="local-agent-badges"]')).toBeNull();
       expect(features.querySelector('[data-testid="local-refresh-agents-btn"]')).toBeNull();
       expect(local.hasAttribute("open")).toBe(true);
@@ -1473,6 +1476,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(local.querySelectorAll(".ar-access-list > .ar-access-row")).toHaveLength(2);
       expect(local.querySelector(".ar-access-row .ar-transport-tag")?.textContent).toBe("Direct IP");
       expect(deviceRow.querySelector('.ar-access-actions [data-testid="member-edit-dsh-test-device"]')).toBeTruthy();
+      expect(deviceRow.querySelector(".ar-access-name + .ar-access-toggle [role=switch]")).toBeTruthy();
+      expect(deviceRow.querySelector(".ar-access-actions [role=switch]")).toBeNull();
       expect(deviceRow.querySelector("strong")?.textContent).toBe("Office Mac");
       expect(deviceRow.querySelector("strong")?.title).toBe("DSH abcdef123456");
       expect(deviceRow.querySelector(".ar-access-name .ar-agent-tags")?.textContent).toContain("Claude Code");
@@ -1703,6 +1708,21 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(paired.querySelector('details [data-testid="remote-preset-fingerprint"]')?.textContent).toBe("SHA256:paired");
       await act(async () => { editPaired.click(); });
 
+      const originalProbe = namespace.probeRemoteServer;
+      const pairedProbe = paired.querySelector<HTMLButtonElement>('[data-testid="remote-probe-paired"]')!;
+      namespace.probeRemoteServer = async () => { throw new Error("Connection closed"); };
+      await act(async () => { pairedProbe.click(); });
+      expect(paired.textContent).toContain("Connection closed");
+      expect(paired.textContent).toContain("dsh-agent-share is installed and enabled");
+      expect(paired.textContent).toContain("sshDevice");
+      namespace.probeRemoteServer = async () => { throw new Error("Local agent-remote device authentication check failed"); };
+      await act(async () => { pairedProbe.click(); });
+      expect(paired.textContent).toContain("Recheck or update agent-remote");
+      expect(paired.textContent).not.toContain("sshDevice");
+      namespace.probeRemoteServer = originalProbe;
+      await act(async () => { pairedProbe.click(); });
+      expect(paired.textContent).not.toContain("Recheck or update agent-remote");
+
       // Finish a toggle before an older probe to exercise out-of-order responses.
       const probeGate = Promise.withResolvers<void>();
       const toggleGate = Promise.withResolvers<void>();
@@ -1720,6 +1740,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       };
       const probeBtn = remote.querySelector<HTMLButtonElement>('[data-testid="remote-probe-gpu-1"]')!;
       const pairedSwitch = paired.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(paired.querySelector(".ar-access-name + .ar-access-toggle [role=switch]")).toBe(pairedSwitch);
+      expect(paired.querySelector(".ar-access-actions [role=switch]")).toBeNull();
       const probeLabel = probeBtn.textContent;
       await act(async () => { probeBtn.click(); });
       expect(probeBtn.textContent).toBe(probeLabel);
@@ -2307,6 +2329,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       );
     });
 
+    expect(container!.querySelector('[data-testid="dsh-remote-status"]')?.textContent).toBe("未安装或未启用");
     // Installed adapters still show the package name and copy action.
     const adapter = container!.querySelector('[data-testid="optional-acp-adapter"]')!;
     expect(adapter.querySelector('[data-testid="acp-adapter-package"]')?.textContent).toBe("@zaimokuza/dsh-acp-adapter");
@@ -4088,6 +4111,7 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
         '[data-testid="local-expose-runtime-section"]',
       ) as HTMLElement;
 
+    expect(section().textContent).toContain(`依赖 ${ACP_ADAPTER_PACKAGE}`);
     // 1. Default collapsed state: only [扫描本机 Agent] button, NO badges, NO master switch
     expect(section().classList.contains("ar-feature-expanded")).toBe(false);
     expect(section().querySelector('[data-testid="local-agent-badges"]')).toBeNull();
