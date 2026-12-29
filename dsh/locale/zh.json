@@ -210,6 +210,21 @@
       "rotateSecretDone": "已重置连接密钥",
       "cancel": "取消",
       "save": "保存"
+    },
+    "models": {
+      "all": "全部",
+      "default": "默认",
+      "none": "未选",
+      "count": "{count} 个",
+      "selected": "已选 {count} 个模型",
+      "allHint": "已开放全部模型",
+      "clear": "清空",
+      "search": "按名称或模型 ID 筛选",
+      "noMatches": "无匹配模型",
+      "loading": "正在加载模型…",
+      "unavailable": "该 Agent 未提供可选模型列表",
+      "failed": "无法加载模型，请检查本机服务版本和连接。",
+      "required": "至少选择 1 个模型，或直接关闭该 Agent"
     }
   }
 }

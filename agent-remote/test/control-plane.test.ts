@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { EMBEDDED_MIGRATIONS } from "../src/db/migrate.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -133,6 +135,39 @@ async function signInAs(
 }
 
 describe("Stage 1: Control Plane End-to-End", () => {
+  test("upgrades a populated 0005 database and preserves permissions across restarts", () => {
+    const path = createTempDbPath();
+    const legacy = new Database(path, { create: true });
+    try {
+      legacy.exec("CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, created_at INTEGER)");
+      for (const migration of EMBEDDED_MIGRATIONS.slice(0, 6)) {
+        for (const sql of migration.sql) legacy.exec(sql);
+        legacy.run("INSERT INTO __drizzle_migrations(hash,created_at) VALUES (?,?)", [
+          migration.hash, migration.folderMillis,
+        ]);
+      }
+      legacy.exec(`INSERT INTO user(id,name,email,created_at,updated_at,disabled_agents)
+        VALUES ('old','Old','old@example.com',1,1,'["codex"]')`);
+    } finally {
+      legacy.close();
+    }
+    const upgraded = openDatabase(path);
+    try {
+      expect(upgraded.sqlite.query("SELECT disabled_agents,allowed_models FROM user WHERE id='old'").get())
+        .toEqual({ disabled_agents: '["codex"]', allowed_models: "{}" });
+      upgraded.sqlite.exec(`UPDATE user SET allowed_models='{"pi":["astra"]}' WHERE id='old'`);
+    } finally {
+      upgraded.close();
+    }
+    const reopened = openDatabase(path);
+    try {
+      expect(reopened.sqlite.query("SELECT allowed_models FROM user WHERE id='old'").get())
+        .toEqual({ allowed_models: '{"pi":["astra"]}' });
+    } finally {
+      reopened.close();
+    }
+  });
+
   test("embedded Drizzle migrations, admin bootstrap idempotency, and persistent authSecret across restarts", async () => {
     const dbPath = createTempDbPath();
     const logs: string[] = [];

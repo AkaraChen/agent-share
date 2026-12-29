@@ -268,7 +268,13 @@ describe("Real DSH package & Typert manifest contracts", () => {
       events: [],
       objects: [],
     });
-    expect(typertHost.TYPERT.invocations.length).toBe(21);
+    expect(typertHost.TYPERT.invocations.length).toBe(22);
+    const catalog = typertHost.TYPERT.invocations.find(
+      (i: { method: string }) => i.method === "listLocalAgentModels",
+    );
+    expect(catalog.parameters[0].codec.create().parse("pi")).toBe("pi");
+    const models = [{ id: "astra", name: "Astra" }];
+    expect(catalog.result.create().parse(models)).toEqual(models);
 
     for (const inv of typertHost.TYPERT.invocations) {
       if (inv.method === "updateLocalServer") {

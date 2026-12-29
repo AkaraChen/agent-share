@@ -46,6 +46,7 @@ import {
 import { user as userTable, type AppDatabase } from "../db/index.ts";
 import {
   getServerSettingsRaw,
+  parseAllowedModels,
   parseJsonStringArray,
 } from "../db/settings.ts";
 import {
@@ -171,7 +172,7 @@ interface ActiveManagedSession {
   proxyToken?: string;
   sessionTempDir?: string;
   clientStubDir?: string;
-  usableModels: readonly ModelEntry[];
+  catalog: readonly ModelEntry[];
   selectedModel?: string;
   selectedEffort?: string;
   hasCompletedTurn: boolean;
@@ -897,6 +898,48 @@ export async function serveAcpOverChannel(
     });
   };
 
+  // Keep the unfiltered catalog per session. A member can gain or lose models
+  // on an open channel, and the runtime cache is shared across members.
+  function memberModels(catalog: readonly ModelEntry[]): readonly ModelEntry[] {
+    const { agentId } = options.execCommand;
+    const user = options.db.select({
+      banned: userTable.banned,
+      disabledAgents: userTable.disabledAgents,
+      allowedModels: userTable.allowedModels,
+    }).from(userTable).where(eq(userTable.id, options.user.id)).get();
+    if (!user || user.banned || parseJsonStringArray(user.disabledAgents).includes(agentId)) {
+      throw RequestError.invalidParams("Agent access revoked.");
+    }
+    const ids = parseAllowedModels(user.allowedModels)[agentId];
+    if (!Array.isArray(ids) || catalog.length === 0) return catalog;
+    const allowed = new Set(ids);
+    const models = catalog.filter((model) => allowed.has(model.id));
+    if (!models.length) {
+      // Only a genuinely empty catalog may use the runtime's implicit default.
+      throw RequestError.invalidParams("No permitted models are available for this agent.");
+    }
+    return models;
+  }
+
+  function refreshMemberConfig(managed: ActiveManagedSession) {
+    const built = buildSessionConfigOptions({
+      usableModels: memberModels(managed.catalog),
+      preferredModel: managed.selectedModel,
+      preferredEffort: managed.selectedEffort,
+      toolsConfig: buildToolsConfig(managed.selectedTools),
+    });
+    if (managed.selectedModel !== built.selectedModel || managed.selectedEffort !== built.selectedEffort) {
+      managed.selectedModel = built.selectedModel;
+      managed.selectedEffort = built.selectedEffort;
+      managed.oarDirty = true;
+      updateAcpSession(options.db, managed.sessionId, {
+        model: built.selectedModel ?? null,
+        effort: built.selectedEffort ?? null,
+      });
+    }
+    return built;
+  }
+
   const isEffortOpenError = (err: unknown): boolean => {
     if (err && typeof err === "object" && "option" in err && err.option === "effort") {
       return true;
@@ -983,7 +1026,7 @@ export async function serveAcpOverChannel(
     }
 
     const effective = resolveEffectiveOarModelAndEffort({
-      usableModels: managed.usableModels,
+      usableModels: managed.catalog,
       selectedModel: managed.selectedModel,
       selectedEffort: managed.selectedEffort,
     });
@@ -1000,7 +1043,8 @@ export async function serveAcpOverChannel(
     });
 
     managed.oarSession = nextOarSession;
-    managed.oarDirty = false;
+    // A concurrent load may already have applied a new permission set.
+    managed.oarDirty = managed.selectedModel !== effective.model;
     managed.pendingResumeNativeSessionId = undefined;
     attachOarSessionListeners(managed, nextOarSession, client);
 
@@ -1355,7 +1399,7 @@ export async function serveAcpOverChannel(
     selectedTools: "client" | "sandbox";
     client: AgentContext;
     resumeNativeSessionId?: string;
-    usableModels: readonly ModelEntry[];
+    catalog: readonly ModelEntry[];
     selectedModel?: string;
     selectedEffort?: string;
     hasCompletedTurn: boolean;
@@ -1489,7 +1533,7 @@ export async function serveAcpOverChannel(
         proxyToken,
         sessionTempDir,
         clientStubDir,
-        usableModels: params.usableModels,
+        catalog: params.catalog,
         selectedModel: params.selectedModel,
         selectedEffort: params.selectedEffort,
         hasCompletedTurn: params.hasCompletedTurn,
@@ -1572,9 +1616,9 @@ export async function serveAcpOverChannel(
         validateLocalClientCwd(sessionCwd, initialTools);
       }
 
-      const usableModels = await discoverModelsForCwd(sessionCwd, initialTools);
+      const catalog = await discoverModelsForCwd(sessionCwd, initialTools);
       const builtConfig = buildSessionConfigOptions({
-        usableModels,
+        usableModels: memberModels(catalog),
         toolsConfig: buildToolsConfig(initialTools),
       });
 
@@ -1595,7 +1639,7 @@ export async function serveAcpOverChannel(
           sessionCwd,
           selectedTools: initialTools,
           client,
-          usableModels,
+          catalog,
           selectedModel: builtConfig.selectedModel,
           selectedEffort: builtConfig.selectedEffort,
           hasCompletedTurn: false,
@@ -1638,14 +1682,14 @@ export async function serveAcpOverChannel(
         validateLocalClientCwd(sessionCwd, selectedTools);
       }
       const initialNextSeq = getNextSessionEventSeq(options.db, source.id);
-      const usableModels = await discoverModelsForCwd(sessionCwd, selectedTools);
+      const catalog = await discoverModelsForCwd(sessionCwd, selectedTools);
       const config = buildSessionConfigOptions({
-        usableModels, preferredModel: source.model, preferredEffort: source.effort,
+        usableModels: memberModels(catalog), preferredModel: source.model, preferredEffort: source.effort,
         toolsConfig: buildToolsConfig(selectedTools),
       });
       const sessionId = crypto.randomUUID();
       const managed = await prepareManagedSession({
-        sessionId, sessionCwd, selectedTools, client, usableModels,
+        sessionId, sessionCwd, selectedTools, client, catalog,
         selectedModel: config.selectedModel, selectedEffort: config.selectedEffort,
         hasCompletedTurn: true, initialNextSeq,
       });
@@ -1655,7 +1699,7 @@ export async function serveAcpOverChannel(
         if (nativeFork && nativeId) {
           // Never retry a failed fork as a resume: it would bind the parent to the child.
           const effective = resolveEffectiveOarModelAndEffort({
-            usableModels, selectedModel: config.selectedModel, selectedEffort: config.selectedEffort,
+            usableModels: catalog, selectedModel: config.selectedModel, selectedEffort: config.selectedEffort,
           });
           try {
             child = await admission.runtime.session(managed.effectiveInstallation, {
@@ -1727,12 +1771,7 @@ export async function serveAcpOverChannel(
         );
       }
 
-      const currentBuilt = buildSessionConfigOptions({
-        usableModels: managed.usableModels,
-        preferredModel: managed.selectedModel,
-        preferredEffort: managed.selectedEffort,
-        toolsConfig: buildToolsConfig(managed.selectedTools),
-      });
+      const currentBuilt = refreshMemberConfig(managed);
       const targetOption = currentBuilt.configOptions?.find(
         (opt) => opt.id === params.configId,
       );
@@ -1855,12 +1894,7 @@ export async function serveAcpOverChannel(
           });
         }
 
-        const updatedBuilt = buildSessionConfigOptions({
-          usableModels: managed.usableModels,
-          preferredModel: managed.selectedModel,
-          preferredEffort: managed.selectedEffort,
-          toolsConfig: buildToolsConfig(managed.selectedTools),
-        });
+        const updatedBuilt = refreshMemberConfig(managed);
         return {
           configOptions: updatedBuilt.configOptions ?? [],
         };
@@ -1874,12 +1908,12 @@ export async function serveAcpOverChannel(
           : managed.selectedEffort;
 
       const prevEffective = resolveEffectiveOarModelAndEffort({
-        usableModels: managed.usableModels,
+        usableModels: managed.catalog,
         selectedModel: managed.selectedModel,
         selectedEffort: managed.selectedEffort,
       });
       const nextEffective = resolveEffectiveOarModelAndEffort({
-        usableModels: managed.usableModels,
+        usableModels: managed.catalog,
         selectedModel: nextModel,
         selectedEffort: nextEffort,
       });
@@ -1893,12 +1927,17 @@ export async function serveAcpOverChannel(
         prevEffective.model !== nextEffective.model ||
         prevEffective.effort !== nextEffective.effort
       ) {
-        if (typeof managed.oarSession.configure === "function") {
+        if (!managed.oarDirty && typeof managed.oarSession.configure === "function") {
+          // A failed or pending switch must never leave the old model reusable.
+          const configuring = managed.oarSession;
+          managed.oarDirty = true;
           const outcome = await managed.oarSession.configure({
             ...(nextEffective.model !== undefined ? { model: nextEffective.model } : {}),
             effort: nextEffective.effort ?? null,
           });
-          managed.oarDirty = outcome.kind !== "accepted";
+          if (managed.oarSession === configuring && managed.selectedModel === nextModel) {
+            managed.oarDirty = outcome.kind !== "accepted";
+          }
         } else {
           // Defer subprocess reopen until next session/prompt so consecutive
           // model + reasoning_effort changes coalesce into a single reopen.
@@ -1912,12 +1951,7 @@ export async function serveAcpOverChannel(
         ...(managed.oarSession ? { nativeSessionId: managed.oarSession.id } : {}),
       });
 
-      const updatedBuilt = buildSessionConfigOptions({
-        usableModels: managed.usableModels,
-        preferredModel: managed.selectedModel,
-        preferredEffort: managed.selectedEffort,
-        toolsConfig: buildToolsConfig(managed.selectedTools),
-      });
+      const updatedBuilt = refreshMemberConfig(managed);
 
       return {
         configOptions: updatedBuilt.configOptions ?? [],
@@ -1940,6 +1974,7 @@ export async function serveAcpOverChannel(
       }
 
       if (managed.activeTurnAbort) throw RequestError.invalidParams("Session already has an active turn.");
+      refreshMemberConfig(managed);
       const { text: promptText, images: rawPromptImages } = extractPromptBlocks(
         params.prompt,
         {
@@ -1988,6 +2023,9 @@ export async function serveAcpOverChannel(
       try {
         managed.latestTurnTokens = null;
         const liveOarSession = await ensureLiveOarSession(managed, client);
+        // A slow runtime open may overlap an admin revocation.
+        refreshMemberConfig(managed);
+        if (managed.oarDirty) throw RequestError.invalidParams("Model access changed. Retry the prompt.");
         const promptInput = history
           ? withForkHistory(history, promptText || historyText)
           : promptText;
@@ -2238,14 +2276,7 @@ export async function serveAcpOverChannel(
     configOptions: ReturnType<typeof buildSessionConfigOptions>["configOptions"];
   }> {
     let managed = managedSessions.get(row.id);
-    let configOptions = managed
-      ? buildSessionConfigOptions({
-          usableModels: managed.usableModels,
-          preferredModel: managed.selectedModel,
-          preferredEffort: managed.selectedEffort,
-          toolsConfig: buildToolsConfig(managed.selectedTools),
-        }).configOptions
-      : undefined;
+    let configOptions = managed ? refreshMemberConfig(managed).configOptions : undefined;
 
     if (!managed) {
       const sessionCwd = params.cwd || row.cwd;
@@ -2256,9 +2287,9 @@ export async function serveAcpOverChannel(
       if (options.localMode && restoredTools === "client") {
         validateLocalClientCwd(sessionCwd, restoredTools);
       }
-      const usableModels = await discoverModelsForCwd(sessionCwd, restoredTools);
+      const catalog = await discoverModelsForCwd(sessionCwd, restoredTools);
       const builtConfig = buildSessionConfigOptions({
-        usableModels,
+        usableModels: memberModels(catalog),
         preferredModel: row.model,
         preferredEffort: row.effort,
         toolsConfig: buildToolsConfig(restoredTools),
@@ -2270,12 +2301,18 @@ export async function serveAcpOverChannel(
         selectedTools: restoredTools,
         client,
         resumeNativeSessionId: row.nativeSessionId ?? undefined,
-        usableModels,
+        catalog,
         selectedModel: builtConfig.selectedModel,
         selectedEffort: builtConfig.selectedEffort,
         hasCompletedTurn,
         initialNextSeq: nextSeq,
       });
+      if (builtConfig.selectedModel && row.model !== builtConfig.selectedModel) {
+        updateAcpSession(options.db, row.id, {
+          model: builtConfig.selectedModel,
+          effort: builtConfig.selectedEffort ?? null,
+        });
+      }
       configOptions = builtConfig.configOptions;
     }
     syncDshServers(managed, params.mcpServers);

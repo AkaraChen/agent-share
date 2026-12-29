@@ -141,6 +141,7 @@ const serveCommand = defineCommand({
     await ensureDefaultAdmin(dbCtx.db, auth);
 
     const webApp = createWebApp({
+      dataDir,
       db: dbCtx.db,
       auth,
       trustedOrigins,

@@ -84,6 +84,7 @@ interface AdminUserItem {
   banned: boolean;
   banReason: string | null;
   disabledAgents: string[];
+  allowedModels?: Record<string, string[]>;
   createdAt: string;
 }
 
@@ -660,6 +661,7 @@ export function AdminUsersPage() {
                 {installedAgents.map((agent) => {
                   const isGloballyDisabled = globalDisabledSet.has(agent.id);
                   const isUserDisabled = editingDisabledAgents.includes(agent.id);
+                  const models = agentsUser?.allowedModels?.[agent.id];
                   return (
                     <div
                       key={agent.id}
@@ -670,6 +672,9 @@ export function AdminUsersPage() {
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <span className="text-sm font-medium">{agent.name}</span>
+                            {models && !isUserDisabled && (
+                              <Badge variant="outline" title={models.join(", ")}>仅 {models.length} 个模型</Badge>
+                            )}
                             {isGloballyDisabled && (
                               <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                                 全局已关闭

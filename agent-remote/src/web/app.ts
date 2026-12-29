@@ -1,3 +1,4 @@
+import type { Runtime } from "@botiverse/oar";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
@@ -26,6 +27,8 @@ export interface CreateWebAppOptions {
   db: AppDatabase;
   auth: AppAuth;
   probeAgents?: AgentProbeFn;
+  dataDir?: string;
+  runtimes?: readonly Runtime[];
   resolveHostApiKey?: HostApiKeyResolverFn;
   loginRateLimit?: LoginRateLimitOptions;
   trustedOrigins?: readonly string[];
@@ -124,6 +127,8 @@ export function createWebApp(options: CreateWebAppOptions) {
   });
 
   const adminRoutes = createAdminRoutes({
+    dataDir: options.dataDir,
+    runtimes: options.runtimes,
     db: options.db,
     auth: options.auth,
     probeAgents,

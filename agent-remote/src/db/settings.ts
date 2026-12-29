@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { utils as sshUtils } from "ssh2";
-import type {
-  ServerSettingsDto,
-  UpdateServerSettingsInput,
+import {
+  AllowedModelsSchema,
+  type AllowedModels,
+  type ServerSettingsDto,
+  type UpdateServerSettingsInput,
 } from "../contracts/index.ts";
 import { serverSettings, type AppDatabase } from "./index.ts";
 
@@ -11,6 +13,11 @@ export interface ParsedServerSettings {
   publicSshHost: string;
   globalDisabledAgents: string[];
   updatedAt: Date;
+}
+
+// Invalid stored permissions must not silently grant access to every model.
+export function parseAllowedModels(raw: string | null): AllowedModels {
+  return AllowedModelsSchema.parse(raw === null ? null : JSON.parse(raw));
 }
 
 export function parseJsonStringArray(raw: string | null | undefined): string[] {

@@ -8,7 +8,7 @@ import {
   ndJsonStream,
   PROTOCOL_VERSION,
   type SessionConfigOption,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
   defineRuntime,
   type ControlOutcome,
@@ -33,6 +33,8 @@ import {
   type AuthenticatedSshUser,
 } from "../src/acp/index.ts";
 import { acpSessions, openDatabase, user as userTable, type DatabaseContext } from "../src/db/index.ts";
+import { createAuth } from "../src/auth/index.ts";
+import { createWebApp } from "../src/web/index.ts";
 import { runEmbeddedMigrations } from "../src/db/migrate.ts";
 import { probeSandboxCapabilities } from "../src/sandbox/index.ts";
 
@@ -144,7 +146,7 @@ function createCatalogTestRuntime(params: {
         throw new Error("Simulated resume failure");
       }
 
-      const sessionId = options.resume || `native_${crypto.randomUUID()}`;
+      const sessionId = (!options.fork && options.resume) || `native_${crypto.randomUUID()}`;
       const record: RecordedSessionOpen = {
         sessionId,
         options,
@@ -594,6 +596,17 @@ describe("ACP model catalog unit logic", () => {
 });
 
 describe("ACP gateway configOptions & session/set_config_option E2E", () => {
+  const expectInvalidParams = async (fn: () => Promise<unknown>) => {
+    let caught: unknown;
+    try {
+      await fn();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeDefined();
+    expect((caught as { code?: number })?.code).toBe(-32602);
+  };
+
   const sampleModels: ModelEntry[] = [
     {
       id: "gemini-neon",
@@ -613,6 +626,152 @@ describe("ACP gateway configOptions & session/set_config_option E2E", () => {
       displayName: "Orchestrator",
     },
   ];
+
+  it("shares the cached catalog with the admin API and persists normalized per-agent permissions", async () => {
+    const { dbCtx, user: owner } = createTestDbAndUser();
+    let calls = 0;
+    const runtime = createCatalogTestRuntime({
+      id: "pi", recordedOpens: [],
+      listModelsResult: async () => {
+        calls++;
+        return { kind: "ok", models: [...sampleModels, { id: "hidden", disabled: { reason: "unavailable" } }] };
+      },
+    });
+    const controlToken = crypto.randomUUID();
+    const app = createWebApp({
+      db: dbCtx.db, auth: createAuth({ db: dbCtx.db }), runtimes: [runtime],
+      controlToken, isLoopbackRequest: () => true,
+    });
+    const request = (path: string, method = "GET", data?: unknown) => app.request("/api/admin" + path, {
+      method,
+      headers: { authorization: "Bearer " + controlToken, "content-type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    try {
+      expect((await app.request("/api/admin/agents/pi/models")).status).toBe(401);
+      expect(await (await request("/agents/pi/models")).json()).toEqual({
+        models: sampleModels.map(({ id, displayName }) => ({ id, name: displayName })),
+      });
+      const created = await request("/users", "POST", {
+        username: "alice", password: "examplePassword123",
+        allowedModels: { pi: ["claude-opus", "claude-opus"], codex: null },
+      });
+      expect(created.status).toBe(201);
+      const { user } = await created.json();
+      expect(user.allowedModels).toEqual({ pi: ["claude-opus"] });
+      // Two users share the runtime cache, but their ACP options must differ.
+      const cwd = createTempDir("acp-admin-");
+      const aliceConn = await connectAcpClient(runtime, dbCtx, user, cwd);
+      const ownerConn = await connectAcpClient(runtime, dbCtx, owner, cwd);
+      try {
+        const aliceSession = await aliceConn.clientConn.request("session/new", { cwd, mcpServers: [] });
+        const ownerSession = await ownerConn.clientConn.request("session/new", { cwd, mcpServers: [] });
+        expect(aliceSession.configOptions?.[0]).toMatchObject({
+          currentValue: "claude-opus", options: [{ value: "claude-opus" }],
+        });
+        expect(ownerSession.configOptions?.[0]).toMatchObject({
+          currentValue: "gemini-neon", options: sampleModels.map(({ id }) => ({ value: id })),
+        });
+      } finally {
+        await aliceConn.close();
+        await ownerConn.close();
+      }
+      const path = "/users/" + user.id + "/disabled-agents";
+      const changed = await request(path, "PUT", { allowedModels: { pi: ["orchestrator"] } });
+      expect(changed.status).toBe(200);
+      const legacy = await request(path, "PUT", { disabledAgents: ["codex"] });
+      expect((await legacy.json()).user.allowedModels).toEqual({ pi: ["orchestrator"] });
+      expect((await (await request("/users")).json()).users).toContainEqual(
+        expect.objectContaining({ id: user.id, allowedModels: { pi: ["orchestrator"] } }),
+      );
+      expect((await request(path, "PUT", { allowedModels: { pi: [] } })).status).toBe(400);
+      const all = await request(path, "PUT", { allowedModels: { pi: sampleModels.map(m => m.id) } });
+      expect((await all.json()).user).toMatchObject({ allowedModels: {}, disabledAgents: ["codex"] });
+      expect(calls).toBe(1);
+      expect((await request("/users/" + user.id, "DELETE")).status).toBe(200);
+    } finally {
+      dbCtx.close();
+    }
+  });
+
+  it("filters new/load/resume/fork, rejects unauthorized switches and rechecks live prompts", async () => {
+    const cwd = createTempDir("acp-allow-");
+    const { dbCtx, user } = createTestDbAndUser();
+    const recordedOpens: RecordedSessionOpen[] = [];
+    const runtime = createCatalogTestRuntime({
+      id: "pi", recordedOpens, listModelsResult: { kind: "ok", models: sampleModels },
+    });
+    const allow = (pi: string[] | null) => dbCtx.db.update(userTable)
+      .set({ allowedModels: JSON.stringify({ pi, codex: ["gemini-neon"] }) }).run();
+    const only = (id: string) => ({
+      id: "model", currentValue: id, options: [expect.objectContaining({ value: id })],
+    });
+    let conn = await connectAcpClient(runtime, dbCtx, user, cwd);
+    try {
+      allow(["claude-opus"]);
+      const created = await conn.clientConn.request("session/new", { cwd, mcpServers: [] });
+      const { sessionId } = created;
+      expect(created.configOptions?.[0]).toMatchObject(only("claude-opus"));
+      const select = (value: string) => conn.clientConn.request("session/set_config_option", {
+        sessionId, configId: "model", value,
+      });
+      const prompt = () => conn.clientConn.request("session/prompt", {
+        sessionId, prompt: [{ type: "text", text: "hello" }],
+      });
+      await expectInvalidParams(() => select("gemini-neon"));
+      await prompt();
+      expect(recordedOpens[0]?.options.model).toBe("claude-opus");
+      await conn.close();
+      allow(["orchestrator"]);
+      conn = await connectAcpClient(runtime, dbCtx, user, cwd);
+      const fork = await conn.clientConn.request("session/fork", { sessionId, cwd });
+      expect(fork.configOptions?.[0]).toMatchObject(only("orchestrator"));
+      expect(recordedOpens.at(-1)?.options.model).toBe("orchestrator");
+      const loaded = await conn.clientConn.request("session/load", { sessionId, cwd, mcpServers: [] });
+      expect(loaded.configOptions).toMatchObject([only("orchestrator")]);
+      await prompt();
+      expect(recordedOpens.at(-1)?.options.model).toBe("orchestrator");
+      allow(["claude-opus"]);
+      const resumed = await conn.clientConn.request("session/resume", { sessionId, cwd });
+      expect(resumed.configOptions?.[0]).toMatchObject(only("claude-opus"));
+      await prompt();
+      expect(recordedOpens.at(-1)?.options.model).toBe("claude-opus");
+      allow(["gemini-neon"]);
+      await prompt();
+      expect(recordedOpens.at(-1)?.options.model).toBe("gemini-neon");
+      await expectInvalidParams(() => select("claude-opus"));
+      allow(["removed"]);
+      await expectInvalidParams(() => prompt());
+      await expectInvalidParams(() => conn.clientConn.request("session/new", { cwd, mcpServers: [] }));
+      allow(null);
+      expect((await select("orchestrator")).configOptions[0]).toMatchObject({
+        currentValue: "orchestrator", options: sampleModels.map(({ id }) => ({ value: id })),
+      });
+    } finally {
+      await conn.close();
+      dbCtx.close();
+    }
+  });
+
+  it("allows the implicit runtime default when the agent reports no catalog", async () => {
+    const cwd = createTempDir("acp-no-catalog-");
+    const { dbCtx, user } = createTestDbAndUser();
+    dbCtx.db.update(userTable).set({ allowedModels: '{"pi":["astra"]}' }).run();
+    const recordedOpens: RecordedSessionOpen[] = [];
+    const runtime = createCatalogTestRuntime({ id: "pi", omitListModels: true, recordedOpens });
+    const conn = await connectAcpClient(runtime, dbCtx, user, cwd);
+    try {
+      const { sessionId } = await conn.clientConn.request("session/new", { cwd, mcpServers: [] });
+      await conn.clientConn.request("session/prompt", {
+        sessionId, prompt: [{ type: "text", text: "hello" }],
+      });
+      expect(recordedOpens).toHaveLength(1);
+      expect(recordedOpens[0]?.options.model).toBeUndefined();
+    } finally {
+      await conn.close();
+      dbCtx.close();
+    }
+  });
 
   it("returns configOptions on session/new, switches before Turn 1 without resume, clamps/omits effort while preserving union options, and restores on session/load", async () => {
     const dataDir = createTempDir("acp-cfg-e2e-");
@@ -968,17 +1127,6 @@ describe("ACP gateway configOptions & session/set_config_option E2E", () => {
         cwd: dataDir,
         mcpServers: [],
       });
-
-      const expectInvalidParams = async (fn: () => Promise<unknown>) => {
-        let caught: unknown;
-        try {
-          await fn();
-        } catch (err) {
-          caught = err;
-        }
-        expect(caught).toBeDefined();
-        expect((caught as { code?: number })?.code).toBe(-32602);
-      };
 
       await expectInvalidParams(() =>
         connBusy.clientConn.request("session/set_config_option", {

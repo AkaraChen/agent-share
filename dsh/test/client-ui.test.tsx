@@ -378,7 +378,8 @@ function ok<T>(value: T): RemoteResult<T> {
   return { ok: true, value };
 }
 
-const noInvites = {
+const optionalRpcStubs = {
+  async listLocalAgentModels() { return []; },
   async createAgentShareInvite(): Promise<never> { throw new Error("Unsupported"); },
   async acceptAgentShareInvite(): Promise<never> { throw new Error("Unsupported"); },
 };
@@ -653,6 +654,10 @@ function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
       sessionSandboxes.set(sessionId, next);
       return ok(structuredClone(next));
     },
+    async listLocalAgentModels(id: string) {
+      calls.push("listLocalAgentModels:" + id);
+      return ok([{ id: "test", name: "Test" }]);
+    },
     async createSharedMember(
       input: Parameters<AgentRemoteRpcApi["createSharedMember"]>[0],
     ): Promise<RemoteResult<PluginStateSnapshot>> {
@@ -787,6 +792,188 @@ function setInputValue(input: HTMLInputElement, value: string): void {
     new domWindow!.Event("change", { bubbles: true }) as unknown as Event,
   );
 }
+
+describe("Shared member model permissions", () => {
+  const find = (selector: string) => container!.querySelector<HTMLElement>(selector);
+  const click = async (selector: string) => act(async () => { find(selector)!.click(); });
+  const row = (id: string) => `[data-testid="member-agent-toggle-${id}"]`;
+  const trigger = (id: string) => row(id) + " .ar-model-trigger";
+  const status = (id: string) => find(row(id) + " .ar-model-status")?.textContent;
+  const checked = () => container!.querySelectorAll(".ar-model-options input:checked").length;
+  const save = '[data-testid="member-modal-save"]';
+  const disabled = () => (find(save) as HTMLButtonElement).disabled;
+  const edit = '[data-testid="member-edit-a"]';
+  const all = ".ar-model-actions button:first-child";
+  const clear = ".ar-model-actions button:last-child";
+
+  async function renderMembers(layout: string, initial?: string[]) {
+    const { AgentRemoteSettingsPage } = await import("../src/client/settings-page.tsx");
+    const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
+    const { createRoot } = await import("react-dom/client");
+    domWindow!.localStorage.setItem("dsh-agent-share.settings.layout", layout);
+    const calls: string[] = [];
+    const models = [
+      { id: "astra", name: "Astra" }, { id: "sol", name: "Sol" },
+      ...Array.from({ length: 5 }, (_, i) => ({ id: "model-" + i, name: "Nova " + i })),
+    ];
+    const state: PluginStateSnapshot = {
+      settings: { localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG, enabled: true }, remoteServers: [] },
+      binary: {
+        state: "ready", binaryPath: "/agent-remote", version: "latest", source: "cache",
+        downloadedBytes: 0, totalBytes: null, percent: 100, error: null,
+      },
+      localServer: {
+        status: "running", pid: null, webUrl: null, sshAddress: null, sshFingerprint: null,
+        initialAdminPassword: null, error: null, sandboxAvailable: true,
+        agents: ["Pi", "Codex", "Other"].map(name => ({
+          name, id: name.toLowerCase(), via: "executable", version: "1", agentPlacement: ["outside"],
+        })),
+      },
+      acpAdapterInstalled: true, acpAdapterRecommendedSpec: "test", syncedEntryIds: [],
+      dshRemoteHost: { installed: false, registered: false }, dshRemoteClient: { available: false },
+      networkInterfaces: [], sandboxCapabilities: { canEnforceNoneNetwork: true }, sharedMembers: [],
+    };
+    if (initial) {
+      state.sharedMembers.push({
+        id: "a", username: "alice", banned: false, disabledAgents: [], shareSecret: null, allowedModels: { pi: initial },
+      });
+    }
+    const api = {
+      async getState() { return state; },
+      async listLocalAgentModels(agent: string) {
+        calls.push(agent);
+        return agent === "pi" ? models : agent === "codex" ? models.slice(0, 6) : [];
+      },
+      async createSharedMember(input) {
+        state.sharedMembers.push({ id: "a", banned: false, disabledAgents: [], shareSecret: null, ...input });
+        return { ...state };
+      },
+      async updateSharedMember(input) {
+        state.sharedMembers[0]!.allowedModels = input.allowedModels;
+        return { ...state };
+      },
+    } as AgentRemoteRpcApi;
+    root = createRoot(container!);
+    await act(async () => root!.render(React.createElement(AgentRemoteSettingsPage, { api, locale: "zh" })));
+    return { calls, state };
+  }
+
+  it.each(["inline", "tabs"])("opens one row and selects across filtered results (%s)", async layout => {
+    const { calls, state } = await renderMembers(layout);
+    await click('[data-testid="add-shared-member-btn"]');
+    await act(async () => setInputValue(find("#ar-member-username") as HTMLInputElement, "alice"));
+    expect(calls).toEqual([]);
+    expect(status("pi")).toBe("全部");
+    expect(find(trigger("pi"))?.getAttribute("aria-expanded")).toBe("false");
+    await click(row("pi") + " .ar-model-agent-name");
+    expect(find(trigger("pi"))?.getAttribute("aria-expanded")).toBe("true");
+    expect(find(trigger("pi"))?.getAttribute("aria-controls")).toBe("ar-models-pi");
+    expect(find("#ar-models-pi")?.closest("form")).toBeTruthy();
+    expect(container!.querySelectorAll('[role="dialog"]')).toHaveLength(layout === "tabs" ? 1 : 0);
+    expect(find('#ar-models-pi [id^="ar-model-mode-"]')).toBeNull();
+    expect(checked()).toBe(7);
+    expect(find(".ar-model-actions")?.textContent).toBe("清空");
+    expect(find(".ar-model-options code")).toBeNull();
+    expect(find('.ar-model-options label[title="astra"]')?.textContent).toBe("Astra");
+
+    // Searching by name or ID never narrows the scope of selection changes.
+    const search = find('input[type="search"]') as HTMLInputElement;
+    await act(async () => setInputValue(search, "NOVA 3"));
+    expect(find(".ar-model-options")?.textContent).toBe("Nova 3");
+    await act(async () => setInputValue(search, "MODEL-4"));
+    expect(find(".ar-model-options")?.textContent).toBe("Nova 4");
+    await click(".ar-model-options label");
+    expect(status("pi")).toBe("6 / 7");
+    expect(find(".ar-model-actions")?.textContent).toBe("全部清空");
+    await act(async () => setInputValue(search, ""));
+    expect(checked()).toBe(6);
+    await click('input[value="model-4"]');
+    expect(status("pi")).toBe("全部");
+    await act(async () => setInputValue(search, "astra"));
+    await click(clear);
+    expect(status("pi")).toBe("未选");
+    expect(find('[role="alert"]')?.textContent).toBe("至少选择 1 个模型，或直接关闭该 Agent");
+    expect(disabled()).toBe(true);
+    await click(row("codex"));
+    expect(find("#ar-models-pi")).toBeNull();
+    expect(disabled()).toBe(true);
+    expect(find('input[type="search"]')).toBeNull();
+    expect(find(".ar-model-toolbar > span")?.textContent).toBe("已开放全部模型");
+    await click('input[value="sol"]');
+    expect(find(".ar-model-toolbar > span")?.textContent).toBe("已选 5 个模型");
+    await click('input[value="sol"]');
+    expect(status("codex")).toBe("全部");
+
+    // Using a switch does not open its row or collapse an unrelated one.
+    await click(row("pi") + " [role=switch]");
+    expect(status("pi")).toBeUndefined();
+    expect((find(trigger("pi")) as HTMLButtonElement).disabled).toBe(true);
+    expect(disabled()).toBe(false);
+    await click(row("pi") + " [role=switch]");
+    expect(disabled()).toBe(true);
+    expect(find("#ar-models-codex")).toBeTruthy();
+    await click(trigger("other"));
+    expect(status("other")).toBe("默认");
+    expect(find("#ar-models-other")?.textContent).toBe("该 Agent 未提供可选模型列表");
+    await click(row("pi") + " .ar-model-chevron");
+    expect(calls).toEqual(["pi", "codex", "other"]);
+    expect(checked()).toBe(0);
+    await click('input[value="astra"]');
+    await click('input[value="sol"]');
+    expect(status("pi")).toBe("2 / 7");
+    expect(disabled()).toBe(false);
+    await click(save);
+    expect(state.sharedMembers[0]?.allowedModels).toEqual({ pi: ["astra", "sol"] });
+    const tags = find(".ar-access-agents")!;
+    expect(tags.textContent).toContain("Codex");
+    expect(tags.querySelector('[title="astra, sol"]')?.textContent).toBe("Pi (2)");
+  });
+
+  it.each(["inline", "tabs"])("clears the saved restriction on bulk or manual select-all (%s)", async layout => {
+    const { state } = await renderMembers(layout, ["astra", "sol"]);
+    await click(edit);
+    expect(status("pi")).toBe("2 个");
+    await click(trigger("pi"));
+    expect(checked()).toBe(2);
+    await click(all);
+    expect(checked()).toBe(7);
+    expect(status("pi")).toBe("全部");
+    await click(save);
+    expect(state.sharedMembers[0]?.allowedModels).toEqual({});
+    expect(find(".ar-access-agents")?.textContent).not.toContain("Pi (");
+
+    await click(edit);
+    await click(trigger("pi"));
+    await click('input[value="sol"]');
+    expect(status("pi")).toBe("6 / 7");
+    await click('input[value="sol"]');
+    await click(save);
+    expect(state.sharedMembers[0]?.allowedModels).toEqual({});
+  });
+
+  it.each(["inline", "tabs"])("loads totals only on expansion and validates retired models (%s)", async layout => {
+    const { calls, state } = await renderMembers(layout, ["astra", "sol", "model-0"]);
+    await click(edit);
+    expect(status("pi")).toBe("3 个");
+    expect(calls).toEqual([]);
+    await click(trigger("pi"));
+    expect(status("pi")).toBe("3 / 7");
+    await click(row("pi") + " .ar-model-status");
+    expect(find("#ar-models-pi")).toBeNull();
+    await click(save);
+    expect(state.sharedMembers[0]?.allowedModels).toEqual({ pi: ["astra", "sol", "model-0"] });
+
+    // A saved model can disappear between edits. Count only live checkboxes.
+    state.sharedMembers[0]!.allowedModels = { pi: ["retired"] };
+    await click(edit);
+    await click(trigger("pi"));
+    expect(disabled()).toBe(true);
+    await click(all);
+    expect(disabled()).toBe(false);
+    await click(save);
+    expect(state.sharedMembers[0]?.allowedModels).toEqual({});
+  });
+});
 
 const remoteGateways = [
   ["0.3.0-rc.4", "remote."],
@@ -1028,7 +1215,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         {
           async $mount(descriptor: { package: string; descriptors: unknown[] }) {
             expect(descriptor.package).toBe("dsh-agent-share");
-            expect(descriptor.descriptors.length).toBe(21);
+            expect(descriptor.descriptors.length).toBe(22);
             remoteMounted = true;
             remoteNamespaceService = namespace;
             return async () => {
@@ -1460,7 +1647,10 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       const permission = memberFields.querySelector<HTMLElement>('[data-testid="member-agent-toggle-claude"]')!;
       expect(permission.closest(".ar-inline-editor")).toBeTruthy();
       expect(local.querySelector('[role="dialog"]')).toBeNull();
-      expect(permission.style.flexWrap).toBe("nowrap");
+      expect(permission.querySelector(".ar-model-status")?.textContent).toBe("All");
+      await act(async () => permission.querySelector<HTMLButtonElement>(".ar-model-trigger")!.click());
+      expect(calls).toContain("listLocalAgentModels:claude");
+      expect(memberFields.querySelector(".ar-model-toolbar > span")?.textContent).toBe("All models enabled");
       const permissionSwitch = permission.querySelector<HTMLButtonElement>('[role="switch"]')!;
       expect(permissionSwitch.getAttribute("aria-checked")).toBe("true");
       await act(async () => { permissionSwitch.click(); });
@@ -1481,9 +1671,9 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       await act(async () => {
         deviceRow.querySelector<HTMLButtonElement>('[data-testid="member-edit-dsh-test-device"]')!.click();
       });
-      const deviceLabel = local.querySelector('[data-testid="member-modal-username-readonly"]');
-      expect(deviceLabel?.textContent).toContain("Office Mac");
-      expect(deviceLabel?.textContent).toContain("DSH abcdef123456");
+      const modalTitle = local.textContent ?? "";
+      expect(modalTitle).toContain("Office Mac");
+      expect(modalTitle).toContain("DSH abcdef123456");
       await act(async () => {
         local.querySelector<HTMLButtonElement>('[data-testid="member-modal-cancel"]')!.click();
       });
@@ -2129,7 +2319,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     };
 
     const mockApi: AgentRemoteRpcApi = {
-      ...noInvites,
+      ...optionalRpcStubs,
       async getState() {
         return {
           hostname: "dev-mac.local",
@@ -2450,7 +2640,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
 
     try {
       const mockApi: AgentRemoteRpcApi = {
-        ...noInvites,
+        ...optionalRpcStubs,
         async getState() {
           return {
             hostname: "prod-http-box",
@@ -3394,7 +3584,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     let exposeLocalRuntime = true;
 
     const mockApi: AgentRemoteRpcApi = {
-      ...noInvites,
+      ...optionalRpcStubs,
       async getState() {
         if (binaryState === "checking") {
           pollCount += 1;
@@ -3672,7 +3862,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     });
 
     const mockApi: AgentRemoteRpcApi = {
-      ...noInvites,
+      ...optionalRpcStubs,
       async getState() {
         return {
           hostname: "stage19-reg-box",

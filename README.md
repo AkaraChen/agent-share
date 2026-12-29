@@ -50,7 +50,7 @@ First, agree with your friend on how to connect:
 
    <p><img src="assets/guide/en-02-direct-enable.png" alt="Turn on Direct IP, pick a reachable interface such as Tailscale, and click Enable" width="500"></p>
 
-2. Expand **Shared Members → Add Member**, select the agents your friend may use, and save.
+2. Expand **Shared Members → Add Member**, then enable the agents your friend may use. To limit an agent’s models, click the agent row to expand its model list, select the models, and save.
 
    <p><img src="assets/guide/en-03-direct-member.png" alt="Add a shared member, select allowed agents, and save" width="600"></p>
 
@@ -140,7 +140,7 @@ Yes. While your friend is using it, your computer must stay on and online, with 
 <details>
 <summary><b>7. Can I lend only some agents? Can I lend to several people at once?</b></summary>
 
-Yes to both. Each shared member gets their own list of allowed agents. Add one member per person you want to share with.
+Yes. Add one member per person and choose which agents and models each can use. Saving with every model selected restores **All models**, including future additions. Agents without a model list use their default model.
 
 </details>
 

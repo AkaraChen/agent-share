@@ -210,6 +210,21 @@
       "rotateSecretDone": "Share secret rotated",
       "cancel": "Cancel",
       "save": "Save"
+    },
+    "models": {
+      "all": "All",
+      "default": "Default",
+      "none": "None",
+      "count": "{count} selected",
+      "selected": "Selected models · {count}",
+      "allHint": "All models enabled",
+      "clear": "Clear",
+      "search": "Filter by name or model ID",
+      "noMatches": "No matching models",
+      "loading": "Loading models…",
+      "unavailable": "This agent does not provide a model list.",
+      "failed": "Could not load models. Check the local server version and connection.",
+      "required": "Select at least one model or disable this agent."
     }
   }
 }

@@ -328,12 +328,19 @@ describe("Stage 19 Path 3: Loopback web-host, sharedMembers CRUD, and skill reda
       const createdSnap = await plugin.rpc.createSharedMember({
         username: "alice",
         disabledAgents: ["codex"],
+        allowedModels: { "test-agent": ["astra"] },
       });
       expect(createdSnap.sharedMembers).toHaveLength(1);
       const alice = createdSnap.sharedMembers[0]!;
       expect(alice.username).toBe("alice");
       expect(alice.banned).toBe(false);
       expect(alice.disabledAgents).toEqual(["codex"]);
+      expect(alice.allowedModels).toEqual({ "test-agent": ["astra"] });
+      expect(await plugin.rpc.listLocalAgentModels("test-agent")).toEqual([]);
+      const modelsOnly = await plugin.rpc.updateSharedMember({
+        userId: alice.id, allowedModels: { "test-agent": ["sol"] },
+      });
+      expect(modelsOnly.sharedMembers[0]?.disabledAgents).toEqual(["codex"]);
       expect(alice.shareSecret).toBeTruthy();
       expect(alice.shareSecret!.length).toBe(24);
 
@@ -351,6 +358,7 @@ describe("Stage 19 Path 3: Loopback web-host, sharedMembers CRUD, and skill reda
       const updatedAlice = updatedSnap.sharedMembers[0]!;
       expect(updatedAlice.banned).toBe(true);
       expect(updatedAlice.disabledAgents).toEqual(["claude"]);
+      expect(updatedAlice.allowedModels).toEqual({ "test-agent": ["sol"] });
       expect(updatedAlice.shareSecret).toBeTruthy();
       expect(updatedAlice.shareSecret).not.toBe(alice.shareSecret);
       expect(creds.get(credKey)).toBe(updatedAlice.shareSecret!);
@@ -407,6 +415,7 @@ describe("Stage 19 Path 3: Loopback web-host, sharedMembers CRUD, and skill reda
           isDevice: true,
           banned: false,
           disabledAgents: ["codex"],
+          allowedModels: {},
           shareSecret: null,
         },
       ]);
