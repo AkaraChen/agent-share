@@ -477,6 +477,39 @@ describe("True single-binary /tmp release E2E", () => {
       expect(blockedProc.stderr.toString("utf8")).toContain("Refusing to start client workspace tools");
     }
 
+    // 5c. A rejected SSH exec (unavailable agent / denied placement) must NOT crash `agent-remote serve`
+    //     on session close (regression guard for ssh2 `channel.constructor.name === "Session"`).
+    const rejectedProc = Bun.spawnSync(
+      [
+        standaloneBin,
+        "connect",
+        "--host",
+        publicSshHost,
+        "--user",
+        "alice",
+        "--agent",
+        "nonexistent-agent",
+        "--identity",
+        privateKeyPath,
+        "--cwd",
+        clientWorkspaceDir,
+        "--tools",
+        "client",
+      ],
+      {
+        cwd: releaseDir,
+        env: {
+          ...process.env,
+          HOME: clientHomeDir,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(rejectedProc.exitCode).not.toBe(0);
+    expect(rejectedProc.stderr.toString("utf8")).toContain("Unable to exec");
+    expect(serverProc.exitCode).toBeNull();
+
     // 6. Use the SAME compiled binary ./agent-remote over real SSH to run ACP v1 initialize -> session/list
     const clientProc = spawn(
       "./agent-remote",
