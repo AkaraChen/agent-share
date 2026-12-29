@@ -90,7 +90,11 @@ export function MemberModelRow({
         onClick={() => { if (allowed && !busy) models.toggle(id); }}>
         <button type="button" className="ar-model-trigger" disabled={!allowed || busy}
           aria-expanded={expanded} aria-controls={expanded ? panelId : undefined}>
-          <span className="ar-model-chevron" aria-hidden="true" data-dim={!allowed || total === 0}>▸</span>
+          <span className="ar-model-chevron" aria-hidden="true" data-dim={!allowed || total === 0}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M6 4l4 4-4 4" />
+            </svg>
+          </span>
           <span className="ar-model-agent-name">{name}</span>
           {allowed && <span className="ar-model-status" data-state={status.state}>{status.text}</span>}
         </button>

@@ -2105,9 +2105,11 @@ export function AgentRemoteSettingsPage({
         }
         .ar-model-trigger:disabled { cursor: default; color: var(--dsw-alias-label-tertiary); }
         .ar-model-chevron {
-          flex: none; width: 14px; text-align: center; font-size: 10px;
+          display: inline-flex; align-items: center; justify-content: center;
+          flex: none; width: 14px; height: 14px;
           color: var(--dsw-alias-label-tertiary); transition: transform 140ms ease;
         }
+        .ar-model-chevron svg { display: block; width: 14px; height: 14px; }
         .ar-model-trigger[aria-expanded="true"] .ar-model-chevron { transform: rotate(90deg); color: inherit; }
         .ar-model-chevron[data-dim="true"] { opacity: 0.25; }
         @media (prefers-reduced-motion: reduce) { .ar-model-chevron { transition: none; } }
