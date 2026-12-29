@@ -27,6 +27,8 @@
     "copyFailedPrefix": "Copy failed, please copy manually: "
   },
   "components": {
+    "copyRemote": "Copy ds-harness-remote package name",
+    "remoteMissing": "Not installed or disabled",
     "title": "Components",
     "installed": "Installed",
     "notInstalled": "Not installed"
@@ -74,7 +76,7 @@
     "shareTarget": "Share Host",
     "exposeLocalRuntime": "Local Agents",
     "exposeRuntimeTitle": "Use local agents in DSH",
-    "exposeRuntimeDescription": "Sync locally installed agents into this DSH instance",
+    "exposeRuntimeDescription": "Requires",
     "downloadComponent": "Download Component",
     "toolsClient": "Local",
     "toolsSandbox": "Remote sandbox",
@@ -163,6 +165,10 @@
       "ownDevices": "My devices",
       "sharedDevices": "Shared with me",
       "localStreamAuth": "On this device, open DS Harness Remote settings → Third-party plugin access and allow the sshDevice stream for dsh-agent-share.",
+      "probeRuntime": "Recheck or update agent-remote under Agent Runtime on this device.",
+      "probeInstallRemote": "Install and enable ds-harness-remote on this device.",
+      "probeUpdateRemote": "Update ds-harness-remote on this device to support plugin streams.",
+      "probeHost": "Check that the remote host is online and dsh-agent-share is installed and enabled there. On that host, enable DS Harness Remote under Share Local Agents and allow the sshDevice stream under Third-party plugin access in Remote settings.",
       "streamAuth": "On the selected device, enable DS Harness Remote under Share Local Agents. Then open DS Harness Remote settings → Third-party plugin access on that device and allow the sshDevice stream for dsh-agent-share.",
       "migrate": "Update Remote and agent-remote on both devices, authorize dsh-agent-share, then save again to remove the old port."
     }

@@ -1912,8 +1912,30 @@ export function AgentRemoteSettingsPage({
   const localBusy = Boolean(pendingRows.local);
   const { binary, localServer, settings, acpAdapterInstalled } = snapshot;
   const acpInstallSpec = snapshot.acpAdapterRecommendedSpec?.trim() || ACP_ADAPTER_PACKAGE;
-  const packageCopied = copiedKey === "acp-package";
-  const copyPackageLabel = packageCopied ? t.banner.copied : t.banner.copyPackage;
+  const remoteInstalled = Boolean(snapshot.dshRemoteHost.installed || snapshot.dshRemoteClient.installed ||
+    snapshot.dshRemoteHost.registered || snapshot.dshRemoteClient.available);
+  const packageField = (id: string, spec: string, label: string) => {
+    const packageCopied = copiedKey === id;
+    const copyPackageLabel = packageCopied ? t.banner.copied : label;
+    return (
+      <div className="ar-component-package">
+        <code style={styles.monoAddress} data-testid={id + "-package"} title={spec}>
+          {spec}
+        </code>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          style={{ flexShrink: 0, width: "28px", padding: 0 }}
+          data-testid={"copy-" + (id === "acp-adapter" ? "acp" : id) + "-package"}
+          aria-label={copyPackageLabel}
+          title={copyPackageLabel}
+          icon={packageCopied ? <IconCheckOutlineRegular size={16} /> : <IconCopyOutlineRegular size={16} />}
+          onClick={() => copyText(id, spec)}
+        />
+      </div>
+    );
+  };
   const localCfg = settings.localServer;
   // Never register DSH recursively in its own local model picker.
   const localRuntimeAgents = localServer.agents.filter((agent) => agent.id !== "dsh");
@@ -2086,8 +2108,9 @@ export function AgentRemoteSettingsPage({
         .ar-access-row {
           display: grid;
           grid-column: 1 / -1;
-          grid-template-columns: subgrid;
-          align-items: center;
+          grid-template-columns: minmax(0, 1fr) auto;
+          column-gap: 12px;
+          align-items: start;
           padding: 12px 0;
           row-gap: 8px;
         }
@@ -2095,7 +2118,7 @@ export function AgentRemoteSettingsPage({
         .ar-access-name > :first-child { justify-self: center; }
         .ar-access-name strong { min-width: min(72px, 100%); overflow-wrap: anywhere; }
         .ar-access-actions {
-          grid-column: -2;
+          grid-column: 1 / -1;
           display: flex;
           flex-wrap: wrap;
           align-items: center;
@@ -2103,12 +2126,12 @@ export function AgentRemoteSettingsPage({
           gap: 8px;
         }
         .ar-access-agents { grid-column: 2; }
+        .ar-access-toggle { display: flex; align-items: center; }
         @container (max-width: 600px) {
           .ar-access-list { grid-template-columns: minmax(0, 1fr); }
           .ar-access-address { flex-basis: 100%; }
           .ar-access-name:has(.ar-access-address) { align-items: start; }
           .ar-access-name:has(.ar-access-address) > :first-child { margin-top: 2px; }
-          .ar-access-actions { grid-column: 1 / -1; }
         }
         .ar-member-fields { display: flex; flex-direction: column; gap: 12px; }
         .ar-member-fields input:not([type="checkbox"]) { width: 100%; box-sizing: border-box; }
@@ -2218,28 +2241,27 @@ export function AgentRemoteSettingsPage({
         .ar-settings-list .ar-inline-editor input { box-sizing: border-box; min-width: 0; max-width: 100%; }
         .ar-settings-features {
           display: grid;
-          grid-template-columns: repeat(2, minmax(0, 1fr));
+          grid-template-columns: minmax(0, 1fr);
         }
         .ar-settings-features > section {
           display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 16px;
+          flex-direction: column;
+          gap: 4px;
           padding: 14px 0;
           min-width: 0;
         }
-        .ar-settings-features > section.ar-feature-expanded {
-          grid-column: 1 / -1;
-          flex-direction: column;
-          align-items: stretch;
-          gap: 10px;
-          padding-inline-end: 0;
+        .ar-feature-header {
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) auto;
+          align-items: center;
+          column-gap: 8px;
+          min-height: 28px;
         }
-        .ar-settings-features > section.ar-feature-expanded + section {
-          grid-column: 1 / -1;
+        .ar-feature-header > h3 { overflow-wrap: anywhere; }
+        .ar-feature-header > span { display: flex; }
+        .ar-settings-features > section.ar-feature-expanded { gap: 10px; }
+        .ar-settings-features > section + section {
           border-top: 0.5px solid var(--dsw-alias-border-l2);
-          border-inline-start: none;
-          padding-inline-start: 0;
         }
         .ar-local-agent-list {
           display: flex;
@@ -2247,17 +2269,6 @@ export function AgentRemoteSettingsPage({
           gap: 8px;
           padding-top: 8px;
           border-top: 0.5px solid var(--dsw-alias-border-l2);
-        }
-        @container (min-width: 521px) {
-          .ar-settings-features > section:first-child:not(.ar-feature-expanded) { padding-inline-end: 16px; }
-          .ar-settings-features > section:not(.ar-feature-expanded) + section {
-            border-top: none;
-            padding-inline-start: 16px;
-            border-inline-start: 0.5px solid var(--dsw-alias-border-l2);
-          }
-        }
-        @container (max-width: 520px) {
-          .ar-settings-features { grid-template-columns: minmax(0, 1fr); }
         }
         select.ar-settings-select {
           box-sizing: border-box;
@@ -2550,6 +2561,21 @@ export function AgentRemoteSettingsPage({
                           </div>
                         )}
                       </div>
+                      <span className="ar-access-toggle" data-testid={`member-toggle-${member.id}`}>
+                        <Switch
+                          checked={!member.banned}
+                          disabled={busy}
+                          label={member.deviceName ?? member.username}
+                          onChange={(next) =>
+                            void runAction(() =>
+                              api.updateSharedMember({
+                                userId: member.id,
+                                enabled: next,
+                              }),
+                            )
+                          }
+                        />
+                      </span>
                       <div className="ar-access-actions">
                         {member.isDevice || !localCfg.enabled ? null : member.shareSecret ? (
                           <Button
@@ -2612,21 +2638,6 @@ export function AgentRemoteSettingsPage({
                         >
                           {t.members.delete}
                         </Button>
-                        <span data-testid={`member-toggle-${member.id}`}>
-                          <Switch
-                            checked={!member.banned}
-                            disabled={busy}
-                            label={member.deviceName ?? member.username}
-                            onChange={(next) =>
-                              void runAction(() =>
-                                api.updateSharedMember({
-                                  userId: member.id,
-                                  enabled: next,
-                                }),
-                              )
-                            }
-                          />
-                        </span>
                       </div>
                     </div>
                   );
@@ -2664,6 +2675,22 @@ export function AgentRemoteSettingsPage({
           {settings.remoteServers.map((card) => {
             const key: RowKey = `remote:${card.id}`;
             const pending = pendingRows[key];
+            const failure = rowErrors[key] || card.lastError;
+            const probeHint = () => {
+              if (failure && (snapshot.binary.state === "error" ||
+                failure.startsWith("Local agent-remote device authentication check failed"))) {
+                return t.remote.modal.probeRuntime;
+              }
+              if (card.transport !== "dsh-remote-p2p") return;
+              if (card.dshRemoteWebPort !== undefined) return t.remote.modal.migrate;
+              if (!snapshot.dshRemoteClient.available) {
+                return !remoteInstalled
+                  ? t.remote.modal.probeInstallRemote
+                  : t.remote.modal.probeUpdateRemote;
+              }
+              if (failure && !card.fingerprintMismatch) return t.remote.modal.probeHost;
+            };
+            const hint = probeHint();
             const editing = editor?.kind === "remote" && editor.card?.id === card.id;
             return (
               <div
@@ -2697,6 +2724,16 @@ export function AgentRemoteSettingsPage({
                     </div>
                   )}
                 </div>
+                <span className="ar-access-toggle" data-testid={`remote-toggle-${card.id}`}>
+                  <Switch
+                    checked={card.enabled}
+                    disabled={Boolean(pending)}
+                    label={`${card.name} enabled`}
+                    onChange={(next) =>
+                      void runRowAction(key, "toggle", () => api.toggleRemoteServer(card.id, next))
+                    }
+                  />
+                </span>
                 <div className="ar-access-actions">
                   <Button
                     type="button"
@@ -2735,26 +2772,9 @@ export function AgentRemoteSettingsPage({
                   >
                     {t.remote.delete}
                   </Button>
-                  <span data-testid={`remote-toggle-${card.id}`}>
-                    <Switch
-                      checked={card.enabled}
-                      disabled={Boolean(pending)}
-                      label={`${card.name} enabled`}
-                      onChange={(next) =>
-                        void runRowAction(key, "toggle", () => api.toggleRemoteServer(card.id, next))
-                      }
-                    />
-                  </span>
                 </div>
 
-                {card.transport === "dsh-remote-p2p" &&
-                  (card.dshRemoteWebPort !== undefined || !snapshot.dshRemoteClient.available || card.lastError) && (
-                  <div style={styles.muted}>
-                    {card.dshRemoteWebPort !== undefined ? t.remote.modal.migrate :
-                      !snapshot.dshRemoteClient.available ? t.remote.modal.dshClientUnavailable :
-                      t.remote.modal.streamAuth}
-                  </div>
-                )}
+                {hint && <div style={styles.muted}>{hint}</div>}
 
                 {card.fingerprintMismatch && (
                   <div
@@ -2809,48 +2829,75 @@ export function AgentRemoteSettingsPage({
             className={localCfg.exposeLocalRuntime ? "ar-feature-expanded" : undefined}
             aria-busy={Boolean(pendingRows.runtime)}
           >
-            {localCfg.exposeLocalRuntime ? (
-              <>
-                <div style={styles.rowBetween}>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0, flex: 1 }}>
-                    <h3 style={styles.itemTitle}>{t.local.exposeRuntimeTitle}</h3>
-                    <span style={styles.muted}>{t.local.exposeRuntimeDescription}</span>
-                  </div>
-                  <div style={styles.row}>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      data-testid="local-refresh-agents-btn"
-                      disabled={Boolean(pendingRows.runtime) || busy}
-                      onClick={() =>
-                        void runRowAction("runtime", "probe", () =>
-                          api.probeLocalAgents(),
+            <div className="ar-feature-header">
+              <h3 style={styles.itemTitle}>{t.local.exposeRuntimeTitle}</h3>
+              {localCfg.exposeLocalRuntime ? (
+                <div style={styles.row}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    data-testid="local-refresh-agents-btn"
+                    disabled={Boolean(pendingRows.runtime) || busy}
+                    onClick={() =>
+                      void runRowAction("runtime", "probe", () =>
+                        api.probeLocalAgents(),
+                      )
+                    }
+                  >
+                    {pendingRows.runtime === "probe"
+                      ? t.local.scanningAgents
+                      : t.local.rescanAgents}
+                  </Button>
+                  <span data-testid="local-expose-switch">
+                    <Switch
+                      checked={true}
+                      disabled={Boolean(pendingRows.runtime)}
+                      label={t.local.exposeRuntimeTitle}
+                      onChange={(next) =>
+                        void runRowAction("runtime", "toggle", () =>
+                          api.updateLocalServer(
+                            next
+                              ? { exposeLocalRuntime: true, enabledLocalAgents: [] }
+                              : { exposeLocalRuntime: false, enabledLocalAgents: [] },
+                          ),
                         )
                       }
-                    >
-                      {pendingRows.runtime === "probe"
-                        ? t.local.scanningAgents
-                        : t.local.rescanAgents}
-                    </Button>
-                    <span data-testid="local-expose-switch">
-                      <Switch
-                        checked={true}
-                        disabled={Boolean(pendingRows.runtime)}
-                        label={t.local.exposeRuntimeTitle}
-                        onChange={(next) =>
-                          void runRowAction("runtime", "toggle", () =>
-                            api.updateLocalServer(
-                              next
-                                ? { exposeLocalRuntime: true, enabledLocalAgents: [] }
-                                : { exposeLocalRuntime: false, enabledLocalAgents: [] },
-                            ),
-                          )
-                        }
-                      />
-                    </span>
-                  </div>
+                    />
+                  </span>
                 </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="local-scan-agents-btn"
+                  disabled={Boolean(pendingRows.runtime) || busy}
+                  onClick={() => {
+                    const needsDownload = binary.state !== "ready";
+                    if (needsDownload) setManualDownloadActive(true);
+                    void runRowAction("runtime", "probe", () =>
+                      api.updateLocalServer({
+                        exposeLocalRuntime: true,
+                        enabledLocalAgents: [],
+                      }),
+                    ).finally(() => {
+                      if (needsDownload) setManualDownloadActive(false);
+                    });
+                  }}
+                >
+                  {pendingRows.runtime === "probe"
+                    ? t.local.scanningAgents
+                    : t.local.scanAgents}
+                </Button>
+              )}
+            </div>
+            <span style={styles.muted}>
+              {t.local.exposeRuntimeDescription}{" "}
+              <strong style={{ overflowWrap: "anywhere" }}><code>{ACP_ADAPTER_PACKAGE}</code></strong>
+            </span>
+            {localCfg.exposeLocalRuntime && (
+              <>
                 {binary.state !== "ready" && (
                   <div>
                     <Button
@@ -2904,60 +2951,27 @@ export function AgentRemoteSettingsPage({
                     <span style={styles.muted}>{t.local.noAgents}</span>
                   )}
                 </div>
-                {rowErrors.runtime && <span role="alert" style={styles.errorText}>{rowErrors.runtime}</span>}
-              </>
-            ) : (
-              <>
-                <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0, flex: 1 }}>
-                  <h3 style={styles.itemTitle}>{t.local.exposeRuntimeTitle}</h3>
-                  <span style={styles.muted}>{t.local.exposeRuntimeDescription}</span>
-                  {rowErrors.runtime && <span role="alert" style={styles.errorText}>{rowErrors.runtime}</span>}
-                </div>
-                <div style={styles.row}>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    data-testid="local-scan-agents-btn"
-                    disabled={Boolean(pendingRows.runtime) || busy}
-                    onClick={() => {
-                      const needsDownload = binary.state !== "ready";
-                      if (needsDownload) setManualDownloadActive(true);
-                      void runRowAction("runtime", "probe", () =>
-                        api.updateLocalServer({
-                          exposeLocalRuntime: true,
-                          enabledLocalAgents: [],
-                        }),
-                      ).finally(() => {
-                        if (needsDownload) setManualDownloadActive(false);
-                      });
-                    }}
-                  >
-                    {pendingRows.runtime === "probe"
-                      ? t.local.scanningAgents
-                      : t.local.scanAgents}
-                  </Button>
-                </div>
               </>
             )}
+            {rowErrors.runtime && <span role="alert" style={styles.errorText}>{rowErrors.runtime}</span>}
           </section>
 
           <section data-testid="sandbox-feature-section" aria-busy={Boolean(pendingRows.sandbox)}>
-            <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0, flex: 1 }}>
+            <div className="ar-feature-header">
               <h3 style={styles.itemTitle}>{t.sandbox.featureSectionTitle}</h3>
-              <span style={styles.muted}>{t.sandbox.featureSectionDescription}</span>
-              {rowErrors.sandbox && <span role="alert" style={styles.errorText}>{rowErrors.sandbox}</span>}
+              <span data-testid="sandbox-feature-switch">
+                <Switch
+                  checked={Boolean(settings.sandboxFeatureEnabled)}
+                  disabled={Boolean(pendingRows.sandbox)}
+                  label={t.sandbox.featureSectionTitle}
+                  onChange={(next) =>
+                    void runRowAction("sandbox", "toggle", () => api.setSandboxFeatureEnabled(next))
+                  }
+                />
+              </span>
             </div>
-            <span data-testid="sandbox-feature-switch">
-              <Switch
-                checked={Boolean(settings.sandboxFeatureEnabled)}
-                disabled={Boolean(pendingRows.sandbox)}
-                label={t.sandbox.featureSectionTitle}
-                onChange={(next) =>
-                  void runRowAction("sandbox", "toggle", () => api.setSandboxFeatureEnabled(next))
-                }
-              />
-            </span>
+            <span style={styles.muted}>{t.sandbox.featureSectionDescription}</span>
+            {rowErrors.sandbox && <span role="alert" style={styles.errorText}>{rowErrors.sandbox}</span>}
           </section>
         </div>
       </SettingsGroup>
@@ -2970,25 +2984,20 @@ export function AgentRemoteSettingsPage({
               <h3 style={styles.itemTitle} title={t.banner.acpAdapterMissingBody}>
                 {t.banner.acpAdapterMissingTitle}
               </h3>
-              <div className="ar-component-package">
-                <code style={styles.monoAddress} data-testid="acp-adapter-package" title={acpInstallSpec}>
-                  {acpInstallSpec}
-                </code>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  style={{ flexShrink: 0, width: "28px", padding: 0 }}
-                  data-testid="copy-acp-package"
-                  aria-label={copyPackageLabel}
-                  title={copyPackageLabel}
-                  icon={packageCopied ? <IconCheckOutlineRegular size={16} /> : <IconCopyOutlineRegular size={16} />}
-                  onClick={() => copyText("acp-package", acpInstallSpec)}
-                />
-              </div>
+              {packageField("acp-adapter", acpInstallSpec, t.banner.copyPackage)}
               <div className="ar-component-status" data-testid="acp-adapter-status">
                 <StateDot state={acpAdapterInstalled ? "done" : "idle"} />
                 {acpAdapterInstalled ? t.components.installed : t.components.notInstalled}
+              </div>
+            </div>
+          </section>
+          <section style={styles.flatRow} data-testid="optional-dsh-remote">
+            <div className="ar-component-row">
+              <h3 style={styles.itemTitle}>{t.remote.modal.transportP2p}</h3>
+              {packageField("dsh-remote", "ds-harness-remote", t.components.copyRemote)}
+              <div className="ar-component-status" data-testid="dsh-remote-status">
+                <StateDot state={remoteInstalled ? "done" : "idle"} />
+                {remoteInstalled ? t.components.installed : t.components.remoteMissing}
               </div>
             </div>
           </section>
