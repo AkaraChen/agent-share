@@ -38,7 +38,7 @@ import {
   type SuggestedLocalPorts,
   type UpdateSharedMemberInput,
 } from "../shared/types.ts";
-import { MemberModelPicker, memberModelSummary, useMemberModels } from "./member-models.tsx";
+import { MemberModelRow, useMemberModels } from "./member-models.tsx";
 import { getLocaleBundle, type LocaleBundle } from "./i18n.ts";
 import {
   emitSandboxBinaryReady,
@@ -1464,7 +1464,7 @@ function SharedMemberEditor({
   const [disabledAgents, setDisabledAgents] = React.useState<Set<string>>(
     () => new Set(initial?.disabledAgents ?? []),
   );
-  const models = useMemberModels(initial?.allowedModels, disabledAgents, localAgents, loadModels);
+  const models = useMemberModels(initial?.allowedModels, disabledAgents, loadModels);
   const [rotatedNotice, setRotatedNotice] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
@@ -1593,16 +1593,29 @@ function SharedMemberEditor({
         onSubmit={(e) => void handleSubmit(e)}
       >
         <div className="ar-member-fields">
-          <div style={styles.field}>
-            <label style={styles.label} htmlFor="ar-member-username">
-              {t.members.modal.username}
-            </label>
-            {initial ? (
+          {initial ? (
+            <div className="ar-member-identity">
               <strong data-testid="member-modal-username-readonly">
                 {initial.deviceName ?? initial.username}
                 {initial.deviceName && <span style={styles.monoAddress}> · {initial.username}</span>}
               </strong>
-            ) : (
+              {!initial.isDevice && (
+                <Button type="button" variant="ghost" size="sm" data-testid="member-rotate-secret-btn"
+                  disabled={busy} onClick={() => void handleRotateSecret()}>
+                  {t.members.modal.rotateSecret}
+                </Button>
+              )}
+              {rotatedNotice && (
+                <span style={styles.muted} data-testid="member-rotate-notice">
+                  {t.members.modal.rotateSecretDone}
+                </span>
+              )}
+            </div>
+          ) : (
+            <div style={styles.field}>
+              <label style={styles.label} htmlFor="ar-member-username">
+                {t.members.modal.username}
+              </label>
               <Input
                 id="ar-member-username"
                 data-testid="member-input-username"
@@ -1611,76 +1624,22 @@ function SharedMemberEditor({
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder={t.members.modal.usernamePlaceholder}
               />
-            )}
-          </div>
+            </div>
+          )}
 
           {localAgents.length > 0 && (
             <div style={styles.field} data-testid="member-agents-list">
               <span style={styles.label}>{t.members.modal.allowedAgents}</span>
               <div className="ar-member-agents">
-                {localAgents.map((agent) => {
-                  const allowed = !disabledAgents.has(agent.id);
-                  const expanded = allowed && models.expanded === agent.id;
-                  const selected = models.selected[agent.id];
-                  const panelId = `ar-models-${agent.id}`;
-                  const summary = memberModelSummary(t.members.models, selected, models.catalogs[agent.id]);
-                  return (
-                    <div key={agent.id}>
-                      <div
-                        style={{ ...styles.row, flexWrap: "nowrap", overflowWrap: "anywhere" }}
-                        data-testid={`member-agent-toggle-${agent.id}`}
-                      >
-                        <span style={{ ...styles.rowTitle, minWidth: 0, marginRight: "auto" }}>{agent.name}</span>
-                        {allowed && (
-                          <button type="button" className="ar-model-trigger"
-                            disabled={busy} aria-expanded={expanded} aria-controls={expanded ? panelId : undefined}
-                            aria-label={`${agent.name} · ${summary}`}
-                            data-restricted={!!selected} title={selected?.join(", ")}
-                            onClick={() => models.toggle(agent.id)}>
-                            <span>{summary}</span>
-                            <span aria-hidden="true">{expanded ? "▴" : "▾"}</span>
-                          </button>
-                        )}
-                        <Switch checked={allowed} disabled={busy} label={agent.name}
-                          onChange={next => toggleAgent(agent.id, next)} />
-                      </div>
-                      {expanded && (
-                        <div id={panelId} className="ar-model-panel">
-                          <MemberModelPicker agentId={agent.id} catalog={models.catalogs[agent.id]}
-                            selected={selected} onSelect={ids => models.select(agent.id, ids)}
-                            labels={t.members.models} busy={busy} />
-                        </div>
-                      )}
-                      {allowed && selected?.length === 0 && (
-                        <span role="alert" style={styles.errorText}>{t.members.models.required}</span>
-                      )}
-                    </div>
-                  );
-                })}
+                {localAgents.map(agent => (
+                  <MemberModelRow key={agent.id} agent={agent} allowed={!disabledAgents.has(agent.id)}
+                    models={models} labels={t.members.models} busy={busy}
+                    onToggle={next => toggleAgent(agent.id, next)} />
+                ))}
               </div>
             </div>
           )}
         </div>
-
-        {initial && !initial.isDevice && (
-          <div style={styles.flatDividerRow}>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="member-rotate-secret-btn"
-              disabled={busy}
-              onClick={() => void handleRotateSecret()}
-            >
-              {t.members.modal.rotateSecret}
-            </Button>
-            {rotatedNotice && (
-              <span style={styles.muted} data-testid="member-rotate-notice">
-                {t.members.modal.rotateSecretDone}
-              </span>
-            )}
-          </div>
-        )}
 
         {error && <div style={styles.errorBanner}>{error}</div>}
       </form>}
@@ -2128,29 +2087,85 @@ export function AgentRemoteSettingsPage({
         }
         .ar-member-fields { display: flex; flex-direction: column; gap: 12px; }
         .ar-member-fields input:not([type="checkbox"]) { width: 100%; box-sizing: border-box; }
-        .ar-member-agents { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-        .ar-model-trigger, .ar-model-toolbar > span > button {
-          border: 0; background: transparent; padding: 3px 2px; cursor: pointer;
-          color: var(--dsw-alias-link); font-size: 12px;
+        .ar-member-identity {
+          display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+          gap: 6px; overflow-wrap: anywhere; padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l2);
         }
-        .ar-model-trigger { display: flex; gap: 4px; max-width: 62%; min-width: 0; }
-        .ar-model-trigger > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .ar-model-trigger[data-restricted="false"] { color: var(--dsw-alias-label-secondary); }
-        .ar-model-trigger:hover, .ar-model-toolbar > span > button:hover { text-decoration: underline; }
+        .ar-member-agents { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+        [role="dialog"] .ar-member-agents {
+          max-height: clamp(120px, 100dvh - 300px, 460px); overflow-y: auto; overscroll-behavior: contain;
+        }
+        .ar-member-agent { display: flex; align-items: center; border-radius: 9px; padding-right: 8px; }
+        .ar-model-trigger, .ar-model-actions button {
+          border: 0; background: transparent; font: inherit; color: inherit; cursor: pointer;
+        }
+        .ar-model-trigger {
+          display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px; padding: 8px;
+          text-align: left; font-size: 13.5px; font-weight: 500; line-height: 20px;
+        }
+        .ar-model-trigger:disabled { cursor: default; color: var(--dsw-alias-label-tertiary); }
+        .ar-model-chevron {
+          flex: none; width: 14px; text-align: center; font-size: 10px;
+          color: var(--dsw-alias-label-tertiary); transition: transform 140ms ease;
+        }
+        .ar-model-trigger[aria-expanded="true"] .ar-model-chevron { transform: rotate(90deg); color: inherit; }
+        .ar-model-chevron[data-dim="true"] { opacity: 0.25; }
+        @media (prefers-reduced-motion: reduce) { .ar-model-chevron { transition: none; } }
+        .ar-model-agent-name { margin-right: auto; overflow-wrap: anywhere; }
+        .ar-model-switch { display: flex; flex: none; }
+        .ar-model-status {
+          flex: none; white-space: nowrap; font-size: 11.5px; font-weight: 400;
+          color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums;
+        }
+        .ar-model-status[data-state="restricted"], .ar-model-status[data-state="empty"] {
+          padding: 0 7px; border-radius: 999px; background: var(--dsw-alias-bg-module-platform);
+        }
+        .ar-model-status[data-state="default"] { color: var(--dsw-alias-label-tertiary); }
+        .ar-model-status[data-state="empty"] {
+          color: var(--dsw-alias-state-error-primary); background: var(--dsw-alias-interactive-bg-hover-danger);
+        }
         .ar-model-panel {
-          display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px; margin-top: 6px;
-          border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; font-size: 12px;
+          display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 2px 8px 10px 15px;
+          border-left: 1px solid var(--dsw-alias-border-l2); padding-left: 14px; font-size: 12px;
         }
-        .ar-model-toolbar { display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; align-items: center; }
-        .ar-model-options { max-height: 200px; overflow-y: auto; overscroll-behavior: contain; }
+        .ar-model-toolbar {
+          display: flex; align-items: center; gap: 8px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px;
+        }
+        .ar-model-toolbar > :first-child { flex: 1; min-width: 0; }
+        .ar-model-toolbar > :first-child:has(input) {
+          height: 30px; border-radius: 7px; background: var(--dsw-alias-bg-module-platform);
+        }
+        .ar-model-toolbar > :first-child:focus-within { border-color: var(--dsw-alias-brand-primary); }
+        .ar-model-toolbar input { font-size: 12.5px; }
+        .ar-model-actions { display: flex; flex: none; gap: 4px; }
+        .ar-model-actions button { padding: 3px 6px; border-radius: 5px; color: var(--dsw-alias-label-secondary); }
+        .ar-member-agent:has(.ar-model-trigger:enabled):hover, .ar-model-actions button:hover, .ar-model-options label:hover {
+          background: var(--dsw-alias-interactive-bg-hover);
+        }
+        .ar-model-options { max-height: 200px; overflow-y: auto; }
         .ar-model-options label {
-          display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
-          align-items: center; gap: 8px; padding: 6px 4px; cursor: pointer; overflow-wrap: anywhere;
+          display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          padding: 6px 8px; font-size: 13px; line-height: 18px; border-radius: 7px;
+          cursor: pointer; overflow-wrap: anywhere; user-select: none;
         }
-        .ar-model-options label:hover { background: var(--dsw-alias-bg-module-platform); }
-        .ar-model-options input { margin: 0; accent-color: var(--dsw-alias-brand-primary); }
-        .ar-model-options code { font: 11px var(--ds-font-family-code, ui-monospace, monospace); }
-        .ar-model-note, .ar-model-options code { color: var(--dsw-alias-label-secondary); }
+        .ar-model-options label:has(input:not(:checked)) { color: var(--dsw-alias-label-secondary); }
+        .ar-model-options input {
+          flex: none; width: 16px; height: 16px; margin: 0; cursor: pointer;
+          accent-color: var(--dsw-alias-brand-primary);
+        }
+        @media (forced-colors: none) {
+          .ar-model-options input {
+            appearance: none; display: grid; place-items: center; background: transparent;
+            border: 1px solid var(--dsw-alias-border-selected); border-radius: 4px;
+          }
+          .ar-model-options input:checked { background: var(--dsw-alias-brand-primary); border-color: transparent; }
+          .ar-model-options input:checked::after {
+            content: ""; width: 4px; height: 8px; transform: translateY(-1px) rotate(45deg);
+            border: solid var(--dsw-alias-label-primary-foreground); border-width: 0 1.5px 1.5px 0;
+          }
+        }
+        .ar-model-note { color: var(--dsw-alias-label-tertiary); padding: 4px 0; }
+        .ar-model-warning { color: var(--dsw-alias-state-error-primary); margin: 4px 0 6px 30px; font-size: 12px; }
         .ar-agent-tags { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
         .ar-agent-tags > *, .ar-transport-tag { max-width: 100%; white-space: normal; }
         .ar-transport-tag { display: inline-flex; }
@@ -2499,7 +2514,7 @@ export function AgentRemoteSettingsPage({
                               allowedAgents.map(agent => {
                                 const ids = member.allowedModels?.[agent.id];
                                 return ids?.length ? (
-                                  <Tag key={agent.id} tone="info">
+                                  <Tag key={agent.id} tone="neutral">
                                     <span title={ids.join(", ")}>{agent.name} ({ids.length})</span>
                                   </Tag>
                                 ) : <Tag key={agent.id} tone="neutral">{agent.name}</Tag>;
