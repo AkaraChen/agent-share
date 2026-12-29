@@ -6,6 +6,7 @@ import type {
 } from "@agentclientprotocol/sdk";
 import {
   defaultRuntimes,
+  installedSessionCapabilities,
   type AvailableInstallation,
   type ModelEntry,
   type Runtime,
@@ -195,6 +196,8 @@ export async function discoverHostModels(
   try {
     const installation = await runtime.installation({ timeoutMs: 3_000 });
     if (installation.kind !== "available") return [];
+    const refused = installedSessionCapabilities(runtime, installation).refusedSessionOptions;
+    if (refused && "model" in refused && refused.model) return [];
     return discoverRuntimeModels({
       runtime, installation, agentId: runtime.id, placement: "outside",
       cwd: dataDir, dataDir, timeoutMs,

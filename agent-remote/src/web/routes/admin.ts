@@ -273,11 +273,21 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
           return c.json({ error: "User not found" }, 404);
         }
 
+        let previousAllowed: AllowedModels | undefined;
+        if (allowedModels) {
+          try {
+            previousAllowed = parseAllowedModels(target.allowedModels);
+          } catch {
+            // Allow admins to repair a corrupted stored policy with a valid save.
+            previousAllowed = undefined;
+          }
+        }
+
         db.update(user)
           .set({
             disabledAgents: disabledAgents && JSON.stringify([...new Set(disabledAgents)]),
             allowedModels: allowedModels && await serializeAllowedModels(
-              allowedModels, parseAllowedModels(target.allowedModels),
+              allowedModels, previousAllowed,
             ),
             updatedAt: new Date(),
           })
