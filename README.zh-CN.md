@@ -50,7 +50,7 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
    <p><img src="assets/guide/zh-02-direct-enable.png" alt="打开 IP 直连，选择可达网卡（优先 Tailscale），点击开启" width="500"></p>
 
-2. 展开 **共享成员 → 添加成员**，勾选允许朋友使用的 Agent。要限制某个 Agent 的模型，点击开关旁的 **全部模型 → 指定模型**，勾选后保存。
+2. 展开 **共享成员 → 添加成员**，勾选允许朋友使用的 Agent。要限制某个 Agent 的模型，点击该 Agent 行展开模型列表，勾选后保存。
 
    <p><img src="assets/guide/zh-03-direct-member.png" alt="点击添加成员，勾选允许朋友使用的 Agent 并保存" width="600"></p>
 

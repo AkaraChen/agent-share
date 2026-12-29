@@ -50,7 +50,7 @@ First, agree with your friend on how to connect:
 
    <p><img src="assets/guide/en-02-direct-enable.png" alt="Turn on Direct IP, pick a reachable interface such as Tailscale, and click Enable" width="500"></p>
 
-2. Expand **Shared Members → Add Member**, then enable the agents your friend may use. To limit an agent’s models, click **All models → Specific models** next to its switch, select the models, and save.
+2. Expand **Shared Members → Add Member**, then enable the agents your friend may use. To limit an agent’s models, click the agent row to expand its model list, select the models, and save.
 
    <p><img src="assets/guide/en-03-direct-member.png" alt="Add a shared member, select allowed agents, and save" width="600"></p>
 
