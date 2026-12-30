@@ -963,11 +963,11 @@ export async function serveAcpOverChannel(
     if (catalogStatus === "failed") {
       throw RequestError.invalidParams("Unable to verify permitted models right now. Please retry.");
     }
-    if (catalog.length === 0) return catalog;
+    if (catalogStatus === "unsupported") return catalog;
     const allowed = new Set(ids);
     const models = catalog.filter((model) => allowed.has(model.id));
     if (!models.length) {
-      // Only a genuinely empty catalog may use the runtime's implicit default.
+      // Only a runtime that does not expose a catalog ("unsupported") may use the implicit default.
       throw RequestError.invalidParams("No permitted models are available for this agent.");
     }
     return models;

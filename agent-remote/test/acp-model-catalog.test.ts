@@ -1682,7 +1682,29 @@ describe("ACP gateway configOptions & session/set_config_option E2E", () => {
       await conn3.close();
     }
 
-    // 5. Runtime returning kind: "unsupported" still permits implicit default for restricted member
+    // 5. Runtime returning kind: "ok" with empty or all-disabled models fails closed for restricted members
+    for (const emptyModels of [
+      [],
+      [{ id: "claude-opus", displayName: "Claude Opus", disabled: { reason: "deprecated" } }],
+    ] as readonly (readonly ModelEntry[])[]) {
+      const emptyOpens: RecordedSessionOpen[] = [];
+      const emptyRuntime = createCatalogTestRuntime({
+        id: "pi",
+        recordedOpens: emptyOpens,
+        listModelsResult: { kind: "ok", models: emptyModels },
+      });
+      const connEmpty = await connectAcpClient(emptyRuntime, dbCtx, user, cwd);
+      try {
+        await expectInvalidParams(() =>
+          connEmpty.clientConn.request("session/new", { cwd, mcpServers: [] }),
+        );
+        expect(emptyOpens).toHaveLength(0);
+      } finally {
+        await connEmpty.close();
+      }
+    }
+
+    // 6. Runtime returning kind: "unsupported" still permits implicit default for restricted member
     const unsupportedOpens: RecordedSessionOpen[] = [];
     const unsupportedRuntime = createCatalogTestRuntime({
       id: "pi",
