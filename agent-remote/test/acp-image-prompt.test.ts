@@ -17,6 +17,7 @@ import {
   type Session as OarSession,
 } from "@botiverse/oar";
 import {
+  getAcpSessionEvents,
   getUserAcpSession,
   serveAcpOverChannel,
   type AuthenticatedSshUser,
@@ -81,9 +82,14 @@ interface CapturedPrompt {
 
 function createImageMockRuntime(params: {
   id: string;
-  supportsImages: boolean;
+  supportsImages: boolean | undefined;
+  sessionSupportsImages?: boolean;
+  rejectImagePromptUnsupported?: boolean;
+  onSessionOpen?: () => void;
   captured?: CapturedPrompt[];
 }): Runtime {
+  const effectiveSessionImages =
+    params.sessionSupportsImages ?? Boolean(params.supportsImages);
   const baseDef = {
     id: params.id,
     installation: async () => ({
@@ -92,10 +98,10 @@ function createImageMockRuntime(params: {
       command: "/usr/bin/true",
       version: "1.0.0",
     }),
-    sessionCapabilities: () => ({
-      images: params.supportsImages,
-    }),
+    sessionCapabilities: () =>
+      params.supportsImages === undefined ? {} : { images: params.supportsImages },
     session: async (): Promise<OarSession> => {
+      params.onSessionOpen?.();
       const sessionId = `native_${crypto.randomUUID()}`;
       const rawRecords: RawEvent[] = [];
       const eventObservers = new Set<(e: OarEvent) => void>();
@@ -133,7 +139,7 @@ function createImageMockRuntime(params: {
         capabilities: {
           queue: { durable: false },
           attribution: "none" as const,
-          images: params.supportsImages,
+          images: effectiveSessionImages,
         },
         events(observer: (e: OarEvent) => void) {
           eventObservers.add(observer);
@@ -162,6 +168,9 @@ function createImageMockRuntime(params: {
             images?: ReadonlyArray<{ path: string; mediaType?: string }>;
           },
         ) => {
+          const rejectUnsupported =
+            Boolean(params.rejectImagePromptUnsupported) &&
+            (promptOpts?.images?.length ?? 0) > 0;
           const reqSeq = seq++;
           const resSeq = seq++;
           const requestId = `prompt_${reqSeq}`;
@@ -182,12 +191,30 @@ function createImageMockRuntime(params: {
             agentPath: [],
             seq: resSeq,
             receivedAt: Date.now(),
-            body: { kind: "accepted" },
+            body: rejectUnsupported
+              ? {
+                  kind: "rejected",
+                  code: "unsupported",
+                  reason: "selected model takes no image input",
+                }
+              : { kind: "accepted" },
           } as unknown as RawEvent;
           rawRecords.push(reqRec, resRec);
           for (const obs of rawObservers) {
             obs(reqRec);
             obs(resRec);
+          }
+
+          if (rejectUnsupported) {
+            return {
+              kind: "rejected" as const,
+              code: "unsupported" as const,
+              reason: "selected model takes no image input",
+              seq: reqSeq,
+              requestId,
+              request: reqRec,
+              response: resRec,
+            } as unknown as ControlOutcome;
           }
 
           params.captured?.push({
@@ -241,6 +268,7 @@ async function connectAcpClient(
   dbCtx: DatabaseContext,
   user: AuthenticatedSshUser,
   dataDir: string,
+  placement: "outside" | "inside" = "outside",
 ) {
   const c2s = new PassThrough();
   const s2c = new PassThrough();
@@ -250,12 +278,20 @@ async function connectAcpClient(
     user,
     execCommand: {
       agentId: runtime.id,
-      placement: "outside",
+      placement,
       tools: "client",
     },
     dataDir,
     runtimes: [runtime],
-    resolveHostApiKey: () => null,
+    resolveHostApiKey: () =>
+      placement === "inside"
+        ? {
+            provider: "anthropic",
+            upstreamBaseUrl: "https://api.anthropic.com",
+            apiKey: "sk-test",
+            source: "test",
+          }
+        : null,
   });
 
   const clientApp = createAcpClientApp({ name: "@zaimokuza/dsh-acp-adapter" }).onNotification(
@@ -287,20 +323,35 @@ async function connectAcpClient(
 }
 
 describe("ACP image prompt support", () => {
-  it("advertises promptCapabilities.image only when runtime supports images", async () => {
+  it("advertises promptCapabilities.image unless statically false or inside placement", async () => {
+    let dynamicOpenCount = 0;
     const withImages = createImageMockRuntime({ id: "img-yes", supportsImages: true });
+    const dynamicImages = createImageMockRuntime({
+      id: "img-dynamic",
+      supportsImages: undefined,
+      onSessionOpen: () => {
+        dynamicOpenCount += 1;
+      },
+    });
     const withoutImages = createImageMockRuntime({ id: "img-no", supportsImages: false });
 
     const { dbCtx, user } = createTestDbAndUser();
     const dataDir = createTempDir("ar-img-cap-");
     const c1 = await connectAcpClient(withImages, dbCtx, user, dataDir);
-    const c2 = await connectAcpClient(withoutImages, dbCtx, user, dataDir);
+    const c2 = await connectAcpClient(dynamicImages, dbCtx, user, dataDir);
+    const c3 = await connectAcpClient(withoutImages, dbCtx, user, dataDir);
+    const c4 = await connectAcpClient(dynamicImages, dbCtx, user, dataDir, "inside");
     try {
       expect(c1.initRes.agentCapabilities?.promptCapabilities?.image).toBe(true);
-      expect(c2.initRes.agentCapabilities?.promptCapabilities?.image).toBeUndefined();
+      expect(c2.initRes.agentCapabilities?.promptCapabilities?.image).toBe(true);
+      expect(dynamicOpenCount).toBe(0);
+      expect(c3.initRes.agentCapabilities?.promptCapabilities?.image).toBeUndefined();
+      expect(c4.initRes.agentCapabilities?.promptCapabilities?.image).toBeUndefined();
     } finally {
       await c1.close();
       await c2.close();
+      await c3.close();
+      await c4.close();
       dbCtx.sqlite.close();
     }
   });
@@ -368,8 +419,15 @@ describe("ACP image prompt support", () => {
   });
 
   it("rejects unsupported image MIME types, invalid base64, and image prompts on non-image runtimes", async () => {
+    let staticNoOpenCount = 0;
     const withImages = createImageMockRuntime({ id: "img-validate", supportsImages: true });
-    const withoutImages = createImageMockRuntime({ id: "img-unsupported", supportsImages: false });
+    const withoutImages = createImageMockRuntime({
+      id: "img-unsupported",
+      supportsImages: false,
+      onSessionOpen: () => {
+        staticNoOpenCount += 1;
+      },
+    });
     const { dbCtx, user } = createTestDbAndUser();
     const dataDir = createTempDir("ar-img-err-");
     const workDir = createTempDir("ar-img-err-work-");
@@ -414,9 +472,148 @@ describe("ACP image prompt support", () => {
         }),
         /does not support image prompts/,
       );
+      expect(staticNoOpenCount).toBe(0);
     } finally {
       await c1.close();
       await c2.close();
+      dbCtx.sqlite.close();
+    }
+  });
+
+  it("delivers images for dynamic runtimes when session capabilities allow images and cleans up on close", async () => {
+    const captured: CapturedPrompt[] = [];
+    const runtime = createImageMockRuntime({
+      id: "img-dynamic-yes",
+      supportsImages: undefined,
+      sessionSupportsImages: true,
+      captured,
+    });
+    const { dbCtx, user } = createTestDbAndUser();
+    const dataDir = createTempDir("ar-img-dyn-yes-");
+    const workDir = createTempDir("ar-img-dyn-yes-work-");
+    const client = await connectAcpClient(runtime, dbCtx, user, dataDir);
+    let imagePath = "";
+    try {
+      expect(client.initRes.agentCapabilities?.promptCapabilities?.image).toBe(true);
+      const { sessionId } = await client.clientConn.request("session/new", {
+        cwd: workDir,
+        mcpServers: [],
+      });
+      const res = await client.clientConn.request("session/prompt", {
+        sessionId,
+        prompt: [
+          { type: "text", text: "Check dynamic image" },
+          { type: "image", data: ONE_PIXEL_PNG_BASE64, mimeType: "image/png" },
+        ],
+      });
+      expect(res.stopReason).toBe("end_turn");
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.input).toBe("Check dynamic image");
+      expect(captured[0]!.images).toHaveLength(1);
+      imagePath = captured[0]!.images![0]!.path;
+      expect(captured[0]!.images![0]!.bytes).toEqual(Buffer.from(ONE_PIXEL_PNG_BASE64, "base64"));
+      expect(fs.existsSync(imagePath)).toBe(true);
+    } finally {
+      await client.close();
+      dbCtx.sqlite.close();
+    }
+    expect(fs.existsSync(imagePath)).toBe(false);
+  });
+
+  it("rejects dynamic runtime image prompts on session/prompt without persisting user_message_chunk or title", async () => {
+    const captured: CapturedPrompt[] = [];
+    const runtime = createImageMockRuntime({
+      id: "img-dynamic-no",
+      supportsImages: undefined,
+      sessionSupportsImages: false,
+      captured,
+    });
+    const { dbCtx, user } = createTestDbAndUser();
+    const dataDir = createTempDir("ar-img-dyn-no-");
+    const workDir = createTempDir("ar-img-dyn-no-work-");
+    const client = await connectAcpClient(runtime, dbCtx, user, dataDir);
+    try {
+      expect(client.initRes.agentCapabilities?.promptCapabilities?.image).toBe(true);
+      const { sessionId } = await client.clientConn.request("session/new", {
+        cwd: workDir,
+        mcpServers: [],
+      });
+
+      let caught: unknown;
+      try {
+        await client.clientConn.request("session/prompt", {
+          sessionId,
+          prompt: [{ type: "image", data: ONE_PIXEL_PNG_BASE64, mimeType: "image/png" }],
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeDefined();
+      const rpcErr = caught as { code?: number; message?: string; data?: unknown };
+      expect(rpcErr.code).toBe(-32602);
+      expect(`${rpcErr.message ?? ""} ${String(rpcErr.data ?? "")}`).toMatch(
+        /does not support image prompts/,
+      );
+      expect(captured).toHaveLength(0);
+      expect(getAcpSessionEvents(dbCtx.db, sessionId)).toHaveLength(0);
+      expect(
+        getUserAcpSession(dbCtx.db, { sessionId, userId: user.id, agentId: runtime.id })?.title,
+      ).toBeNull();
+
+      // Text-only prompt continues to work normally.
+      const textRes = await client.clientConn.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: "Hello text only" }],
+      });
+      expect(textRes.stopReason).toBe("end_turn");
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.input).toBe("Hello text only");
+    } finally {
+      await client.close();
+      dbCtx.sqlite.close();
+    }
+  });
+
+  it("rejects per-turn unsupported image prompt rejections from OAR with invalidParams", async () => {
+    const captured: CapturedPrompt[] = [];
+    const runtime = createImageMockRuntime({
+      id: "img-dynamic-reject",
+      supportsImages: undefined,
+      sessionSupportsImages: true,
+      rejectImagePromptUnsupported: true,
+      captured,
+    });
+    const { dbCtx, user } = createTestDbAndUser();
+    const dataDir = createTempDir("ar-img-dyn-rej-");
+    const workDir = createTempDir("ar-img-dyn-rej-work-");
+    const client = await connectAcpClient(runtime, dbCtx, user, dataDir);
+    try {
+      const { sessionId } = await client.clientConn.request("session/new", {
+        cwd: workDir,
+        mcpServers: [],
+      });
+
+      let caught: unknown;
+      try {
+        await client.clientConn.request("session/prompt", {
+          sessionId,
+          prompt: [
+            { type: "text", text: "Image rejected by model" },
+            { type: "image", data: ONE_PIXEL_PNG_BASE64, mimeType: "image/png" },
+          ],
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeDefined();
+      const rpcErr = caught as { code?: number; message?: string; data?: unknown };
+      expect(rpcErr.code).toBe(-32602);
+      expect(`${rpcErr.message ?? ""} ${String(rpcErr.data ?? "")}`).toMatch(
+        /takes no image input|does not support image prompts/,
+      );
+      expect(captured).toHaveLength(0);
+    } finally {
+      await client.close();
       dbCtx.sqlite.close();
     }
   });
