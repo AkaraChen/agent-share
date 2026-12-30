@@ -91,11 +91,28 @@ export interface DshModelCatalogStateLike {
   } | undefined;
 }
 
+export interface DshModelCatalogDirectoryLike {
+  refresh?(): void;
+  load?(): Promise<unknown>;
+  store?: {
+    subscribe?(listener: () => void): () => void;
+    getSnapshot?(): {
+      status?: string;
+      error?: unknown;
+      value?: {
+        failures?: readonly { provider?: string; error?: unknown }[];
+      } | null;
+    } | undefined;
+  };
+}
+
 export interface DshModelDirectoriesServiceLike {
   directoryFor?(sessionId: string): DshModelDirectoryLike;
   pickerGroups?(groups: readonly unknown[]): readonly unknown[];
   refreshCatalog?(): Promise<void>;
   catalogState?: DshModelCatalogStateLike;
+  /** DSH 0.3.x internal shared ModelCatalogDirectory. */
+  catalog?: DshModelCatalogDirectoryLike;
 }
 
 export interface DshLlmConfigurableProviderLike {
@@ -586,6 +603,20 @@ export async function apply(
     detachModelPickerHook = null;
     if (!svc) return;
 
+    const refreshDshCatalog = () => {
+      if (typeof svc.refreshCatalog === "function") {
+        void Promise.resolve(svc.refreshCatalog()).catch(() => {});
+        return;
+      }
+      if (typeof svc.catalog?.refresh === "function") {
+        try {
+          svc.catalog.refresh();
+        } catch {
+          // Ignore DSH 0.3 catalog refresh errors
+        }
+      }
+    };
+
     const triggerRefresh = (force: boolean) => {
       if (cleanedUp) return;
       const api = resolveRemoteApi(ctx);
@@ -593,8 +624,8 @@ export async function apply(
       void api
         .refreshRemoteServers(force ? { force: true } : undefined)
         .then((res) => {
-          if (!cleanedUp && res.changed && typeof svc.refreshCatalog === "function") {
-            void svc.refreshCatalog().catch(() => {});
+          if (!cleanedUp && res.changed) {
+            refreshDshCatalog();
           }
         })
         .catch(() => {});
@@ -602,7 +633,7 @@ export async function apply(
 
     const cleanups: Array<() => void> = [];
 
-    // Trigger 3: background refresh whenever the user opens/renders the model picker.
+    // Trigger 3a (DSH 0.4): background refresh whenever the user opens/renders the model picker.
     if (typeof svc.pickerGroups === "function") {
       const originalPickerGroups = svc.pickerGroups.bind(svc);
       const hadOwn = Object.prototype.hasOwnProperty.call(svc, "pickerGroups");
@@ -620,9 +651,39 @@ export async function apply(
           delete svc.pickerGroups;
         }
       });
+    } else if (typeof svc.directoryFor === "function") {
+      // Trigger 3b (DSH 0.3): hook directoryFor() and its ModelDirectory.load()
+      // because DSH 0.3.x exposes directoryFor(sessionId) instead of pickerGroups().
+      const originalDirectoryFor = svc.directoryFor.bind(svc);
+      const hadOwn = Object.prototype.hasOwnProperty.call(svc, "directoryFor");
+      const ownDescriptor = hadOwn
+        ? Object.getOwnPropertyDescriptor(svc, "directoryFor")
+        : undefined;
+      const wrappedDirs = new WeakSet<object>();
+      svc.directoryFor = (sessionId: string) => {
+        const dir = originalDirectoryFor(sessionId);
+        if (dir && typeof dir === "object" && !wrappedDirs.has(dir)) {
+          wrappedDirs.add(dir);
+          if (typeof dir.load === "function") {
+            const originalLoad = dir.load.bind(dir);
+            dir.load = () => {
+              triggerRefresh(false);
+              return originalLoad();
+            };
+          }
+        }
+        return dir;
+      };
+      cleanups.push(() => {
+        if (hadOwn && ownDescriptor) {
+          Object.defineProperty(svc, "directoryFor", ownDescriptor);
+        } else {
+          delete svc.directoryFor;
+        }
+      });
     }
 
-    // Trigger 4: background refresh (with 10s safety floor) when an acp-ar-* provider errors.
+    // Trigger 4 (DSH 0.4 + 0.3): background refresh when an acp-ar-* provider errors.
     if (typeof svc.catalogState?.subscribe === "function") {
       let lastErrorSignature = "";
       const checkCatalogErrors = () => {
@@ -645,6 +706,31 @@ export async function apply(
         }
       };
       const unsub = svc.catalogState.subscribe(checkCatalogErrors);
+      if (typeof unsub === "function") {
+        cleanups.push(unsub);
+      }
+    } else if (typeof svc.catalog?.store?.subscribe === "function") {
+      let lastErrorSignature = "";
+      const checkCatalogFailures = () => {
+        const snap = svc.catalog?.store?.getSnapshot?.();
+        const failing = (snap?.value?.failures ?? [])
+          .filter(
+            (f) =>
+              typeof f?.provider === "string" &&
+              f.provider.startsWith("acp-ar-") &&
+              Boolean(f.error),
+          )
+          .map((f) => `${f.provider}:${String(f.error)}`)
+          .sort()
+          .join("|");
+        if (failing && failing !== lastErrorSignature) {
+          lastErrorSignature = failing;
+          triggerRefresh(true);
+        } else if (!failing) {
+          lastErrorSignature = "";
+        }
+      };
+      const unsub = svc.catalog.store.subscribe(checkCatalogFailures);
       if (typeof unsub === "function") {
         cleanups.push(unsub);
       }

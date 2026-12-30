@@ -175,6 +175,9 @@ export function buildManagedAcpEntries(
         args,
         env: {
           AGENT_REMOTE_CONFIG: clientConfigPath,
+          ...(Array.isArray(agent.allowedModels)
+            ? { AGENT_REMOTE_MODEL_POLICY: [...agent.allowedModels].sort().join(",") }
+            : {}),
         },
         ...(catalogId ? { catalogId } : {}),
       };

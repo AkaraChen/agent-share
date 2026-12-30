@@ -4,6 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as React from "react";
 import { RemoteServersManager } from "../src/host/remote-servers.ts";
+import { buildManagedAcpEntries } from "../src/host/acp-sync.ts";
+import { ProbedAgentInfoSchema } from "../src/typert/contract.ts";
 import type { DshClientContext } from "../src/client/index.tsx";
 
 const CLIENT_BUNDLE_PATH = path.resolve(import.meta.dirname, "../dist/client.js");
@@ -235,5 +237,170 @@ describe("Borrower background remote refresh", () => {
     for (const fn of disposers) await fn();
     expect(modelDirectories.pickerGroups).toBe(originalPickerGroups);
     expect(catalogListeners.size).toBe(0);
+  });
+
+  it("supports DSH 0.3 directoryFor().load() + catalog.refresh() and invalidates ACP adapter probe cache via AGENT_REMOTE_MODEL_POLICY", async () => {
+    // 1. ProbedAgentInfoSchema preserves allowedModels (never strips/rejects)
+    const parsed = ProbedAgentInfoSchema.parse({
+      id: "codex",
+      name: "Codex",
+      via: "executable",
+      version: "0.180.0",
+      agentPlacement: ["outside"],
+      allowedModels: ["gpt-6.2-sol"],
+    });
+    expect(parsed.allowedModels).toEqual(["gpt-6.2-sol"]);
+
+    // 2. buildManagedAcpEntries stamps AGENT_REMOTE_MODEL_POLICY when allowedModels is present
+    const entriesRestricted = buildManagedAcpEntries({
+      binaryPath: "/usr/local/bin/agent-remote",
+      localConfig: {
+        enabled: false,
+        baseIp: "127.0.0.1",
+        sshPort: 2222,
+        webPort: 3000,
+        exposeLocalRuntime: false,
+        localTools: "client",
+        preferSandboxPlacement: true,
+      },
+      localState: {
+        status: "stopped",
+        pid: null,
+        webUrl: null,
+        sshAddress: null,
+        sshFingerprint: null,
+        initialAdminPassword: null,
+        error: null,
+        agents: [],
+        sandboxAvailable: false,
+      },
+      localDataDir: "/tmp/local",
+      remoteCards: [
+        {
+          id: "srv-a",
+          name: "A",
+          enabled: true,
+          host: "127.0.0.1",
+          port: 2222,
+          username: "alice",
+          authMode: "password",
+          tools: "client",
+          placement: "outside",
+          agents: [
+            {
+              id: "codex",
+              name: "Codex",
+              via: "executable",
+              version: "0.180.0",
+              agentPlacement: ["outside"],
+              allowedModels: ["gpt-6.3-astra", "gpt-6.2-sol"],
+            },
+            {
+              id: "claude",
+              name: "Claude Code",
+              via: "executable",
+              version: "2.1.0",
+              agentPlacement: ["outside"],
+            },
+          ],
+        },
+      ],
+      getCardClientConfigPath: () => "/tmp/srv-a.json",
+    });
+    expect(entriesRestricted["ar-srv-a-codex"]?.env.AGENT_REMOTE_MODEL_POLICY).toBe(
+      "gpt-6.2-sol,gpt-6.3-astra",
+    );
+    expect(entriesRestricted["ar-srv-a-claude"]?.env.AGENT_REMOTE_MODEL_POLICY).toBeUndefined();
+
+    // 3. DSH 0.3 modelDirectories (only directoryFor + catalog.refresh + catalog.store)
+    const refreshCalls: Array<{ force?: boolean } | undefined> = [];
+    let catalogRefreshes = 0;
+    const storeListeners = new Set<() => void>();
+    let storeSnap: { value?: { failures?: Array<{ provider: string; error?: string }> } | null } = {
+      value: { failures: [] },
+    };
+    const fakeDir = {
+      store: {
+        getSnapshot: () => ({ status: "ready" as const }),
+        subscribe: () => () => {},
+      },
+      load: async () => ({ status: "ready" }),
+    };
+    const originalDirectoryFor = (_sessionId: string) => fakeDir;
+    const modelDirectories = {
+      directoryFor: originalDirectoryFor,
+      catalog: {
+        refresh: () => {
+          catalogRefreshes += 1;
+        },
+        store: {
+          subscribe: (fn: () => void) => {
+            storeListeners.add(fn);
+            return () => storeListeners.delete(fn);
+          },
+          getSnapshot: () => storeSnap,
+        },
+      },
+    };
+    const disposers: Array<() => void | Promise<void>> = [];
+    const ctx: DshClientContext = {
+      modelDirectories,
+      remote: {
+        agentRemote: {
+          getState: async () => ({
+            settings: {
+              sandboxFeatureEnabled: false,
+              localServer: {
+                enabled: false,
+                baseIp: "127.0.0.1",
+                sshPort: 2222,
+                webPort: 3000,
+                exposeLocalRuntime: false,
+                localTools: "client",
+                preferSandboxPlacement: true,
+              },
+              remoteServers: [],
+            },
+            binary: { state: "idle", binaryPath: null, version: null, source: null, downloadedBytes: 0, totalBytes: null, percent: null, error: null },
+            localServer: { running: false, pid: null, sshHost: "127.0.0.1", sshPort: 2222, webPort: 3000, sshFingerprint: null, webUrl: null, agents: [], lastError: null },
+            acpAdapterInstalled: true,
+            acpAdapterRecommendedSpec: "@zaimokuza/dsh-acp-adapter",
+            syncedEntryIds: [],
+            dshRemoteHost: { installed: false, registered: false, deviceId: null, hostname: null, streamAuthorized: null },
+            dshRemoteClient: { installed: false, available: false },
+            networkInterfaces: [],
+            sandboxCapabilities: { platform: "linux", canEnforceNoneNetwork: false, canEnforcePublicOnlyNetwork: false, backends: [] },
+            sharedMembers: [],
+          }),
+          refreshRemoteServers: async (opts?: { force?: boolean }) => {
+            refreshCalls.push(opts);
+            return { refreshed: true, changed: true };
+          },
+        } as unknown as DshClientContext["remote"] extends { agentRemote?: infer R } ? R : never,
+      },
+      effect: (setup) => {
+        const clean = setup();
+        if (typeof clean === "function") disposers.push(clean);
+      },
+    };
+
+    const applyClient = loadClientApply();
+    await applyClient(ctx);
+
+    const dir = modelDirectories.directoryFor("sess-1");
+    await dir.load?.();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(refreshCalls).toEqual([undefined]);
+    expect(catalogRefreshes).toBe(1);
+
+    storeSnap = { value: { failures: [{ provider: "acp-ar-srv-a-codex", error: "ACP_CONFIG_UNSUPPORTED" }] } };
+    for (const fn of storeListeners) fn();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(refreshCalls).toEqual([undefined, { force: true }]);
+    expect(catalogRefreshes).toBe(2);
+
+    for (const fn of disposers) await fn();
+    expect(modelDirectories.directoryFor).toBe(originalDirectoryFor);
+    expect(storeListeners.size).toBe(0);
   });
 });

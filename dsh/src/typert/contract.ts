@@ -142,6 +142,7 @@ export const ProbedAgentInfoSchema = z.strictObject({
   via: z.enum(["executable", "bundled"]).nullable(),
   version: z.string().nullable(),
   agentPlacement: z.array(AgentPlacementSchema),
+  allowedModels: z.array(z.string()).optional(),
 });
 
 export const LocalServerStateSchema = z.strictObject({
