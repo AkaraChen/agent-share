@@ -1,9 +1,11 @@
+import { spawnSync } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import type { ExecutionResult } from "@microsoft/mxc-sdk/v1";
 import { buildSandboxProxyEnv } from "../proxy/index.ts";
-import { isBundledRuntime } from "../runtime/native-assets.ts";
+import { getNativeCacheDir } from "../runtime/native-assets.ts";
 import { buildSelfCliInvocation } from "../runtime/self-cli.ts";
 import {
   resolveSafeReadonlyExecutablePaths,
@@ -11,8 +13,75 @@ import {
   spawnInSandbox,
   type SpawnedSandboxProcess,
 } from "../sandbox/index.ts";
-import type { SandboxRelaySpecFile } from "./sandbox-relay-runner.ts";
+import { EMBEDDED_SANDBOX_RELAY } from "./embedded-sandbox-relay.gen.ts";
 import type { SandboxExecConfig } from "./sandbox-exec-runner.ts";
+
+export interface SandboxRelaySpecFile {
+  proxySocketPath: string;
+  mcpSocketPath: string | null;
+  mcpPort: number;
+  mcpPath: string;
+  mcpToken: string | null;
+  envTemplate: Record<string, string>;
+  placeholder: string;
+}
+
+let cachedSandboxRelayPath: string | null = null;
+
+function extractRelayBinaryIfNeeded(sourcePath: string): string {
+  const bytes = fs.readFileSync(sourcePath);
+  const hash = crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 12);
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const targetPath = path.join(getNativeCacheDir(), `sandbox-relay-${hash}${ext}`);
+  try {
+    const existing = fs.statSync(targetPath);
+    if (existing.isFile() && existing.size === bytes.byteLength) {
+      return targetPath;
+    }
+  } catch {
+    // Target does not exist yet
+  }
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: 0o755 });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, bytes, { mode: 0o755 });
+  if (process.platform !== "win32") {
+    fs.chmodSync(tmpPath, 0o755);
+  }
+  fs.renameSync(tmpPath, targetPath);
+  return targetPath;
+}
+
+/**
+ * Ensures the standalone Rust `sandbox-relay` helper binary is available on disk:
+ * - In compiled single-file binaries: extracts the embedded binary once to the native cache dir.
+ * - In dev/test runs: uses `native/sandbox-relay/target/release/sandbox-relay` (building on demand if absent).
+ */
+export function ensureSandboxRelayBinary(): string {
+  if (cachedSandboxRelayPath && fs.existsSync(cachedSandboxRelayPath)) {
+    return cachedSandboxRelayPath;
+  }
+  if (EMBEDDED_SANDBOX_RELAY) {
+    cachedSandboxRelayPath = extractRelayBinaryIfNeeded(EMBEDDED_SANDBOX_RELAY);
+    return cachedSandboxRelayPath;
+  }
+  const crateDir = path.resolve(import.meta.dir, "../../native/sandbox-relay");
+  const binName = process.platform === "win32" ? "sandbox-relay.exe" : "sandbox-relay";
+  const releaseBin = path.join(crateDir, "target", "release", binName);
+  if (!fs.existsSync(releaseBin)) {
+    const proc = spawnSync(
+      "cargo",
+      ["build", "--release", "--manifest-path", path.join(crateDir, "Cargo.toml")],
+      { cwd: crateDir, stdio: "inherit" },
+    );
+    if (proc.status !== 0 || !fs.existsSync(releaseBin)) {
+      throw new Error(
+        `Failed to build native/sandbox-relay Rust helper (exit=${proc.status ?? "null"})`,
+      );
+    }
+  }
+  cachedSandboxRelayPath = releaseBin;
+  return releaseBin;
+}
 
 export interface HostUnixRelay {
   readonly socketPath: string;
@@ -120,9 +189,9 @@ export interface InsideSandboxRelayBridgeSpec {
 }
 
 /**
- * Writes the JSON relay specification into `sessionTempDir` for the hidden
- * `agent-remote __sandbox-relay` subcommand (which runs inside the sandbox's
- * private network namespace without requiring `BUN_BE_BUN=1`).
+ * Writes the JSON relay specification into `sessionTempDir` for the standalone
+ * Rust `sandbox-relay` helper binary (which runs inside the sandbox's private
+ * network namespace without mounting the host `agent-remote` binary).
  */
 export function writeSandboxRelaySpec(params: {
   sessionTempDir: string;
@@ -157,31 +226,19 @@ function shellQuote(arg: string): string {
 }
 
 /**
- * Builds the in-sandbox command invocation for `__sandbox-relay`:
- * - In compiled single-file binaries (`isBundledRuntime()`): runs `process.execPath __sandbox-relay ...`
- *   with zero `BUN_BE_BUN=1` dependency (compatible with Bun 1.5+ `--trim`).
- * - In dev/test runs: runs `process.execPath <sandbox-relay-runner.ts> ...` directly and mounts only
- *   that single zero-dependency runner file read-only inside the sandbox.
+ * Builds the in-sandbox command invocation for the standalone Rust `sandbox-relay`
+ * helper binary, mounting only that tiny helper read-only inside the sandbox
+ * (never mounting the full `agent-remote` binary or using `BUN_BE_BUN=1`).
  */
 export function buildSandboxRelayInvocation(
   specPath: string,
   targetArgv: readonly string[],
 ): { command: string; args: string[]; extraReadonlyPaths: string[] } {
-  const relayArgs = ["--spec", specPath, "--", ...targetArgv];
-  const extraReadonlyPaths = [...resolveSafeReadonlyExecutablePaths(process.execPath)];
-  if (isBundledRuntime()) {
-    return {
-      command: process.execPath,
-      args: ["__sandbox-relay", ...relayArgs],
-      extraReadonlyPaths,
-    };
-  }
-  const runnerPath = path.resolve(import.meta.dir, "./sandbox-relay-runner.ts");
-  extraReadonlyPaths.push(runnerPath);
+  const relayBin = ensureSandboxRelayBinary();
   return {
-    command: process.execPath,
-    args: [runnerPath, ...relayArgs],
-    extraReadonlyPaths,
+    command: relayBin,
+    args: ["--spec", specPath, "--", ...targetArgv],
+    extraReadonlyPaths: [...resolveSafeReadonlyExecutablePaths(relayBin)],
   };
 }
 

@@ -777,11 +777,6 @@ if (import.meta.main) {
     process.stdout.write(`${JSON.stringify({ version: 1 })}\n`);
     process.exit(0);
   }
-  if (internalCmd === "__sandbox-relay") {
-    const { runHiddenSandboxRelay } = await import("../engine/sandbox-relay-runner.ts");
-    const exitCode = await runHiddenSandboxRelay(process.argv.slice(3));
-    process.exit(exitCode);
-  }
   if (internalCmd === "__sandbox-exec") {
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
