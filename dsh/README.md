@@ -51,7 +51,7 @@ agent-remote connect --host dev.example:2222 --user alice --agent codex --tools 
 - 适用于默认的 `--tools client` 和 `--tools borrower`，与 `--tools sandbox` 同用会报错。全部移除后，`workspace` 返回空列表，DSH 的 MCP 路由和 Skill 仍可用，具体工具以会话实际提供的列表为准。
 - 选择只影响本次启动的内置工具，其他工具仍可执行同类操作。远程网关在转发前审批，直接请求已移除的 `Write`、`Edit` 或 `Bash` 仍可能触发审批，批准后使用端也会返回 `unknown tool`。
 
-Agent Share 同步的是静态启动命令。主会话在 ACP 初始化后才注入 MCP 服务，`dshteam_*` 的名称无法说明有哪些工具。支持追加系统提示的运行时会收到指引，优先使用会话中已列出的匹配 DSH 工具，被拒绝后停止。当前子 Agent 发送 `mcpServers: []`。两者默认都保留内置工具。要按会话自动裁剪，宿主需在启动前确认可用工具并传参。
+Agent Share 同步的是静态启动命令。主会话在 ACP 初始化后才注入 MCP 服务，`dshteam_*` 的名称无法说明有哪些工具。工具偏好与系统提示由客户端决定，运行时不会额外拼接提示词。当前子 Agent 发送 `mcpServers: []`。两者默认都保留内置工具。要按会话自动裁剪，宿主需在启动前确认可用工具并传参。
 
 ## 组件管理
 

@@ -29,15 +29,6 @@ export const CONFLICTING_BUILTIN_TOOLS = [
   "NotebookEdit",
 ] as const;
 
-export const WORKSPACE_MCP_SYSTEM_PROMPT_APPENDIX = [
-  "You are connected to the user's remote workspace via the `workspace` MCP server.",
-  "Your local working directory is an isolated empty stub on the server and does NOT contain the user's files.",
-  "For workspace files and commands, use the `workspace` MCP server according to its current tool list.",
-].join(" ");
-
-const DSH_TOOL_PREFERENCE =
-  "Prefer a DSH tool over `workspace` when its listed schema supports the requested operation. If permission is denied, stop and do not retry through another tool.";
-
 function resolveMcpRemoteCommand(): { command: string; prefixArgs: string[] } {
   const invocation = buildSelfCliInvocation("__mcp-remote", []);
   return { command: invocation.command, prefixArgs: invocation.args };
@@ -173,9 +164,6 @@ export function buildOarSessionOptions(params: {
     ? { ...params.env, OAR_CODEX_SANDBOX: "read-only" }
     : params.env;
   const hasEffort = !refusedAny.effort && Boolean(params.effort);
-  const appendSystemPrompt = mcpServers && mcpServers.length > 1
-    ? `${WORKSPACE_MCP_SYSTEM_PROMPT_APPENDIX} ${DSH_TOOL_PREFERENCE}`
-    : WORKSPACE_MCP_SYSTEM_PROMPT_APPENDIX;
 
   return {
     cwd: params.cwd,
@@ -190,7 +178,6 @@ export function buildOarSessionOptions(params: {
     ...(!codexWorkspace && !refused.disallowedTools && mcpServers
       ? { disallowedTools: [...CONFLICTING_BUILTIN_TOOLS] }
       : {}),
-    ...(!refused.appendSystemPrompt && mcpServers ? { appendSystemPrompt } : {}),
     ...(!refused.approvals ? { approvals: "host" as const } : {}),
     ...(params.enableUserQuestions && !refused.userQuestions
       ? { userQuestions: "host" as const }

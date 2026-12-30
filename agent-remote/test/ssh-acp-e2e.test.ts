@@ -852,7 +852,8 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
       const read = callHttpMcpTool(workspace, "Read", { path: "file.txt" });
       if (mode === "empty") await expect(read).rejects.toThrow("unknown tool: Read");
       else expect((await read).text).toContain("client file");
-      expect(sessions[0]?.appendSystemPrompt).toContain("Prefer a DSH tool");
+      expect(sessions[0]?.appendSystemPrompt).toBeUndefined();
+      expect(sessions[0]?.systemPrompt).toBeUndefined();
       const first = endpoint(0);
       const approval = {
         serverName: first.name, mode: "form",
