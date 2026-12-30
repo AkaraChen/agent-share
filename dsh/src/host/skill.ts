@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   buildDirectShareUri,
   buildP2pShareUri,
+  containsShareCode,
   parseAgentRemoteShareUri,
 } from "../shared/share-uri.ts";
 import {
@@ -280,6 +281,9 @@ export function createAgentRemoteManageTool(
     async execute(rawInput: ManageInput): Promise<ManageOutput> {
       try {
         const input = ManageParamsSchema.parse(rawInput);
+        if (Object.values(input).some(containsShareCode)) {
+          return { text: "Enter Agent Share codes only in the connection settings.", isError: true };
+        }
         switch (input.action) {
           case "status": {
             const snap = await rpc.getState();
@@ -304,7 +308,7 @@ export function createAgentRemoteManageTool(
             const username = input.username?.trim() || "admin";
             if (input.transport === "dsh-remote-p2p") {
               const deviceId = snap.dshRemoteHost.deviceId;
-              if (!deviceId || (input.deviceId && input.deviceId !== deviceId)) {
+              if (!snap.dshRemoteHost.gatewayReady || !deviceId || (input.deviceId && input.deviceId !== deviceId)) {
                 return {
                   text: "Select the local Remote Host ID and enable PluginStream before sharing.",
                   isError: true,

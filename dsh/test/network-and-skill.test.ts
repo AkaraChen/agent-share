@@ -442,6 +442,11 @@ describe("installAcpAdapter RPC, built-in /agent-remote skill, and agent_remote_
       const statusRes = await manageTool.execute({ action: "status" });
       expect(statusRes.text).not.toContain("initialAdminPassword");
 
+      const code = "agent-share:v1:demo";
+      const invalid = await manageTool.execute({ action: "share_uri", host: code });
+      expect(invalid.isError).toBe(true);
+      expect(JSON.stringify(invalid)).not.toContain(code);
+
       const shareRes = await manageTool.execute({
         action: "share_uri",
         host: "100.88.1.2",

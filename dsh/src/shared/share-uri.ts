@@ -1,4 +1,36 @@
+import { z } from "zod";
 import type { RemoteTransportMode } from "./types.ts";
+
+export const INVITE_PREFIX = "agent-share:v1:";
+
+// Recognize even malformed or embedded codes before treating input as card
+// metadata. In particular, never derive a server name or slug from a code.
+export function containsShareCode(value: unknown): boolean {
+  return typeof value === "string" && /agent-share(?::|%3a)/i.test(value);
+}
+
+export const ShareEnvelope = z.strictObject({
+  code: z.string().min(1).max(1024),
+  target: z.string().min(1).max(256),
+  fingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
+  token: z.string().regex(/^[\w-]{43}$/),
+  expiresAt: z.number().int().positive(),
+});
+
+// Shared by the settings paste handler and the host. Never expose parser
+// diagnostics, which may contain the original credential.
+export function parseShareCode(text: string) {
+  if (!text.startsWith(INVITE_PREFIX) || text.length > 4096) return null;
+  const encoded = text.slice(INVITE_PREFIX.length);
+  try {
+    const bytes = atob(encoded.replace(/-/g, "+").replace(/_/g, "/"));
+    if (btoa(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") !== encoded) return null;
+    const json = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes, c => c.charCodeAt(0)));
+    return ShareEnvelope.parse(JSON.parse(json));
+  } catch {
+    return null;
+  }
+}
 
 export interface ParsedShareUri {
   transport: RemoteTransportMode;

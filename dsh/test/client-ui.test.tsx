@@ -625,7 +625,8 @@ describe("Shared member model permissions", () => {
   const all = ".ar-model-actions button:first-child";
   const clear = ".ar-model-actions button:last-child";
 
-  async function renderMembers(layout: string, initial?: string[], remoteEnabled = false) {
+  async function renderMembers(layout: string, initial?: string[], remoteEnabled = false,
+    setup?: (state: PluginStateSnapshot) => void) {
     const { AgentRemoteSettingsPage } = await import("../src/client/settings-page.tsx");
     const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
     const { createRoot } = await import("react-dom/client");
@@ -649,7 +650,7 @@ describe("Shared member model permissions", () => {
         })),
       },
       acpAdapterInstalled: true, acpAdapterRecommendedSpec: "test", syncedEntryIds: [],
-      dshRemoteHost: { installed: true, registered: true, canInvite: true }, dshRemoteClient: { available: false },
+      dshRemoteHost: { installed: true, registered: true, gatewayReady: true, canInvite: true }, dshRemoteClient: { available: false },
       networkInterfaces: [], sharedMembers: [],
     };
     if (initial) {
@@ -657,8 +658,15 @@ describe("Shared member model permissions", () => {
         id: "a", username: "alice", banned: false, disabledAgents: [], shareSecret: null, allowedModels: { pi: initial },
       });
     }
-    const api = {
+    setup?.(state);
+    const api: Partial<AgentRemoteRpcApi> = {
       async getState() { return state; },
+      async listDshRemoteDevices() { return []; },
+      async acceptAgentShareInvite() {
+        calls.push("accept");
+        return { hostDeviceId: "lab", hostName: "Lab", fingerprint: "SHA256:verified" };
+      },
+      async saveRemoteServer() { calls.push("save"); return state; },
       async listLocalAgentModels(agent: string) {
         calls.push(agent);
         return agent === "pi" ? models : agent === "codex" ? models.slice(0, 6) : [];
@@ -675,11 +683,111 @@ describe("Shared member model permissions", () => {
         state.sharedMembers[0]!.allowedModels = input.allowedModels;
         return { ...state };
       },
-    } as AgentRemoteRpcApi;
+    };
     root = createRoot(container!);
-    await act(async () => root!.render(React.createElement(AgentRemoteSettingsPage, { api, locale: "zh" })));
+    await act(async () => root!.render(React.createElement(AgentRemoteSettingsPage, { api: api as AgentRemoteRpcApi, locale: "zh" })));
     return { calls, state };
   }
+
+  const add = '[data-testid="add-shared-member-btn"]';
+  const addServer = '[data-testid="add-remote-server-btn"]';
+  const hostInput = () => find("#ar-remote-host") as HTMLInputElement;
+  const makeCode = (expiresAt = Date.now() + 60_000) => "agent-share:v1:" + Buffer.from(JSON.stringify({
+    code: "demo", target: "设备", fingerprint: "SHA256:" + "A".repeat(43), token: "t".repeat(43), expiresAt,
+  })).toString("base64url");
+  const paste = async (value: string) => {
+    const event = new domWindow!.Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { getData: () => value } });
+    await act(async () => { hostInput().dispatchEvent(event as unknown as Event); });
+    expect(event.defaultPrevented).toBe(true);
+  };
+
+  it.each(["inline", "tabs"])("routes share codes to masked confirmation before redeeming (%s)", async layout => {
+    const code = makeCode();
+    Object.defineProperty(domWindow!.navigator, "clipboard", { value: { readText: async () => code } });
+    const { calls } = await renderMembers(layout, undefined, false, state => {
+      state.dshRemoteClient = { available: true, canAcceptInvite: true };
+    });
+    for (const action of ["paste", "button", "input"]) {
+      await click(addServer);
+      if (action === "paste") await paste("  " + code + "  ");
+      if (action === "button") await click('[data-testid="remote-paste-uri-btn"]');
+      if (action === "input") await act(async () => setInputValue(hostInput(), code));
+      expect(hostInput()).toBeNull();
+      const field = find("#ar-friend-code") as HTMLInputElement;
+      expect(field.type).toBe("password");
+      expect(field.value === code).toBe(true);
+      expect(container!.textContent).not.toContain(code);
+      expect(find('[data-testid="remote-modal-save"]')).toBeNull();
+      expect(calls).toEqual([]);
+      if (action !== "input") await click('[data-testid="remote-modal-cancel"]');
+    }
+    await click('[data-testid="accept-invite"]');
+    expect(calls).toEqual(["accept"]);
+    expect((find("#ar-remote-dsh-device") as HTMLSelectElement).value).toBe("lab");
+  });
+
+  it.each(["inline", "tabs"])("blocks editing, unsupported and malformed codes without echo (%s)", async layout => {
+    const { calls } = await renderMembers(layout, undefined, false, state => {
+      state.dshRemoteClient = { available: true, canAcceptInvite: false };
+      state.settings.remoteServers.push({ id: "lab", name: "Lab", host: "old:2222", username: "alice",
+        authMode: "password", enabled: false, agents: [] });
+    });
+    await click(addServer);
+    for (const [value, message] of [[makeCode(), "ds-harness-remote"], [makeCode(1), "已过期"],
+      ["agent-share:v1:bad", "完整"], ["agent-share:v2:future", "完整"]] as const) {
+      await paste(value);
+      expect(hostInput().value).toBe("");
+      expect(find('[role="alert"]')?.textContent).toContain(message);
+      expect(container!.textContent).not.toContain(value);
+    }
+    await click('[data-testid="remote-modal-cancel"]');
+    await click('[data-testid="remote-edit-lab"]');
+    await paste(makeCode());
+    expect(hostInput().value).toBe("old:2222");
+    expect(find('[role="alert"]')?.textContent).toContain("添加连接");
+    const alias = find("#ar-remote-name") as HTMLInputElement;
+    await act(async () => setInputValue(alias, makeCode()));
+    expect(alias.value).toBe("Lab");
+    expect((find('[data-testid="remote-modal-save"]') as HTMLButtonElement).disabled).toBe(true);
+    expect(calls).toEqual([]);
+  });
+
+  it.each(["inline", "tabs"])("only offers Remote when IP is off (%s)", async layout => {
+    await renderMembers(layout, undefined, true, state => { state.settings.localServer.enabled = false; });
+    await click(add);
+    expect(find('[data-testid="member-create-invite"]')).toBeTruthy();
+    expect(find("#ar-member-transport-direct")).toBeNull();
+    expect(find("#ar-member-username")).toBeNull();
+    expect(find(save)).toBeNull();
+  });
+
+  for (const gatewayReady of [false, true]) {
+    it.each(["inline", "tabs"])(`shows why Remote cannot invite, keeps device editing, gatewayReady=${gatewayReady} (%s)`, async layout => {
+      await renderMembers(layout, ["sol"], true, state => {
+        state.settings.localServer.enabled = false;
+        state.dshRemoteHost = { installed: true, registered: true, gatewayReady, canInvite: false };
+        state.sharedMembers[0]!.isDevice = true;
+      });
+      expect(find('[data-testid="local-remote-row"] [data-state]')?.dataset.state).toBe(gatewayReady ? "done" : "error");
+      expect(find('[data-testid="remote-host-help"]')?.textContent).toContain(gatewayReady ? "已授权设备" : "升级本机");
+      expect((find(add) as HTMLButtonElement).disabled).toBe(true);
+      await click(edit);
+      expect(find(save)).toBeTruthy();
+      expect(find("#ar-member-username")).toBeNull();
+      expect(status("pi")).toContain("1");
+    });
+  }
+
+  it.each(["inline", "tabs"])("keeps IP available with an incompatible Remote gateway (%s)", async layout => {
+    await renderMembers(layout, undefined, true, state => {
+      state.dshRemoteHost = { installed: true, registered: true, gatewayReady: false, canInvite: false };
+    });
+    expect(find('[data-testid="local-ssh-row"] [data-state]')?.dataset.state).toBe("done");
+    await click(add);
+    expect(find("#ar-member-username")).toBeTruthy();
+    expect(find("#ar-member-transport-dsh-remote-p2p")).toBeNull();
+  });
 
   it.each(["inline", "tabs"])("submits and locks the Remote member tree (%s)", async layout => {
     const { calls } = await renderMembers(layout, undefined, true);
@@ -993,6 +1101,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         dshRemoteHost: {
           installed: true,
           registered: true,
+          gatewayReady: true,
           deviceId: "this-host",
           canInvite: true,
         },
@@ -1904,6 +2013,11 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(container!.querySelector('[data-testid="settings-layout"] [data-testid="settings-tabs"]')).toBeNull();
       expect(container!.querySelector("#ar-tab-sharing")?.getAttribute("aria-selected")).toBe("true");
       expect(container!.querySelector(".ar-settings-group > summary")).toBeNull();
+      await clickAction("add-shared-member-btn");
+      expect(container!.querySelector('[role="dialog"] [data-testid="member-create-invite"]')).toBeTruthy();
+      expect(container!.querySelector("#ar-member-username")).toBeNull();
+      await clickAction("member-modal-cancel");
+      await act(async () => container!.querySelector<HTMLButtonElement>('[data-testid="local-enabled-switch"] button')!.click());
       await clickAction("add-shared-member-btn");
       expect(container!.querySelector('[role="dialog"] #ar-member-transport-dsh-remote-p2p')).toBeTruthy();
       await act(async () => setInputValue(container!.querySelector<HTMLInputElement>("#ar-member-username")!, "alice"));

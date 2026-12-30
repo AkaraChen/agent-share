@@ -65,7 +65,7 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
    <p><img src="assets/guide/zh-05-remote-enable.png" alt="打开 DS Harness Remote，点击插件设置并授权 sshDevice 流" width="500"></p>
 
-3. 进入 **共享成员 → 添加成员 → DS Harness Remote**，选择可用的 Agent，展开各行限定模型，再点击 **生成邀请码**。私发完整分享码。最先持码领取的已配对设备获得权限，分享码无法证明持有者是指定账号。
+3. 进入 **共享成员 → 添加成员**。若同时开启了 IP 直连，选择 **DS Harness Remote**。选择可用的 Agent，展开各行限定模型，再点击 **生成邀请码**。私发完整分享码。最先持码领取的已配对设备获得权限，分享码无法证明持有者是指定账号。
 
    <p><img src="assets/guide/zh-06-remote-invite.png" alt="选择 DS Harness Remote 并生成一次性邀请码" width="680"></p>
 
@@ -79,7 +79,7 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
       <p><img src="assets/guide/zh-07-borrow-direct.png" alt="点击添加连接，选择 IP 直连并粘贴 agent-remote:// 连接串后保存" width="500"></p>
 
-   - 收到的是邀请码：选择 **DS Harness Remote → 使用邀请码**，粘贴完整分享码，点击 **接受邀请**。等界面确认已领取成员权限，核对所选设备后保存。
+   - 收到分享码时，可直接粘贴到新增连接的地址栏，或选择 **DS Harness Remote → 使用邀请码**。看到遮蔽的分享码后，点击 **接受邀请** 才会兑换。等界面确认已领取成员权限，核对所选设备后保存。
 
       <p><img src="assets/guide/zh-08-borrow-remote.png" alt="粘贴并接受一次性邀请码，再在共享给我的设备中选中朋友设备并保存" width="570"></p>
 

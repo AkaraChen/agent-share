@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { z } from "zod";
+import { INVITE_PREFIX, parseShareCode, ShareEnvelope } from "../shared/share-uri.ts";
 import type { DshPluginContext, InvitePermissions } from "../shared/types.ts";
 import type { LocalMembersManager } from "./local-members.ts";
 import { execBinaryJson, requireExternalAuth } from "./local-server.ts";
@@ -7,27 +7,6 @@ import {
   acceptAgentShareInvite, createAgentShareInvite,
   type AgentShareStreamHost, type DshRemoteP2pBridgeManager,
 } from "./plugin-stream.ts";
-
-const prefix = "agent-share:v1:";
-const envelope = z.strictObject({
-  code: z.string().min(1).max(1024),
-  target: z.string().min(1).max(256),
-  fingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
-  token: z.string().regex(/^[\w-]{43}$/),
-  expiresAt: z.number().int().positive(),
-});
-
-function decode(text: string) {
-  try {
-    if (!text.startsWith(prefix) || text.length > 4096) throw new Error();
-    const data = Buffer.from(text.slice(prefix.length), "base64url");
-    if (prefix + data.toString("base64url") !== text) throw new Error();
-    return envelope.parse(JSON.parse(data.toString()));
-  } catch {
-    // Never propagate parser diagnostics (which can include input values).
-    throw new Error("INVITE_FORMAT");
-  }
-}
 
 export class ShareInvites {
   // Only retry a network redemption we observed for this exact envelope.
@@ -48,7 +27,7 @@ export class ShareInvites {
     const status = this.host.status();
     const target = status.deviceId;
     const fingerprint = this.gatewayFingerprint();
-    if (!status.registered || !target || !fingerprint) throw new Error("INVITE_UPGRADE");
+    if (!status.canInvite || !target || !fingerprint) throw new Error("INVITE_UPGRADE");
     const remote = await createAgentShareInvite(this.ctx).catch(() => { throw new Error("INVITE_CREATE"); });
     if (!remote.code || remote.code.length > 1024 || !Number.isSafeInteger(remote.expiresAt) ||
         remote.expiresAt <= Date.now()) throw new Error("INVITE_EXPIRED");
@@ -58,8 +37,8 @@ export class ShareInvites {
     const grant = await this.members.issueGrant(input, remote.expiresAt);
     try {
       const { token, expiresAt } = grant;
-      const data = envelope.parse({ target, fingerprint, code: remote.code, token, expiresAt });
-      const code = prefix + Buffer.from(JSON.stringify(data)).toString("base64url");
+      const data = ShareEnvelope.parse({ target, fingerprint, code: remote.code, token, expiresAt });
+      const code = INVITE_PREFIX + Buffer.from(JSON.stringify(data)).toString("base64url");
       if (code.length > 4096 || expiresAt <= Date.now() || grant.fingerprint !== fingerprint ||
           this.gatewayFingerprint() !== fingerprint || this.host.status().deviceId !== target) throw new Error();
       return { code, expiresAt };
@@ -73,7 +52,9 @@ export class ShareInvites {
 
   async accept(raw: string) {
     const text = raw.trim();
-    const { code, target, token, fingerprint, expiresAt } = decode(text);
+    const invite = parseShareCode(text);
+    if (!invite) throw new Error("INVITE_FORMAT");
+    const { code, target, token, fingerprint, expiresAt } = invite;
     const key = createHash("sha256").update(text).digest("hex");
     for (const [id, pair] of this.paired) if (pair.expiresAt <= Date.now()) this.paired.delete(id);
     if (expiresAt <= Date.now()) throw new Error("INVITE_EXPIRED");

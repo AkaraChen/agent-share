@@ -23,6 +23,7 @@ export const NetworkInterfaceOptionSchema = z.strictObject({
 export const DshRemoteHostStatusSchema = z.strictObject({
   installed: z.boolean(),
   registered: z.boolean(),
+  gatewayReady: z.boolean().optional(),
   canInvite: z.boolean().optional(),
   deviceId: z.string().optional(),
 });

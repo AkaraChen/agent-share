@@ -163,6 +163,7 @@ export class AgentShareStreamHost {
     this.refresh();
     const status = this.unregister && this.host?.hostStatus?.();
     const deviceId = status?.deviceId;
+    const gatewayReady = !!this.gateway();
     if (this.devices && status?.connectedClients?.length && members.length) {
       const known = new Set(members.filter(m => m.isDevice).map(m => this.devices!.subject(m.id)));
       for (const client of status.connectedClients) {
@@ -174,7 +175,8 @@ export class AgentShareStreamHost {
     return {
       installed: !!this.host,
       registered: !!this.unregister,
-      ...(typeof this.host?.createAgentShareInvite === "function" && this.gateway() && deviceId ? { canInvite: true } : {}),
+      gatewayReady,
+      canInvite: !!deviceId && gatewayReady && typeof this.host?.createAgentShareInvite === "function",
       ...(deviceId ? { deviceId } : {}),
     };
   }

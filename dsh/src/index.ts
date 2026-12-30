@@ -1,4 +1,5 @@
 import { ShareInvites } from "./host/share-invites.ts";
+import { containsShareCode } from "./shared/share-uri.ts";
 import { MemberDevices } from "./host/member-devices.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -282,7 +283,11 @@ function readPluginSettingsFile(
       ? DEFAULT_RELEASE_BASE_URL
       : (merged.releaseBaseUrl ?? DEFAULT_RELEASE_BASE_URL),
     localServer,
-    remoteServers: (merged.remoteServers ?? []).map(sanitizeCardForStorage),
+    // Older builds could save an invitation as a host. Never auto-start,
+    // materialize a client file or publish ACP entries for such a card.
+    remoteServers: (merged.remoteServers ?? [])
+      .filter(card => !Object.values(card).some(containsShareCode))
+      .map(sanitizeCardForStorage),
   };
 }
 
@@ -389,10 +394,12 @@ export async function createAgentRemotePlugin(
   });
 
   const memberDevices = new MemberDevices(path.join(path.dirname(settingsFilePath), "member-devices.json"), localMembersManager.subjects);
-  const streamHost = new AgentShareStreamHost(ctx, () =>
-    localServerManager.getConfig().remoteEnabled && localServerManager.getState().status === "running"
+  const streamHost = new AgentShareStreamHost(ctx, () => {
+    const state = localServerManager.getState();
+    return localServerManager.getConfig().remoteEnabled && state.status === "running" && state.sshFingerprint
       ? localServerManager.deviceGateway
-      : null, memberDevices);
+      : null;
+  }, memberDevices);
 
   const acpSync = new AcpAdapterSynchronizer(ctx);
   const p2pBridgeManager = new DshRemoteP2pBridgeManager(ctx);
@@ -690,6 +697,9 @@ export async function createAgentRemotePlugin(
       return localMembersManager.listAgentModels(agentId);
     },
     async createSharedMember(input: CreateSharedMemberInput) {
+      if (!localServerManager.getConfig().enabled || !localServerManager.getState().sshAddress) {
+        throw new Error("Enable direct IP sharing before adding a password member.");
+      }
       await localMembersManager.createMember(input);
       return getSnapshot();
     },

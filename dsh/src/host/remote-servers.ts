@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { containsShareCode } from "../shared/share-uri.ts";
 import {
   type DshCredentialsService,
   type FingerprintMismatchInfo,
@@ -366,6 +367,9 @@ export class RemoteServersManager {
   }
 
   async saveCard(input: RemoteServerInput): Promise<RemoteServerCard> {
+    if (Object.values(input).some(containsShareCode)) {
+      throw new Error("Use Agent Share codes only when adding a Remote connection.");
+    }
     const existingIdx = input.id ? this.cards.findIndex((c) => c.id === input.id) : -1;
     const existing = existingIdx >= 0 ? this.cards[existingIdx]! : undefined;
     const id = existing

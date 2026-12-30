@@ -96,7 +96,9 @@ it("runs concurrent full-duplex streams and closes sockets on revoke, disconnect
     return { local, peer };
   };
   try {
-    expect(host.status()).toEqual({ installed: true, registered: true, deviceId: "B" });
+    expect(host.status()).toEqual({
+      installed: true, registered: true, gatewayReady: true, canInvite: false, deviceId: "B",
+    });
     const pairs = [await open(), await open()];
     await Promise.all(pairs.map(async ({ local, peer }) => {
       const a = randomBytes(1024 * 1024 + 3);

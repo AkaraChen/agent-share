@@ -578,6 +578,96 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
   }, 90_000);
 });
 
+it("rejects share codes at the save RPC before credentials, card IDs, settings or probes change", async () => {
+  const dshHome = createTempDir("share-save-");
+  const writes: string[] = [];
+  const plugin = await createAgentRemotePlugin({
+    credentials: {
+      async set(key) { writes.push(key); },
+      async unset(key) { writes.push(key); },
+    },
+  }, { dshHome, autoStart: false, dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [] });
+  const ip = { id: "lab", name: "Lab", host: "127.0.0.1:2222", username: "alice", enabled: false };
+  const code = "agent-share:v1:demo";
+  try {
+    const { rpc, settingsFilePath, remoteServersManager } = plugin;
+    await rpc.saveRemoteServer(ip);
+    const before = fs.readFileSync(settingsFilePath, "utf8");
+    const config = remoteServersManager.getCardClientConfigPath(ip.id);
+    const client = fs.readFileSync(config, "utf8");
+    const saved = remoteServersManager.listCards();
+    for (const patch of [
+      { host: code }, { host: code, id: undefined, name: "" }, { id: code }, { name: "alias " + code },
+      { username: code }, { identityPath: code }, { password: code }, { fingerprint: code },
+      { dshRemoteDeviceId: code }, { host: "agent-share:v2:unknown" },
+    ]) {
+      await expect(rpc.saveRemoteServer({ ...ip, enabled: true, password: "ignored", ...patch }))
+        .rejects.toThrow(/^Use Agent Share codes only when adding a Remote connection\.$/);
+    }
+    expect(writes).toEqual([]);
+    expect(fs.readFileSync(settingsFilePath, "utf8")).toBe(before);
+    expect(fs.readFileSync(config, "utf8")).toBe(client);
+    expect(remoteServersManager.listCards()).toEqual(saved);
+    const snapshot = await rpc.getState();
+    expect(snapshot.settings.remoteServers).toEqual(saved);
+    expect(snapshot.binary.state).toBe("idle");
+    expect(JSON.stringify(snapshot)).not.toContain(code);
+  } finally { await plugin.dispose(); }
+});
+
+it("skips contaminated legacy cards before startup can probe or expose them", async () => {
+  const dshHome = createTempDir("share-old-card-");
+  const code = "agent-share:v1:demo";
+  const card = { id: "lab", name: "Lab", host: "127.0.0.1:2222", username: "alice",
+    authMode: "password" as const, enabled: false, agents: [] };
+  const plugin = await createAgentRemotePlugin({}, {
+    dshHome, autoStart: false, dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [],
+    initialConfig: {
+      binaryPath: path.join(dshHome, "must-not-run"),
+      remoteServers: [card, { ...card, id: "bad", enabled: true, host: code }],
+    },
+  });
+  try {
+    const snapshot = await plugin.init();
+    expect(snapshot.binary.state).toBe("idle");
+    expect(snapshot.settings.remoteServers).toEqual([card]);
+    expect(fs.existsSync(plugin.remoteServersManager.getCardClientConfigPath("bad"))).toBe(false);
+    expect(JSON.stringify(await plugin.rpc.getState())).not.toContain(code);
+  } finally { await plugin.dispose(); }
+});
+
+it("detects a same-version gateway missing its external listener and keeps IP usable", async () => {
+  const dshHome = createTempDir("share-old-gateway-");
+  const remote = mockRemote("owner");
+  const runtime = process.env.TEST_AGENT_REMOTE_BIN || createAgentRemoteCliShim(dshHome);
+  // Simulate pre-grant 0.2.3. Keep the actual version, SSH and admin endpoints
+  // but no private listener and no live direct-SSH toggle.
+  const binaryPath = path.join(dshHome, "old-gateway");
+  fs.writeFileSync(binaryPath, `#!/bin/sh\nunset AGENT_REMOTE_EXTERNAL_KEY\nexec "${runtime}" "$@"\n`, { mode: 0o700 });
+  let created = 0;
+  const host = { ...remote.host, async createAgentShareInvite() { created++; } };
+  const plugin = await createAgentRemotePlugin({
+    get: name => name === "dsHarnessRemote" ? host : undefined,
+  }, { dshHome, initialConfig: { binaryPath }, autoStart: false, dshRuntimeVersion: null });
+  try {
+    const { rpc } = plugin;
+    const baseIp = "127.0.0.1";
+    const { sshPort, webPort } = await rpc.suggestLocalPorts({ baseIp });
+    const state = await rpc.updateLocalServer({ baseIp, sshPort, webPort, remoteEnabled: true, enabled: false });
+    expect(state.dshRemoteHost).toMatchObject({ registered: true, gatewayReady: false, canInvite: false });
+    await expect(rpc.createAgentShareInvite({ allowedAgents: ["pi"], allowedModels: {} }))
+      .rejects.toThrow("INVITE_UPGRADE");
+    expect(created).toBe(0);
+    await expect(rpc.createSharedMember({ username: "alice" })).rejects.toThrow("Enable direct IP");
+    const both = await rpc.updateLocalServer({ enabled: true });
+    expect(both.dshRemoteHost.gatewayReady).toBe(false);
+    expect(both.localServer.sshAddress).toBe(`${baseIp}:${sshPort}`);
+    expect(await isPortAvailableOnIp(sshPort, baseIp)).toBe(false);
+    const direct = await rpc.updateLocalServer({ remoteEnabled: false });
+    expect(direct.localServer.pid).toBe(both.localServer.pid);
+  } finally { await plugin.dispose(); }
+}, 60_000);
+
 it("switches SSH and Remote independently without restarting live streams", async () => {
   const home = createTempDir("dsh-independent-sharing-");
   const remote = mockRemote("local-host");
@@ -597,6 +687,8 @@ it("switches SSH and Remote independently without restarting live streams", asyn
     const open = () => remote.client.openPluginStream(ctx, "local-host", "dsh-agent-share",
       "dsh-agent-share/sshDevice", new AbortController().signal);
     const onlyRemote = await rpc.updateLocalServer({ baseIp, sshPort, webPort, remoteEnabled: true });
+    expect(onlyRemote.dshRemoteHost).toMatchObject({ registered: true, gatewayReady: true, canInvite: false });
+    await expect(rpc.createSharedMember({ username: "alice" })).rejects.toThrow("Enable direct IP");
     expect(onlyRemote.localServer.sshAddress).toBeNull();
     expect(await isPortAvailableOnIp(sshPort, baseIp)).toBe(true);
     const stream = await open();
@@ -721,6 +813,11 @@ it("binds two differently scoped invitations in reverse order, handles partial f
     expect((await a.probeRemoteServer("host")).settings.remoteServers[0]?.agents)
       .toMatchObject([{ id: "pi", allowedModels: ["edited"] }]);
     const extra = await issue("codex", "another");
+    // Losing the invitation API does not revoke paired, authorized devices.
+    Reflect.deleteProperty(host, "createAgentShareInvite");
+    expect((await owner.getState()).dshRemoteHost).toMatchObject({ gatewayReady: true, canInvite: false });
+    expect((await a.probeRemoteServer("host")).settings.remoteServers[0]?.agents)
+      .toMatchObject([{ id: "pi", allowedModels: ["edited"] }]);
     await expect(a.acceptAgentShareInvite(extra.code)).rejects.toThrow("INVITE_DENIED");
     await owner.updateSharedMember({ userId: member.id, enabled: false });
     await expect(a.acceptAgentShareInvite(extra.code)).rejects.toThrow("INVITE_DENIED");

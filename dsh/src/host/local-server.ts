@@ -296,7 +296,10 @@ export class LocalServerManager {
     });
 
     const baseIpChanged = prev.baseIp !== next.baseIp;
+    // Older builds lack both the external listener and its live SSH toggle.
+    // Restart those builds on an IP change so IP still works independently.
     const serverParamsChanged =
+      (!this.deviceGateway && prev.enabled !== next.enabled) ||
       baseIpChanged ||
       prev.sshPort !== next.sshPort ||
       prev.webPort !== next.webPort;

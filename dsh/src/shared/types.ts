@@ -19,6 +19,7 @@ export interface NetworkInterfaceOption {
 export interface DshRemoteHostStatus {
   installed: boolean;
   registered: boolean;
+  gatewayReady?: boolean;
   canInvite?: boolean;
   deviceId?: string;
 }

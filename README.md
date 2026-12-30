@@ -65,7 +65,7 @@ First, agree with your friend on how to connect:
 
    <p><img src="assets/guide/en-05-remote-enable.png" alt="Turn on DS Harness Remote, open Plugin settings, and allow the sshDevice stream" width="500"></p>
 
-3. Go to **Shared Members → Add Member → DS Harness Remote**, select the allowed Agents, expand each row to limit models, then click **Generate invitation code**. Send the full code privately. The first paired device to claim it gets these permissions. Possession does not identify a particular account.
+3. Go to **Shared Members → Add Member**. If Direct IP is also on, select **DS Harness Remote**. Select the allowed Agents, expand each row to limit models, then click **Generate invitation code**. Send the full code privately. The first paired device to claim it gets these permissions. Possession does not identify a particular account.
 
    <p><img src="assets/guide/en-06-remote-invite.png" alt="Choose DS Harness Remote and generate a one-time invitation code" width="680"></p>
 
@@ -79,7 +79,7 @@ Disable or delete a member to revoke Agent access. Delete a pending member to ca
 
       <p><img src="assets/guide/en-07-borrow-direct.png" alt="Click Add Connection, choose Direct IP, paste the agent-remote:// link, and save" width="500"></p>
 
-   - An invitation code: choose **DS Harness Remote → Use invitation code**, paste the full Agent Share code and click **Accept invite**. Wait for member access to be confirmed, check the selected device and save.
+   - Paste the full Agent Share code in the address field or under **DS Harness Remote → Use invitation code**. The code appears in a masked field. Click **Accept invite** to redeem it. Wait for member access to be confirmed, check the selected device and save.
 
       <p><img src="assets/guide/en-08-borrow-remote.png" alt="Paste and accept the invitation code, then select your friend's device under Shared with me and save" width="570"></p>
 
