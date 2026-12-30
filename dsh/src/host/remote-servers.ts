@@ -137,6 +137,9 @@ export function sanitizeCardForStorage(card: RemoteServerCard): RemoteServerCard
       via: a.via,
       version: a.version,
       agentPlacement: [...a.agentPlacement],
+      ...(Array.isArray(a.allowedModels)
+        ? { allowedModels: [...a.allowedModels] }
+        : {}),
     })),
     ...(card.lastProbedAt ? { lastProbedAt: card.lastProbedAt } : {}),
     ...(card.lastError !== undefined ? { lastError: card.lastError } : {}),
@@ -231,8 +234,8 @@ function writePrivateClientConfigFile(
   fs.renameSync(tmpPath, configPath);
 }
 
-const DEFAULT_BACKGROUND_REFRESH_INTERVAL_MS = 45_000;
-const MIN_FORCED_REFRESH_INTERVAL_MS = 10_000;
+const DEFAULT_BACKGROUND_REFRESH_INTERVAL_MS = 5_000;
+const MIN_FORCED_REFRESH_INTERVAL_MS = 2_000;
 
 function serializeCardProbeSignature(card: RemoteServerCard): string {
   return JSON.stringify({
@@ -240,6 +243,9 @@ function serializeCardProbeSignature(card: RemoteServerCard): string {
       id: a.id,
       version: a.version ?? null,
       agentPlacement: a.agentPlacement ?? [],
+      allowedModels: Array.isArray(a.allowedModels)
+        ? [...a.allowedModels].sort()
+        : null,
     })),
     fingerprint: card.fingerprint ?? null,
     fingerprintMismatch: card.fingerprintMismatch ?? null,

@@ -973,7 +973,7 @@ export async function serveAcpOverChannel(
     return models;
   }
 
-  function refreshMemberConfig(managed: ActiveManagedSession) {
+  function refreshMemberConfig(managed: ActiveManagedSession, client?: AgentContext) {
     const built = buildSessionConfigOptions({
       usableModels: memberModels(managed.catalog, managed.catalogStatus),
       preferredModel: managed.selectedModel,
@@ -988,6 +988,20 @@ export async function serveAcpOverChannel(
         model: built.selectedModel ?? null,
         effort: built.selectedEffort ?? null,
       });
+      if (client && built.configOptions && !managed.disposed) {
+        const nextConfigOptions = built.configOptions;
+        managed.pendingUpdates = managed.pendingUpdates
+          .then(() =>
+            client.notify("session/update", {
+              sessionId: managed.sessionId,
+              update: {
+                sessionUpdate: "config_option_update",
+                configOptions: nextConfigOptions,
+              },
+            }),
+          )
+          .catch(() => {});
+      }
     }
     return built;
   }
@@ -2038,7 +2052,7 @@ export async function serveAcpOverChannel(
       }
 
       if (managed.activeTurnAbort) throw RequestError.invalidParams("Session already has an active turn.");
-      refreshMemberConfig(managed);
+      refreshMemberConfig(managed, client);
       const { text: promptText, images: rawPromptImages } = extractPromptBlocks(
         params.prompt,
         {
@@ -2088,7 +2102,7 @@ export async function serveAcpOverChannel(
         managed.latestTurnTokens = null;
         const liveOarSession = await ensureLiveOarSession(managed, client);
         // A slow runtime open may overlap an admin revocation.
-        refreshMemberConfig(managed);
+        refreshMemberConfig(managed, client);
         if (managed.oarDirty) throw RequestError.invalidParams("Model access changed. Retry the prompt.");
         const promptInput = history
           ? withForkHistory(history, promptText || historyText)

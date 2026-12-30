@@ -147,6 +147,7 @@ export interface ProbedAgentInfo {
   via: "executable" | "bundled" | null;
   version: string | null;
   agentPlacement: AgentPlacement[];
+  allowedModels?: string[];
 }
 
 export interface SandboxCapabilitiesSummary {

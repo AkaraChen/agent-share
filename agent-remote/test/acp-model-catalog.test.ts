@@ -742,8 +742,13 @@ describe("ACP gateway configOptions & session/set_config_option E2E", () => {
       await prompt();
       expect(recordedOpens.at(-1)?.options.model).toBe("claude-opus");
       allow(["gemini-neon"]);
+      conn.updates.length = 0;
       await prompt();
       expect(recordedOpens.at(-1)?.options.model).toBe("gemini-neon");
+      const configUpdate = conn.updates
+        .map((u) => u.update as { sessionUpdate?: string; configOptions?: unknown[] })
+        .find((u) => u?.sessionUpdate === "config_option_update");
+      expect(configUpdate?.configOptions?.[0]).toMatchObject(only("gemini-neon"));
       await expectInvalidParams(() => select("claude-opus"));
       allow(["removed"]);
       await expectInvalidParams(() => prompt());
