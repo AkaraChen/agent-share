@@ -64,6 +64,7 @@
     "test": "bun test"
   },
   "devDependencies": {
+    "@agentclientprotocol/sdk": "^2.15.0",
     "@types/bun": "^1.5.0",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",

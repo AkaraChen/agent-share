@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import * as readline from "node:readline";
+import { Readable, Writable } from "node:stream";
+import {
+  client as createAcpClient, ndJsonStream, PROTOCOL_VERSION,
+  type ClientConnection, type RequestPermissionOutcome, type PromptRequest, type PromptResponse,
+} from "@agentclientprotocol/sdk";
 import {
   ACP_ADAPTER_NAMESPACE,
   ACP_ADAPTER_PACKAGE,
@@ -28,10 +32,8 @@ import {
   type SubagentRunResult,
   type SubagentStartRequest,
 } from "../shared/types.ts";
-import {
-  formatRemoteHostAddress,
-  sanitizeIdSlug,
-} from "./remote-servers.ts";
+import { sanitizeIdSlug } from "./remote-servers.ts";
+import { transportFor } from "./remote-transport.ts";
 
 export interface BuildManagedEntriesInput {
   binaryPath: string | null;
@@ -133,9 +135,8 @@ export function buildManagedAcpEntries(
   // 2. Remote server entries: ar-<serverId>-<agentId>
   for (const card of remoteCards) {
     if (!card.enabled || card.fingerprintMismatch) continue;
-    const resolvedHost = resolveCardHost?.(card);
-    if (card.transport === "dsh-remote-p2p" && !resolvedHost) continue;
-    const hostAddr = resolvedHost ?? formatRemoteHostAddress(card.host, card.port);
+    const hostAddr = resolveCardHost ? resolveCardHost(card) : transportFor(card).address(card);
+    if (!hostAddr) continue;
     const clientConfigPath = getCardClientConfigPath(card.id);
     for (const agent of card.agents) {
       const entryId = formatAcpEntryId(card.id, agent.id);
@@ -303,15 +304,6 @@ function mergeManagedAgents(
   return nextAgents;
 }
 
-interface JsonRpcMessage {
-  jsonrpc: "2.0";
-  id?: number | string;
-  method?: string;
-  params?: Record<string, unknown>;
-  result?: Record<string, unknown>;
-  error?: { code: number; message: string };
-}
-
 function extractPromptTextBlocks(
   prompt: SubagentStartRequest["prompt"],
 ): Array<{ type: "text"; text: string }> {
@@ -427,8 +419,8 @@ export async function requestSubagentApproval(
   parent: SubagentStartRequest["parent"],
   params: Record<string, unknown> | undefined,
   signal: AbortSignal,
-) {
-  const cancel = { outcome: "cancelled" };
+): Promise<RequestPermissionOutcome> {
+  const cancel = { outcome: "cancelled" } as const;
   const call = params?.toolCall as { name?: string; title?: string; rawInput?: unknown } | undefined;
   if (!parent || signal.aborted || !call || !Array.isArray(params?.options)) return cancel;
   const once = params.options.filter(o => o?.kind === "allow_once");
@@ -497,173 +489,67 @@ function createAcpSubagentProvider(
         : spawnFallbackSubprocess(argv, cwd, spawnEnv);
 
       let disposed = false;
-      let aborted = Boolean(request.signal?.aborted);
-      let nextId = 1;
-      const chunks: string[] = [];
-      const stderrChunks: string[] = [];
-      const pending = new Map<
-        number,
-        { resolve: (res: Record<string, unknown>) => void; reject: (err: Error) => void }
-      >();
-
-      const approvalLifetime = new AbortController();
+      let connection: ClientConnection | undefined;
       let activeSessionId: string | undefined;
-      const killChild = async (): Promise<void> => {
+      const chunks: string[] = [];
+      let stderr = "";
+      handle.stderr?.on("data", chunk => { stderr = (stderr + chunk.toString()).slice(-4096); });
+
+      const stop = () => {
         if (disposed) return;
         disposed = true;
-        approvalLifetime.abort();
-        try {
-          handle.stdin?.end();
-        } catch {
-          // Ignore
-        }
-        try {
-          handle.terminate();
-        } catch {
-          // Ignore
-        }
+        connection?.close();
+        try { handle.terminate(); } catch { /* Already exited. */ }
       };
-
-      const onAbort = () => {
-        aborted = true;
-        void killChild();
-        for (const [, waiter] of pending) {
-          waiter.reject(new Error("Subagent run aborted"));
-        }
-        pending.clear();
-      };
-
-      if (request.signal) {
-        if (request.signal.aborted) {
-          onAbort();
-        } else {
-          request.signal.addEventListener("abort", onAbort, { once: true });
-        }
-      }
-
-      const sendRaw = (msg: JsonRpcMessage) => {
-        handle.stdin?.write(`${JSON.stringify(msg)}\n`);
-      };
-
-      if (handle.stdout) {
-        const rl = readline.createInterface({
-          input: handle.stdout,
-          crlfDelay: Infinity,
-        });
-        rl.on("line", (line) => {
-          const trimmed = line.trim();
-          if (!trimmed) return;
-          let msg: JsonRpcMessage;
-          try {
-            msg = JSON.parse(trimmed) as JsonRpcMessage;
-          } catch {
-            return;
-          }
-
-          if (msg.method && msg.id !== undefined) {
-            if (msg.method === "session/request_permission") {
-              const params = activeSessionId && msg.params?.sessionId === activeSessionId
-                ? msg.params : undefined;
-              void requestSubagentApproval(ctx, request.parent, params, approvalLifetime.signal)
-                .then(outcome => {
-                  if (!disposed) sendRaw({ jsonrpc: "2.0", id: msg.id, result: { outcome } });
-                });
-            }
-            return;
-          }
-
-          if (msg.method === "session/update" && msg.params) {
-            const update = msg.params.update as
-              | { sessionUpdate?: string; content?: { type?: string; text?: string } }
-              | undefined;
-            if (
-              update?.sessionUpdate === "agent_message_chunk" &&
-              update.content?.type === "text" &&
-              typeof update.content.text === "string"
-            ) {
-              chunks.push(update.content.text);
-            }
-            return;
-          }
-
-          if (typeof msg.id === "number") {
-            const waiter = pending.get(msg.id);
-            if (waiter) {
-              pending.delete(msg.id);
-              if (msg.error) {
-                waiter.reject(new Error(`ACP error ${msg.error.code}: ${msg.error.message}`));
-              } else {
-                waiter.resolve(msg.result ?? {});
-              }
-            }
-          }
-        });
-      }
-
-      handle.stderr?.on("data", (chunk: Buffer | string) => {
-        stderrChunks.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
-      });
-
-      void handle.done.catch((err: unknown) => {
-        const error = err instanceof Error ? err : new Error(String(err));
-        for (const [, waiter] of pending) {
-          waiter.reject(error);
-        }
-        pending.clear();
-      });
-
-      const rpcRequest = (
-        method: string,
-        params: Record<string, unknown>,
-      ): Promise<Record<string, unknown>> => {
-        if (aborted) {
-          return Promise.reject(new Error("Subagent run aborted"));
-        }
-        const id = nextId++;
-        return new Promise((resolve, reject) => {
-          pending.set(id, { resolve, reject });
-          sendRaw({ jsonrpc: "2.0", id, method, params });
-        });
-      };
+      const dispose = async () => { stop(); };
 
       const result: Promise<SubagentRunResult> = (async () => {
         try {
-          await rpcRequest("initialize", {
-            protocolVersion: 1,
+          // The SDK owns framing, correlation and pending request rejection.
+          // DSH owns the child process and the parent turn's approval UI.
+          void handle.done.catch(error => connection?.close(error));
+          if (!handle.stdin || !handle.stdout) throw new Error("Missing ACP stdio pipes");
+          connection = createAcpClient({ name: "dsh-agent-share" })
+            .onNotification("session/update", ({ params: { sessionId, update } }) => {
+              if (sessionId === activeSessionId && update.sessionUpdate === "agent_message_chunk" &&
+                  update.content.type === "text") chunks.push(update.content.text);
+            })
+            .onRequest("session/request_permission", async ({ params, signal }) => ({
+              outcome: await requestSubagentApproval(ctx, request.parent,
+                activeSessionId && params.sessionId === activeSessionId ? params : undefined, signal),
+            }))
+            .connect(ndJsonStream(
+              Writable.toWeb(handle.stdin as Writable) as WritableStream<Uint8Array>,
+              Readable.toWeb(handle.stdout as Readable) as unknown as ReadableStream<Uint8Array>,
+            ));
+          request.signal?.throwIfAborted();
+          request.signal?.addEventListener("abort", stop, { once: true });
+          const { agent } = connection;
+          await agent.request("initialize", {
+            protocolVersion: PROTOCOL_VERSION,
             clientInfo: { name: "dsh-agent-share", version: "0.2.3" },
             clientCapabilities: {},
           });
-          const newSessionRes = await rpcRequest("session/new", {
-            cwd,
-            mcpServers: [],
-          });
-          const sessionId = String(newSessionRes.sessionId ?? "");
+          const { sessionId } = await agent.request("session/new", { cwd, mcpServers: [] });
           activeSessionId = sessionId;
-          const promptRes = await rpcRequest("session/prompt", {
+          const promptRes = await agent.request<PromptResponse, PromptRequest>("session/prompt", {
             sessionId,
             prompt: extractPromptTextBlocks(request.prompt),
           });
-
-          const rawStop = String(promptRes.stopReason ?? "end_turn");
-          const stopReason: SubagentRunResult["stopReason"] =
-            aborted || rawStop === "cancelled"
-              ? "aborted"
-              : rawStop === "end_turn"
-                ? "completed"
-                : "error";
-
+          const stopReason = disposed || promptRes.stopReason === "cancelled" ? "aborted"
+            : promptRes.stopReason === "end_turn" ? "completed" : "error";
           return {
             stopReason,
             output: toOutputBlocks(chunks.join("")),
           };
         } catch (err) {
-          if (aborted) {
+          if (disposed || request.signal?.aborted) {
             return {
               stopReason: "aborted",
               output: toOutputBlocks(chunks.join("")),
             };
           }
-          const detail = stderrChunks.join("").trim();
+          const detail = stderr.trim();
           const baseMsg = err instanceof Error ? err.message : String(err);
           return {
             stopReason: "error",
@@ -671,8 +557,8 @@ function createAcpSubagentProvider(
             error: detail ? `${baseMsg} (${detail})` : baseMsg,
           };
         } finally {
-          request.signal?.removeEventListener("abort", onAbort);
-          await killChild();
+          request.signal?.removeEventListener("abort", stop);
+          stop();
         }
       })();
 
@@ -680,7 +566,7 @@ function createAcpSubagentProvider(
         id: runId,
         localAgent: undefined,
         result,
-        dispose: killChild,
+        dispose,
       };
     },
   };

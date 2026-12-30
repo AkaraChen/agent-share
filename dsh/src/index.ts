@@ -59,8 +59,8 @@ import {
   AgentShareStreamHost,
   getDshRemoteClientStatus,
   listDshRemoteDevices,
-  STREAM_UPGRADE,
 } from "./host/plugin-stream.ts";
+import { transportFor } from "./host/remote-transport.ts";
 import {
   RemoteServersManager,
   formatRemoteHostAddress,
@@ -480,10 +480,7 @@ export async function createAgentRemotePlugin(
       remoteCards: remoteServersManager.listCards(),
       getCardClientConfigPath: (id) =>
         remoteServersManager.getCardClientConfigPath(id),
-      resolveCardHost: (card) =>
-        card.transport === "dsh-remote-p2p"
-          ? p2pBridgeManager.getBridgeAddress(card.id)
-          : formatRemoteHostAddress(card.host, card.port),
+      resolveCardHost: card => transportFor(card).address(card, id => p2pBridgeManager.getBridgeAddress(id)),
     });
     await acpSync.sync(entries);
   };
@@ -495,26 +492,9 @@ export async function createAgentRemotePlugin(
     credentials: credentialsSvc,
     initialCards: settings.remoteServers,
     bridgeKey: (id) => p2pBridgeManager.getBridgeKey(id),
-    resolveCardHost: async (card, opts) => {
-      if (card.transport === "dsh-remote-p2p") {
-        if (card.dshRemoteWebPort !== undefined || !getDshRemoteClientStatus(ctx).available) {
-          if (opts?.forProbe) throw new Error(card.dshRemoteWebPort !== undefined
-            ? "Legacy Remote card. Authorize stream dsh-agent-share/sshDevice and save the card again."
-            : STREAM_UPGRADE);
-          return undefined;
-        }
-        if (!card.enabled && !opts?.forProbe) {
-          return undefined;
-        }
-        return await p2pBridgeManager.ensureBridge(card);
-      }
-      return formatRemoteHostAddress(card.host, card.port);
-    },
-    onProbeFinished: async (card) => {
-      if (card.transport === "dsh-remote-p2p" && !card.enabled) {
-        await p2pBridgeManager.closeBridge(card.id);
-      }
-    },
+    remoteAvailable: () => getDshRemoteClientStatus(ctx).available,
+    resolveCardHost: card => p2pBridgeManager.ensureBridge(card),
+    closeBridge: id => p2pBridgeManager.closeBridge(id),
     onChange: async (cards) => {
       await p2pBridgeManager.syncCards(cards);
       await remoteServersManager.materializeAllCardClientConfigs().catch(() => {});

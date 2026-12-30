@@ -7,9 +7,10 @@ import {
   type ProbedAgentInfo,
   type RemoteServerCard,
   type RemoteServerInput,
-  type RemoteTransportMode,
 } from "../shared/types.ts";
-import { execBinaryJson, requireExternalAuth } from "./local-server.ts";
+import { execBinaryJson } from "./local-server.ts";
+import { transportFor, type TransportContext } from "./remote-transport.ts";
+export { formatRemoteHostAddress } from "./remote-transport.ts";
 
 export interface RemoteAgentsCliOutput {
   host: string;
@@ -18,19 +19,13 @@ export interface RemoteAgentsCliOutput {
   agents: ProbedAgentInfo[];
 }
 
-export interface RemoteServersManagerOptions {
-  bridgeKey?: (id: string) => string | undefined;
+export interface RemoteServersManagerOptions extends TransportContext {
   dshHome: string;
   ensureBinary: () => Promise<string>;
   /** Returns true when a local binary is already cached/configured (so background refresh never triggers a download). */
   hasExistingBinary?: () => boolean;
   credentials?: DshCredentialsService;
   initialCards?: RemoteServerCard[];
-  resolveCardHost?: (
-    card: RemoteServerCard,
-    options?: { forProbe?: boolean },
-  ) => Promise<string | undefined> | string | undefined;
-  onProbeFinished?: (card: RemoteServerCard) => Promise<void> | void;
   onChange?: (cards: RemoteServerCard[]) => void | Promise<void>;
 }
 
@@ -54,28 +49,6 @@ export function getRemotePasswordCredentialKey(serverId: string): string {
     .replace(/^_+|_+$/g, "")
     .toUpperCase();
   return `AGENT_REMOTE_PASSWORD_${upper || "SERVER"}`;
-}
-
-export function formatRemoteHostAddress(host: string, port?: number): string {
-  const trimmed = host.trim();
-  if (!trimmed) {
-    throw new Error("Remote host must not be empty");
-  }
-  if (/^wss?:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-  if (trimmed.startsWith("[")) {
-    const closeIdx = trimmed.indexOf("]");
-    if (closeIdx !== -1 && trimmed.slice(closeIdx + 1).startsWith(":")) {
-      return trimmed;
-    }
-    return `${trimmed}:${port ?? 2222}`;
-  }
-  const lastColon = trimmed.lastIndexOf(":");
-  if (lastColon !== -1 && /^\d+$/.test(trimmed.slice(lastColon + 1))) {
-    return trimmed;
-  }
-  return `${trimmed}:${port ?? 2222}`;
 }
 
 function canonicalizeClientConfigHostKey(rawHost: string): string {
@@ -107,26 +80,11 @@ export function parseFingerprintMismatch(message: string): FingerprintMismatchIn
 }
 
 export function sanitizeCardForStorage(card: RemoteServerCard): RemoteServerCard {
-  const transport: RemoteTransportMode | undefined =
-    card.transport === "dsh-remote-p2p" || card.transport === "direct"
-      ? card.transport
-      : undefined;
   return {
     id: card.id,
     name: card.name,
     enabled: Boolean(card.enabled),
-    ...(transport ? { transport } : {}),
-    host: card.host,
-    ...(card.port !== undefined ? { port: card.port } : {}),
-    ...(card.dshRemoteDeviceId ? { dshRemoteDeviceId: card.dshRemoteDeviceId } : {}),
-    ...(card.dshRemoteWebPort !== undefined
-      ? { dshRemoteWebPort: card.dshRemoteWebPort }
-      : {}),
-    username: transport === "dsh-remote-p2p" ? "dsh-device" : card.username,
-    authMode: transport === "dsh-remote-p2p" ? "device" : card.authMode,
-    ...(transport !== "dsh-remote-p2p" && card.authMode === "identity" && card.identityPath
-      ? { identityPath: card.identityPath }
-      : {}),
+    ...transportFor(card).fields(card, "restore"),
     ...(card.fingerprint ? { fingerprint: card.fingerprint } : {}),
     agents: card.agents.map((a) => ({
       id: a.id,
@@ -243,29 +201,22 @@ function serializeCardProbeSignature(card: RemoteServerCard): string {
 }
 
 export class RemoteServersManager {
-  private readonly bridgeKey?: RemoteServersManagerOptions["bridgeKey"];
+  private readonly transportContext: TransportContext;
   private readonly dshHome: string;
   private readonly ensureBinary: () => Promise<string>;
   private readonly hasExistingBinary?: () => boolean;
   private readonly credentials?: DshCredentialsService;
-  private readonly resolveCardHost?: (
-    card: RemoteServerCard,
-    options?: { forProbe?: boolean },
-  ) => Promise<string | undefined> | string | undefined;
-  private readonly onProbeFinished?: (card: RemoteServerCard) => Promise<void> | void;
   private readonly onChange?: (cards: RemoteServerCard[]) => void | Promise<void>;
   private cards: RemoteServerCard[];
   private lastBackgroundRefreshAt = 0;
   private inFlightRefresh: Promise<{ refreshed: boolean; changed: boolean }> | null = null;
 
   constructor(options: RemoteServersManagerOptions) {
-    this.bridgeKey = options.bridgeKey;
+    this.transportContext = options;
     this.dshHome = options.dshHome;
     this.ensureBinary = options.ensureBinary;
     this.hasExistingBinary = options.hasExistingBinary;
     this.credentials = options.credentials;
-    this.resolveCardHost = options.resolveCardHost;
-    this.onProbeFinished = options.onProbeFinished;
     this.onChange = options.onChange;
     this.cards = (options.initialCards ?? []).map(sanitizeCardForStorage);
   }
@@ -288,51 +239,23 @@ export class RemoteServersManager {
     return card ? sanitizeCardForStorage(card) : undefined;
   }
 
-  private async getEffectiveHostAddress(
-    card: RemoteServerCard,
-    options?: { forProbe?: boolean },
-  ): Promise<string | undefined> {
-    if (this.resolveCardHost) {
-      return await this.resolveCardHost(card, options);
-    }
-    if (card.transport === "dsh-remote-p2p") return undefined;
-    return formatRemoteHostAddress(card.host, card.port);
-  }
-
-  /**
-   * Materializes a per-card `0600` runtime client config file under
-   * `$DSH_HOME/agent-remote/clients/<card.id>.json` so `agent-remote connect`
-   * spawned directly by `@zaimokuza/dsh-acp-adapter` can authenticate and verify
-   * the locked TOFU fingerprint without putting plaintext passwords in YAML/settings/argv.
-   *
-   * Disabled `dsh-remote-p2p` cards are skipped so we never spin up a local TCP
-   * bridge listener for a disabled card.
-   */
+  /** Only the per-card private file receives secrets. Never put them in ACP entries. */
   async materializeCardClientConfig(card: RemoteServerCard): Promise<string> {
     const configPath = this.getCardClientConfigPath(card.id);
-    if (card.transport === "dsh-remote-p2p" && !card.enabled) {
-      this.removeCardClientConfig(card.id);
-      return configPath;
-    }
-    const hostAddr = await this.getEffectiveHostAddress(card, { forProbe: false });
+    const transport = transportFor(card);
+    const hostAddr = await transport.resolve(card, this.transportContext, false);
     if (!hostAddr) {
       this.removeCardClientConfig(card.id);
       return configPath;
     }
-    let password: string | undefined;
-    if (card.authMode === "password") {
-      const credKey = getRemotePasswordCredentialKey(card.id);
-      password = await resolveCredentialSecret(this.credentials, credKey);
-    }
+    const auth = await transport.auth(card, this.transportContext, {
+      password: () => resolveCredentialSecret(this.credentials, getRemotePasswordCredentialKey(card.id)),
+    });
     writePrivateClientConfigFile(configPath, {
       host: hostAddr,
-      bridgeKey: card.authMode === "device" ? this.bridgeKey?.(card.id) : undefined,
       username: card.username,
       hostKeyFingerprint: card.fingerprint,
-      ...(card.authMode === "password" && password ? { password } : {}),
-      ...(card.authMode === "identity" && card.identityPath
-        ? { identityPath: card.identityPath }
-        : {}),
+      ...auth,
     });
     return configPath;
   }
@@ -378,26 +301,9 @@ export class RemoteServersManager {
         ? sanitizeIdSlug(input.id)
         : this.generateUniqueId(input.name || input.host);
 
-    const transport: RemoteTransportMode = input.transport ?? "direct";
-    const dshRemoteDeviceId = input.dshRemoteDeviceId?.trim() || undefined;
-    let host = input.host.trim();
-    const username = transport === "dsh-remote-p2p" ? "dsh-device" : (input.username?.trim() ?? "");
-    if (transport === "direct" && input.authMode === "device") {
-      throw new Error("Device authentication requires Remote");
-    }
-    const authMode = transport === "dsh-remote-p2p" ? "device" : (input.authMode ?? "password");
-    if (transport === "dsh-remote-p2p") {
-      if (!dshRemoteDeviceId) {
-        throw new Error("DSH Remote P2P device ID is required");
-      }
-      host = `dsh-remote://${dshRemoteDeviceId}`;
-    } else if (!host) {
-      throw new Error("Remote server host is required");
-    }
-    if (!username) {
-      throw new Error("Remote server username is required");
-    }
-
+    const transport = transportFor(input);
+    const fields = transport.fields(input, "save");
+    const { host, username, authMode } = fields;
     const credKey = getRemotePasswordCredentialKey(id);
 
     // Security iron rule: passwords ONLY live in ctx.credentials (and 0600 runtime client file),
@@ -413,29 +319,14 @@ export class RemoteServersManager {
       await unsetCredentialSecret(this.credentials, credKey);
     }
 
-    const hostChanged =
-      existing &&
-      ((existing.transport ?? "direct") !== transport ||
-        (transport === "dsh-remote-p2p"
-          ? existing.dshRemoteDeviceId !== dshRemoteDeviceId
-          : existing.host !== host || existing.port !== input.port));
-
+    const hostChanged = existing &&
+      (transportFor(existing) !== transport || !transport.sameTarget(existing, fields));
     const resetCatalog = hostChanged || existing?.username !== username;
     const card: RemoteServerCard = sanitizeCardForStorage({
       id,
       name: input.name.trim() || host,
       enabled: Boolean(input.enabled),
-      ...(input.transport ? { transport } : {}),
-      host,
-      ...(input.port !== undefined ? { port: input.port } : {}),
-      ...(transport === "dsh-remote-p2p" && dshRemoteDeviceId
-        ? { dshRemoteDeviceId }
-        : {}),
-      username,
-      authMode,
-      ...(authMode === "identity" && input.identityPath?.trim()
-        ? { identityPath: input.identityPath.trim() }
-        : {}),
+      ...fields,
       ...(input.fingerprint?.trim()
         ? { fingerprint: input.fingerprint.trim() }
         : !hostChanged && existing?.fingerprint
@@ -502,56 +393,29 @@ export class RemoteServersManager {
     const binaryPath = await this.ensureBinary();
     const clientConfigPath = this.getCardClientConfigPath(card.id);
 
+    const transport = transportFor(card);
     try {
-      const hostAddr = await this.getEffectiveHostAddress(card, { forProbe: true });
+      const hostAddr = await transport.resolve(card, this.transportContext, true);
       if (!hostAddr) {
         throw new Error(`Unable to resolve host address for remote server "${card.name}"`);
       }
-
-      const args = [
-        "remote-agents",
-        "--host",
-        hostAddr,
-        "--user",
-        card.username,
-        "--json",
-        "--catalog",
-      ];
-
-      if (card.authMode === "device") {
-        try {
-          await requireExternalAuth(binaryPath);
-        } catch (err) {
-          const reason = (err instanceof Error ? err.message : String(err)).slice(0, 300);
-          const message = `Local agent-remote device authentication check failed (${binaryPath}): ${reason}. Check the configured path or update the binary.`;
-          commit(sanitizeCardForStorage({ ...card, lastError: message }));
-          await this.onChange?.(this.listCards());
-          throw new Error(message);
-        }
-        const bridgeKey = this.bridgeKey?.(card.id);
-        if (!bridgeKey) throw new Error("DSH device bridge unavailable");
+      const args = ["remote-agents", "--host", hostAddr, "--user", card.username, "--json", "--catalog"];
+      const credKey = getRemotePasswordCredentialKey(card.id);
+      const auth = await transport.auth(card, this.transportContext, {
+        password: () => resolveCredentialSecret(this.credentials, credKey),
+        probeBinary: binaryPath,
+      });
+      if (this.cards.indexOf(card) < 0) throw new Error("Connection changed during probe.");
+      if (auth.bridgeKey) {
         writePrivateClientConfigFile(clientConfigPath, {
-          host: hostAddr,
-          username: card.username,
-          hostKeyFingerprint: card.fingerprint,
-          bridgeKey,
+          host: hostAddr, username: card.username, hostKeyFingerprint: card.fingerprint, bridgeKey: auth.bridgeKey,
         });
       }
-
-      let stdinData: string | undefined;
       if (card.authMode === "password") {
-        const credKey = getRemotePasswordCredentialKey(card.id);
-        const pw = await resolveCredentialSecret(this.credentials, credKey);
-        if (!pw) {
-          const msg = `Missing stored password credential (${credKey}) for remote server "${card.name}"`;
-          commit(sanitizeCardForStorage({ ...card, lastError: msg }));
-          await this.onChange?.(this.listCards());
-          throw new Error(msg);
-        }
+        if (!auth.password) throw new Error(`Missing stored password credential (${credKey}) for remote server "${card.name}"`);
         args.push("--password-stdin");
-        stdinData = pw;
-      } else if (card.identityPath) {
-        args.push("--identity", card.identityPath);
+      } else if (auth.identityPath) {
+        args.push("--identity", auth.identityPath);
       }
 
       if (options.trustNewFingerprint) {
@@ -562,44 +426,37 @@ export class RemoteServersManager {
         args.push("--accept-tofu");
       }
 
-      try {
-        const result = await execBinaryJson<RemoteAgentsCliOutput>(binaryPath, args, {
-          env: {
-            AGENT_REMOTE_CONFIG: clientConfigPath,
-          },
-          stdinData,
-          timeoutMs: 20_000,
-        });
-
-        const updated = sanitizeCardForStorage({
-          ...card,
-          fingerprint: result.hostKeyFingerprint || card.fingerprint,
-          agents: result.agents ?? [],
-          lastProbedAt: new Date().toISOString(),
-          lastError: null,
-          fingerprintMismatch: null,
-        });
-        if (!commit(updated)) throw new Error("Connection changed during probe.");
-        await this.materializeCardClientConfig(updated);
-        await this.onChange?.(this.listCards());
-        return updated;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        const mismatch = parseFingerprintMismatch(message);
-        commit(sanitizeCardForStorage({
-          ...card,
-          lastError: message,
-          // A definitive authorization failure also removes stale ACP entries.
-          ...(card.authMode === "device" && message.includes("authentication methods failed") ? { agents: [] } : {}),
-          fingerprintMismatch: mismatch,
-        }));
-        await this.onChange?.(this.listCards());
-        throw err;
-      }
+      const result = await execBinaryJson<RemoteAgentsCliOutput>(binaryPath, args, {
+        env: { AGENT_REMOTE_CONFIG: clientConfigPath },
+        stdinData: auth.password,
+        timeoutMs: 20_000,
+      });
+      const updated = sanitizeCardForStorage({
+        ...card,
+        fingerprint: result.hostKeyFingerprint || card.fingerprint,
+        agents: result.agents ?? [],
+        lastProbedAt: new Date().toISOString(),
+        lastError: null,
+        fingerprintMismatch: null,
+      });
+      if (!commit(updated)) throw new Error("Connection changed during probe.");
+      await this.materializeCardClientConfig(updated);
+      await this.onChange?.(this.listCards());
+      return updated;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (commit(sanitizeCardForStorage({
+        ...card,
+        lastError: message,
+        ...(transport.revoked?.(message) ? { agents: [] } : {}),
+        fingerprintMismatch: parseFingerprintMismatch(message),
+      }))) await this.onChange?.(this.listCards());
+      throw err;
     } finally {
-      await this.onProbeFinished?.(this.getCard(id) ?? card);
-      if (card.authMode === "device" && !this.getCard(id)?.enabled) {
-        this.removeCardClientConfig(id);
+      const current = this.getCard(id);
+      if (transport.release && !current?.enabled) {
+        await transport.release(card, this.transportContext);
+        if (!current || transportFor(current) === transport) this.removeCardClientConfig(id);
       }
     }
   }
