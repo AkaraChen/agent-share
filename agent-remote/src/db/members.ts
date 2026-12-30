@@ -5,8 +5,9 @@ import { AllowedModelsSchema } from "../contracts/index.ts";
 import { user, type AppDatabase } from "./index.ts";
 import { getOrCreateSshHostPrivateKeyPem, getSshHostKeyFingerprint, parseJsonStringArray } from "./settings.ts";
 
+export const ExternalSourceSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
 export const ExternalGrantSchema = z.strictObject({
-  source: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
+  source: ExternalSourceSchema,
   expiresAt: z.number().int().positive(),
   allowedAgents: z.array(z.string().min(1)).min(1),
   allowedModels: AllowedModelsSchema,

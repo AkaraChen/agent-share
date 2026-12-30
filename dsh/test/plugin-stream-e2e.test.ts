@@ -245,13 +245,18 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
 
     const dbCtx = openDatabase(path.join(dbDir, "test.db"));
     const key = crypto.randomUUID().replaceAll("-", "").repeat(2);
+    const secondaryKey = crypto.randomUUID().replaceAll("-", "").repeat(2);
+    let activeKey = key;
     let sshServer: SshGatewayServer | null = null;
     let provider: AgentShareStreamHost | undefined;
 
     try {
       sshServer = await startSshGatewayServer({
         db: dbCtx.db,
-        external: { key, source: "ds-harness-remote" },
+        externals: [
+          { key, source: "ds-harness-remote" },
+          { key: secondaryKey, source: "second-platform" },
+        ],
         host: "127.0.0.1",
         port: 0,
         dataDir,
@@ -287,7 +292,7 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
       });
       provider = new AgentShareStreamHost({ get: () => remote.host }, () => ({
         port: sshServer!.externalPort!,
-        key,
+        key: activeKey,
       }), labels);
       const acpEntry: CordisEntryLike = {
         id: "dsh-acp-adapter",
@@ -379,6 +384,12 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
             host, bridgeKey, fingerprint: grant.fingerprint, token: "z".repeat(43),
           }));
         expect(denied).toBe("denied");
+        // Same peer ID, shared listener. Only the authenticated source may claim this invitation.
+        activeKey = secondaryKey;
+        const claim = (token: string) => controller.p2pBridgeManager.withTemporaryBridge("dev-lab-gpu",
+          (host, bridgeKey) => claimExternalMember({ host, bridgeKey, fingerprint: grant.fingerprint, token }));
+        expect(await claim(grant.token)).toBe("denied");
+        activeKey = key;
         expect(remote.active.size).toBe(0);
         expect(await controller.rpc.acceptAgentShareInvite(invite)).toMatchObject({
           fingerprint: grant.fingerprint, hostDeviceId: "dev-lab-gpu",
@@ -417,6 +428,18 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
         expect(rows).toEqual([{ role: "user", username: null }]);
         expect(p2pCard!.fingerprint).toBe(sshServer.hostKeyFingerprint);
         expect(p2pCard!.agents).toMatchObject([{ id: "p2p-test-agent", allowedModels: ["test-model"] }]);
+
+        const second = issueExternalGrant(dbCtx.db, {
+          source: "second-platform", expiresAt: Date.now() + 60_000,
+          allowedAgents: ["other"], allowedModels: {},
+        });
+        activeKey = secondaryKey;
+        expect(await claim(second.token)).toBe("claimed");
+        const listAgents = async () => (await controller.rpc.probeRemoteServer("lab-p2p"))
+          .settings.remoteServers[0]!.agents.map(a => a.id);
+        expect(await listAgents()).toEqual(["other"]);
+        activeKey = key;
+        expect(await listAgents()).toEqual(["p2p-test-agent"]);
 
         // Verify 0600 clients/<id>.json exists and plugin-settings.json has ZERO plaintext password
         const clientCfgPath = controller.remoteServersManager.getCardClientConfigPath("lab-p2p");

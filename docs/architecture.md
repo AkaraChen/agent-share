@@ -37,8 +37,19 @@
 DSH 通过 `agents` 和 `remote-agents` 的 `--json --catalog` 获取可用 Agent 和成员可用的模型。本机扫描只列出已安装的 Agent。主会话和子 Agent 共用 `local` 或 `connect` 的启动参数，`--tools borrower` 表示工具使用借用方工作区。执行位置由 `agent-remote` 在启动时选择。
 
 - 本机按静态凭据和可用的断网后端选择。远端在同一条已认证 SSH 连接上请求 `acp-agents`，按当前成员可用的执行方式选择。有 `inside` 时优先使用，只有明确支持宿主机执行时才可选 `outside`。探测失败、结果不明确或隔离启动失败都会中止请求。
-- SSH 执行命令仍传 `--tools client` 和具体位置。独立 CLI 原有的 `--tools client|sandbox`、默认 `outside` 和显式 `--placement` 保持兼容。旧客户端会拒绝无法识别的 `borrower`，避免按旧默认值启动。
+- 独立 CLI 可将 `--placement auto|outside|inside` 与 `--tools client|sandbox` 独立组合。默认位置仍为 `outside`。`--tools borrower` 保留为 `--tools client --placement auto` 的兼容简写。SSH 传输使用解析后的具体位置。旧客户端会拒绝无法识别的 `borrower`，避免按旧默认值启动。
 - DSH 内置模型的会话工具由 DSH 自身权限控制，升级前的会话绑定不再生效。
+- 客户端决定会话提示词和工具偏好。`agent-remote` 只注册工具、传递运行参数，不根据 MCP 服务名称或数量拼接系统提示词。
+
+## 托管启动
+
+`agent-remote serve --ready-json` 在各监听器就绪后向标准输出写一行 JSON。托管方校验版本、指纹和预期端口。未开启的监听器端口为 `null`。DSH 只接受本机配置的控制地址。未使用该选项时，独立 CLI 保留可读日志。
+
+```json
+{"event":"ready","version":1,"webPort":3000,"sshPort":2222,"fingerprint":"SHA256:…","externalPort":51643}
+```
+
+多平台共用服务时，托管方通过环境变量 `AGENT_REMOTE_EXTERNALS` 传入 JSON 数组，每项包含 `source` 和 `key`。每个来源分配一把独立的临时密钥（32 个随机字节，小写十六进制），分别交给对应适配器。重复来源或密钥会中止启动。单平台仍可使用 `AGENT_REMOTE_EXTERNAL_SOURCE` 和 `AGENT_REMOTE_EXTERNAL_KEY`，两种配置方式互斥。
 
 ## 2×2 执行矩阵
 
@@ -54,7 +65,7 @@ DSH 通过 `agents` 和 `remote-agents` 的 `--json --catalog` 获取可用 Agen
 1. **网络**。Remote 创建网络邀请码，接收端用它配对并取得主机设备 ID。Remote 决定能否打开或撤销插件流。普通网络邀请与同账号配对均不创建成员。
 2. **签发**。Agent Share 通过本机回环控制令牌调用 `POST /api/admin/external-grants`，传入 `source`、`expiresAt`（毫秒）、`allowedAgents` 和 `allowedModels`。网关返回成员 ID、SSH 指纹、截止时间和一次性随机凭证。有效期取网络邀请剩余时间与 15 分钟中的较短者。数据库只保存绑定指纹的 SHA-256 摘要。待领取用户无登录名和密码。IP 成员仍使用原用户接口，新版支持 `generateSecret: true` 创建或轮换密码，DSH 托管明文。
 3. **交付**。仅 Agent Share 组合两者。`agent-share:v1:` 后是 base64url 编码的 JSON，含网络码、主机 ID、SSH 指纹、截止时间和 256 位成员凭证，不含权限。编码不提供保密性。通过可信私聊交付完整分享码，不粘贴到聊天、工具或工单。两个凭证独立，不能证明指定账号，也不能证明持有者用的是哪一次网络邀请。已获通道访问权的人拿到成员凭证也能抢先领取。
-4. **接入**。号主的适配器从 `registerPluginStream` 获得可信的 `peerDeviceId`，将其 SHA-256 作为 32 字节主体。私有回环监听器按启动时配置固定来源，并先校验 32 字节临时密钥。TCP 和 WebSocket 的普通 SSH 入口无法设置外部身份。借用端核对 Remote 返回的主机 ID，通过临时桥把凭证经 stdin 交给本机二进制，校验 SSH 主机指纹后仅尝试 password 认证。Remote API 只接收自己的网络码。常规设备连接只用已绑定身份，用户名不参与授权。
+4. **接入**。号主的适配器从 `registerPluginStream` 获得可信的 `peerDeviceId`，将其 SHA-256 作为 32 字节主体。私有回环监听器用 32 字节临时密钥匹配已配置的来源，同一主体在不同来源下独立授权。TCP 和 WebSocket 的普通 SSH 入口无法设置外部身份。借用端核对 Remote 返回的主机 ID，通过临时桥把凭证经 stdin 交给本机二进制，校验 SSH 主机指纹后仅尝试 password 认证。Remote API 只接收自己的网络码。常规设备连接只用已绑定身份，用户名不参与授权。
 5. **授权**。网关通过 SQLite 即时事务检查来源、时限、摘要、禁用状态与现有绑定，原子写入唯一的来源和主体组合并清空摘要。新邀请使用明确的 Agent 允许列表，未选及未来新增的 Agent 默认关闭。旧成员和 IP 成员保留禁用列表。两种表示互斥，经同一成员规则计算，叠加全局禁用和成员模型限制。目录、执行准入和打开会话后的新提示均重读规则。管理员沿用用户编辑、禁用和删除接口。已绑定设备不能用第二张邀请覆盖原权限，停用时仍占用绑定。删除后旧凭证失效，重新加入需另有有效授权。
 
 ### 兼容与失败恢复

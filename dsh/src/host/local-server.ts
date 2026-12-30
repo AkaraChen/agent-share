@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
+import { createReadyReader } from "./serve-ready.ts";
 import {
   DEFAULT_LOCAL_SERVER_CONFIG,
   REMOTE_SOURCE,
@@ -39,11 +41,6 @@ export interface LocalServerManagerOptions {
 export interface LocalAgentsProbeOutput {
   agents: ProbedAgentInfo[];
 }
-
-const WEB_URL_RE = /Control plane listening on (https?:\/\/[^\s)]+)/;
-const SSH_ADDR_RE = /SSH ACP gateway listening on ([^\s(]+)(?:\s+\(fingerprint:\s*([^)]+)\))?/;
-const ADMIN_PASS_RE =
-  /Created default admin account \(username="[^"]*",\s*password="([^"]+)"\)/;
 
 export function execBinaryJson<T>(
   binaryPath: string,
@@ -395,6 +392,7 @@ export class LocalServerManager {
       this.config.baseIp,
       "--ssh-port",
       this.config.enabled ? String(this.config.sshPort) : "off",
+      "--ready-json",
     ];
 
     const child = spawn(binaryPath, args, {
@@ -404,6 +402,7 @@ export class LocalServerManager {
         AGENT_REMOTE_CONTROL_TOKEN: controlToken,
         AGENT_REMOTE_DIRECT_PORT: String(this.config.sshPort),
         AGENT_REMOTE_ADMIN_PASSWORD: adminPassword,
+        AGENT_REMOTE_EXTERNALS: undefined,
         AGENT_REMOTE_EXTERNAL_KEY: dshDeviceKey,
         AGENT_REMOTE_EXTERNAL_SOURCE: REMOTE_SOURCE,
       },
@@ -418,8 +417,7 @@ export class LocalServerManager {
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      let webReady = false;
-      let sshReady = false;
+      const readReady = createReadyReader(this.config);
       let recentStderr = "";
 
       const timer = setTimeout(() => {
@@ -431,61 +429,29 @@ export class LocalServerManager {
         reject(new Error(msg));
       }, this.startTimeoutMs);
 
-      const handleLine = (line: string) => {
-        const device = /^External member listener v1 (\d+)$/.exec(line);
-        if (device && this.child === child) {
-          this.deviceGateway = { port: Number(device[1]), key: dshDeviceKey };
+      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      lines.on("line", line => {
+        if (settled || this.child !== child) return;
+        const ready = readReady(line);
+        if (!ready) return;
+        settled = true;
+        clearTimeout(timer);
+        lines.close();
+        child.stdout.resume();
+        if (ready.externalPort) {
+          this.deviceGateway = { port: ready.externalPort, key: dshDeviceKey };
         }
-        const adminMatch = ADMIN_PASS_RE.exec(line);
-        if (adminMatch && adminMatch[1]) {
-          // In-memory only: never persisted to YAML or settings
-          this.updateState({ initialAdminPassword: adminMatch[1] });
-        }
-
-        const webMatch = WEB_URL_RE.exec(line);
-        if (webMatch && webMatch[1]) {
-          webReady = true;
-          this.updateState({ webUrl: webMatch[1] });
-        }
-
-        const disabled = /^(?:DSH direct|Direct) SSH off \(([^)]+)\)$/.exec(line);
-        if (disabled && !this.config.enabled) {
-          sshReady = true;
-          this.updateState({ sshFingerprint: disabled[1] });
-        }
-        const sshMatch = SSH_ADDR_RE.exec(line);
-        if (sshMatch && sshMatch[1]) {
-          sshReady = true;
-          this.updateState({
-            sshAddress: sshMatch[1],
-            sshFingerprint: sshMatch[2]?.trim() ?? null,
-          });
-        }
-
-        if (webReady && sshReady && !settled) {
-          settled = true;
-          clearTimeout(timer);
-          this.updateState({ status: "running", error: null });
-          resolve();
-        }
-      };
-
-      let stdoutBuf = "";
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdoutBuf += chunk.toString("utf8");
-        const lines = stdoutBuf.split(/\r?\n/);
-        stdoutBuf = lines.pop() ?? "";
-        for (const line of lines) handleLine(line);
+        this.updateState({
+          status: "running",
+          error: null,
+          webUrl: `http://127.0.0.1:${ready.webPort}`,
+          sshAddress: ready.sshPort ? `${this.config.baseIp}:${ready.sshPort}` : null,
+          sshFingerprint: ready.fingerprint,
+        });
+        resolve();
       });
-
-      let stderrBuf = "";
       child.stderr.on("data", (chunk: Buffer) => {
-        const text = chunk.toString("utf8");
-        recentStderr = (recentStderr + text).slice(-1024);
-        stderrBuf += text;
-        const lines = stderrBuf.split(/\r?\n/);
-        stderrBuf = lines.pop() ?? "";
-        for (const line of lines) handleLine(line);
+        recentStderr = (recentStderr + chunk.toString("utf8")).slice(-1024);
       });
 
       child.once("error", (err) => {

@@ -30,37 +30,27 @@ function parsePort(raw: string, flagName: string): number {
   return port;
 }
 
-function parsePlacementArg(raw: string | undefined): AgentPlacement {
-  const val = (raw ?? "outside").trim();
-  if (val !== "outside" && val !== "inside") {
-    throw new Error(`Invalid --placement value "${val}". Expected "outside" or "inside".`);
-  }
-  return val;
-}
-
-// A distinct, validated tools value also makes old binaries reject this
-// request. They ignore unknown switches and default to outside otherwise.
 function parseExecutionArgs(args: { tools?: string; placement?: string; "disable-tools"?: string }): {
   tools: ToolsLocation;
   placement: AgentPlacement | "auto";
   disabledTools?: ReadonlySet<string>;
 } {
-  const tools = (args.tools ?? "client").trim();
-  const disabledTools = parseDisabledTools(args["disable-tools"]);
-  if (tools === "borrower") {
-    return {
-      tools: "client",
-      placement: args.placement === undefined ? "auto" : parsePlacementArg(args.placement),
-      disabledTools,
-    };
-  }
+  // Retain the shorthand in existing static ACP entries. Older CLIs reject
+  // "borrower" rather than silently starting an unmanaged host process.
+  const rawTools = (args.tools ?? "client").trim();
+  const tools = rawTools === "borrower" ? "client" : rawTools;
   if (tools !== "client" && tools !== "sandbox") {
-    throw new Error(`Invalid --tools value "${tools}". Expected "client", "borrower" or "sandbox".`);
+    throw new Error(`Invalid --tools value "${rawTools}". Expected "client", "borrower" or "sandbox".`);
   }
+  const placement = args.placement?.trim() ?? (rawTools === "borrower" ? "auto" : "outside");
+  if (placement !== "outside" && placement !== "inside" && placement !== "auto") {
+    throw new Error(`Invalid --placement value "${placement}". Expected "outside", "inside" or "auto".`);
+  }
+  const disabledTools = parseDisabledTools(args["disable-tools"]);
   if (tools === "sandbox" && disabledTools) {
     throw new Error("--disable-tools applies only to --tools client or borrower.");
   }
-  return { tools, placement: parsePlacementArg(args.placement), disabledTools };
+  return { tools, placement, disabledTools };
 }
 
 async function readSecretFromStdin(): Promise<string> {
@@ -107,6 +97,10 @@ const serveCommand = defineCommand({
       description: "Port for the SSH ACP gateway",
       default: process.env.AGENT_REMOTE_SSH_PORT ?? "2222",
     },
+    "ready-json": {
+      type: "boolean",
+      description: "Print a single JSON readiness event on stdout instead of startup logs",
+    },
     "trust-proxy": {
       type: "boolean",
       description: "Trust X-Forwarded-* headers from a reverse proxy",
@@ -121,9 +115,20 @@ const serveCommand = defineCommand({
 
     const key = process.env.AGENT_REMOTE_EXTERNAL_KEY;
     const source = process.env.AGENT_REMOTE_EXTERNAL_SOURCE;
-    const external = key && source ? { key, source } : undefined;
+    const raw = process.env.AGENT_REMOTE_EXTERNALS;
     delete process.env.AGENT_REMOTE_EXTERNAL_KEY;
     delete process.env.AGENT_REMOTE_EXTERNAL_SOURCE;
+    delete process.env.AGENT_REMOTE_EXTERNALS;
+    if (raw !== undefined && (source || key)) {
+      throw new Error("Configure AGENT_REMOTE_EXTERNALS or the single adapter environment, not both");
+    }
+    const { createBunWsSshBridge, externalAdapters, startSshGatewayServer } = await import("../ssh/index.ts");
+    let configured: unknown = key && source ? [{ key, source }] : [];
+    if (raw !== undefined) {
+      try { configured = JSON.parse(raw); }
+      catch { throw new Error("Invalid AGENT_REMOTE_EXTERNALS JSON"); }
+    }
+    const externals = externalAdapters(configured);
     const webPort = parsePort(args["web-port"], "--web-port");
     const directEnabled = args["ssh-port"] !== "off";
     const sshPort = parsePort(directEnabled ? args["ssh-port"] : process.env.AGENT_REMOTE_DIRECT_PORT ?? "2222", "--ssh-port");
@@ -159,7 +164,7 @@ const serveCommand = defineCommand({
       isLoopbackRequest,
     });
 
-    await ensureDefaultAdmin(dbCtx.db, auth);
+    await ensureDefaultAdmin(dbCtx.db, auth, args["ready-json"] ? { logger: { info: console.error } } : {});
 
     const webApp = createWebApp({
       dataDir,
@@ -191,9 +196,8 @@ const serveCommand = defineCommand({
     const dbDeniedPaths = resolvedDb
       ? [resolvedDb, `${resolvedDb}-wal`, `${resolvedDb}-shm`, `${resolvedDb}-journal`]
       : undefined;
-    const { createBunWsSshBridge, startSshGatewayServer } = await import("../ssh/index.ts");
     const sshServer = await startSshGatewayServer({
-      external,
+      externals,
       directEnabled,
       db: dbCtx.db,
       host: sshHost,
@@ -203,7 +207,7 @@ const serveCommand = defineCommand({
       proxyServerPort: proxyServer.port,
     });
 
-    if (sshServer.externalPort) {
+    if (!args["ready-json"] && sshServer.externalPort) {
       console.info(`External member listener v1 ${sshServer.externalPort}`);
     }
     const wsBridge = createBunWsSshBridge({
@@ -215,7 +219,7 @@ const serveCommand = defineCommand({
       hostname: webHost,
       port: webPort,
       fetch(req, server) {
-        if (external && req.method === "POST" && new URL(req.url).pathname === "/internal/direct-ssh") {
+        if (sshServer.externalPort && req.method === "POST" && new URL(req.url).pathname === "/internal/direct-ssh") {
           if (!isLoopbackRequest(req) || !matchesControlToken(extractBearerToken(req), process.env.AGENT_REMOTE_CONTROL_TOKEN)) {
             return new Response(null, { status: 403 });
           }
@@ -235,13 +239,23 @@ const serveCommand = defineCommand({
       websocket: wsBridge.websocket,
     });
 
-    console.info(
-      `[agent-remote] Control plane listening on http://${webServer.hostname}:${webServer.port} (db: ${args.db})`,
-    );
-    console.info(
-      !directEnabled ? `Direct SSH off (${sshServer.hostKeyFingerprint})` :
-      `[agent-remote] SSH ACP gateway listening on ${sshServer.host}:${sshServer.port} (fingerprint: ${sshServer.hostKeyFingerprint})`,
-    );
+    if (args["ready-json"]) {
+      process.stdout.write(JSON.stringify({
+        event: "ready", version: 1,
+        webPort: webServer.port,
+        sshPort: directEnabled ? sshServer.port : null,
+        fingerprint: sshServer.hostKeyFingerprint,
+        externalPort: sshServer.externalPort ?? null,
+      }) + "\n");
+    } else {
+      console.info(
+        `[agent-remote] Control plane listening on http://${webServer.hostname}:${webServer.port} (db: ${args.db})`,
+      );
+      console.info(
+        !directEnabled ? `Direct SSH off (${sshServer.hostKeyFingerprint})` :
+        `[agent-remote] SSH ACP gateway listening on ${sshServer.host}:${sshServer.port} (fingerprint: ${sshServer.hostKeyFingerprint})`,
+      );
+    }
 
     // Non-blocking background model catalog warmup so DSH model-picker probes
     // hit the warm in-memory cache in <50ms without delaying HTTP/SSH readiness.
@@ -427,7 +441,7 @@ const connectArgs = {
   },
   placement: {
     type: "string" as const,
-    description: 'Override agent placement: "outside" or "inside" (default: auto for borrower, outside otherwise)',
+    description: 'Override agent placement: "auto", "outside" or "inside" (default: auto for borrower, outside otherwise)',
   },
   tools: {
     type: "string" as const,
@@ -471,7 +485,7 @@ async function executeConnect(args: {
 }): Promise<void> {
   if (!args.host || !args.agent) {
     process.stderr.write(
-      "Usage: agent-remote connect --host <host:port> --user <username> --agent <agentId> [--placement outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home] [--identity <keyPath>]\n",
+      "Usage: agent-remote connect --host <host:port> --user <username> --agent <agentId> [--placement auto|outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home] [--identity <keyPath>]\n",
     );
     process.exit(1);
   }
@@ -543,7 +557,7 @@ const localCommand = defineCommand({
     const agentId = args.agent?.trim();
     if (!agentId) {
       process.stderr.write(
-        "Usage: agent-remote local --agent <agentId> [--placement outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home]\n",
+        "Usage: agent-remote local --agent <agentId> [--placement auto|outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home]\n",
       );
       process.exit(1);
     }

@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
 import { Readable, Writable } from "node:stream";
 import {
   client as createAcpClientApp,
@@ -176,6 +177,35 @@ async function ensureCompiledBinary(): Promise<void> {
 }
 
 describe("True single-binary /tmp release E2E", () => {
+  it("announces only active ports and host fingerprint on managed startup", async () => {
+    await ensureCompiledBinary();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ar-ready-"));
+    tempDirs.push(dir);
+    const webPort = await getFreePort();
+    const child = spawn(BINARY_PATH, ["serve", "--db", ":memory:", "--data-dir", dir,
+      "--web-port", String(webPort), "--ssh-port", "off", "--ready-json"], {
+      cwd: dir, env: {
+        HOME: dir, PATH: dir, AGENT_REMOTE_ADMIN_PASSWORD: "ready-test-password",
+        AGENT_REMOTE_EXTERNALS: JSON.stringify(["provider-a", "provider-b"].map(source =>
+          ({ source, key: crypto.randomBytes(32).toString("hex") }))),
+      },
+    });
+    spawnedChildren.push(child);
+    const lines = createInterface({ input: child.stdout });
+    try {
+      const first = await lines[Symbol.asyncIterator]().next();
+      expect(first.done).toBeFalsy();
+      expect(JSON.parse(first.value)).toEqual({
+        event: "ready", version: 1, webPort, sshPort: null, externalPort: expect.any(Number),
+        fingerprint: expect.stringMatching(/^SHA256:[A-Za-z0-9+/]{43}$/),
+      });
+    } finally {
+      lines.close();
+      child.kill("SIGTERM");
+      await waitForChildExit(child, 2000);
+    }
+  }, 90_000);
+
   it("runs standalone dist/agent-remote from an empty /tmp dir with embedded UI, API, and SSH ACP round-trip", async () => {
     await ensureCompiledBinary();
 

@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import * as net from "node:net";
+import { z } from "zod";
 import type { Duplex } from "node:stream";
 import type { Runtime } from "@botiverse/oar";
 import { and, eq } from "drizzle-orm";
@@ -20,7 +21,7 @@ import {
   resolveHostStaticApiKeyForAgent,
   type HostApiKeyResolverFn,
 } from "../credentials/index.ts";
-import { authenticateExternal, disabledForMember, type ExternalIdentity } from "../db/members.ts";
+import { authenticateExternal, disabledForMember, ExternalSourceSchema, type ExternalIdentity } from "../db/members.ts";
 import { user, userSshKeys, type AppDatabase } from "../db/index.ts";
 import {
   getOrCreateSshHostPrivateKeyPem,
@@ -46,6 +47,23 @@ export interface SshRateLimitOptions {
   blockDurationSeconds?: number;
 }
 
+const ExternalAdapters = z.array(z.strictObject({
+  source: ExternalSourceSchema,
+  key: z.string().regex(/^[a-f0-9]{64}$/),
+})).refine(entries =>
+  new Set(entries.map(e => e.key)).size === entries.length &&
+  new Set(entries.map(e => e.source)).size === entries.length,
+);
+
+export type ExternalAdapter = z.infer<typeof ExternalAdapters>[number];
+
+export function externalAdapters(input: unknown) {
+  const result = ExternalAdapters.safeParse(input);
+  // Never send the raw configuration or a validation error containing a key to logs.
+  if (!result.success) throw new Error("Expected unique external sources with distinct 32-byte hex keys");
+  return result.data;
+}
+
 export interface StartSshGatewayOptions {
   db: AppDatabase;
   host?: string;
@@ -63,8 +81,8 @@ export interface StartSshGatewayOptions {
   maxConnections?: number;
   /** Maximum time in ms for a client to complete authentication. Default: 20_000. */
   authTimeoutMs?: number;
-  /** One trusted adapter per private listener. The adapter supplies a stable 32-byte subject. */
-  external?: { key: string; source: string };
+  /** A key identifies exactly one trusted source on the shared loopback listener. */
+  externals?: readonly ExternalAdapter[];
   directEnabled?: boolean;
   onSessionCleanup?: () => void;
 }
@@ -143,6 +161,8 @@ function loadUserForPublicKeyAuth(
 export async function startSshGatewayServer(
   options: StartSshGatewayOptions,
 ): Promise<SshGatewayServer> {
+  const adapters = externalAdapters(options.externals ?? []).map(({ key, source }) =>
+    ({ key: Buffer.from(key, "hex"), source }));
   const listenHost = options.host ?? "127.0.0.1";
   const listenPort = options.port ?? 2222;
 
@@ -599,9 +619,7 @@ export async function startSshGatewayServer(
 
   let externalListener: net.Server | undefined;
   let externalPort: number | undefined;
-  const adapter = options.external;
-  if (adapter?.source && /^[a-f0-9]{64}$/.test(adapter.key)) {
-    const key = Buffer.from(adapter.key, "hex");
+  if (adapters.length) {
     externalListener = net.createServer((socket) => {
       socket.setNoDelay(true);
       socket.on("error", () => socket.destroy());
@@ -611,7 +629,9 @@ export async function startSshGatewayServer(
         const header: Buffer | null = socket.read(64);
         if (!header) return;
         socket.off("readable", receive);
-        if (header.length !== 64 || !timingSafeBufferEqual(key, header.subarray(0, 32))) {
+        const proof = header.subarray(0, 32);
+        const adapter = adapters.find(entry => timingSafeBufferEqual(entry.key, proof));
+        if (header.length !== 64 || !adapter) {
           socket.destroy();
           return;
         }

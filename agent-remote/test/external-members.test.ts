@@ -8,6 +8,7 @@ import { ensureDefaultAdmin } from "../src/db/bootstrap.ts";
 import { openDatabase } from "../src/db/index.ts";
 import { authenticateExternal, issueExternalGrant } from "../src/db/members.ts";
 import { EMBEDDED_MIGRATIONS } from "../src/db/migrate.ts";
+import { externalAdapters } from "../src/ssh/server.ts";
 import { createWebApp } from "../src/web/index.ts";
 
 const identity = { source: "provider", subject: "a".repeat(64) };
@@ -117,4 +118,14 @@ test("claims require the right source and gateway; expiry, disabled members and 
     expect(claim()).toBeFalsy();
     expect(claim(second.token)).toBeFalsy();
   } finally { storage.close(); }
+});
+
+test("adapter configuration rejects ambiguous sources or keys without printing credentials", () => {
+  const first = { source: "provider", key: "a".repeat(64) };
+  const second = { source: "other", key: "b".repeat(64) };
+  expect(externalAdapters([first, second])).toEqual([first, second]);
+  for (const bad of [null, {}, [first, { ...second, key: first.key }],
+    [first, { ...first, key: second.key }], [{ ...first, key: "too short" }], [{ ...first, source: "?" }]]) {
+    expect(() => externalAdapters(bad)).toThrow(/^Expected unique external sources with distinct 32-byte hex keys$/);
+  }
 });

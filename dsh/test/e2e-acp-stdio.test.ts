@@ -802,6 +802,12 @@ it.skipIf(process.platform !== "linux")("uses live credentials for compiled borr
     fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({ primaryApiKey: "sk-ant-api03-fixture" }));
     for (const entry of [local, remote]) {
       expect(await inspect(entry)).toEqual({ canReadHost: false, sessionKey: true });
+      // Standalone CLI callers can select placement separately from workspace tools.
+      if (!process.env.TEST_GATEWAY_BIN) {
+        const args = entry.args.map(arg => arg === "borrower" ? "client" : arg);
+        expect(await inspect({ ...entry, args: [...args, "--placement", "auto"] }))
+          .toEqual({ canReadHost: false, sessionKey: true });
+      }
     }
   } finally {
     await server.dispose();
