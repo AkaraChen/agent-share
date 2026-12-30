@@ -1706,10 +1706,15 @@ console.log(JSON.stringify({
       { mode: 0o755 },
     );
 
+    const hostJsBin =
+      [process.execPath, Bun.which("bun"), Bun.which("node")].find(
+        (p): p is string => Boolean(p) && !path.resolve(p!).startsWith(path.resolve(os.tmpdir()) + path.sep),
+      ) ?? process.execPath;
+
     fs.writeFileSync(
       agentBinPath,
       `#!/bin/sh
-exec "${process.execPath}" "${agentScriptPath}" "$@"
+exec "${hostJsBin}" "${agentScriptPath}" "$@"
 `,
       { mode: 0o755 },
     );
@@ -2312,7 +2317,7 @@ exec "${process.execPath}" "${agentScriptPath}" "$@"
     expect(fs.existsSync(markerFile)).toBe(false);
   });
 
-  it("compiled dist/agent-remote __sandbox-exec runs __sandbox-relay without BUN_BE_BUN in empty /tmp", async () => {
+  it("compiled dist/agent-remote __sandbox-exec runs native Rust sandbox-relay in empty /tmp", async () => {
     const caps = probeSandboxCapabilities();
     if (!caps.canEnforceNoneNetwork) {
       return;
