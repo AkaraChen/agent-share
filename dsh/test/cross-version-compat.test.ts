@@ -51,7 +51,7 @@ afterEach(() => {
 
 describe("Cross-version & in-place upgrade compatibility", () => {
   it("auto-upgrades older SemVer and 'latest' binaryVersion values while preserving custom binaryPath and newer pins", async () => {
-    for (const oldVersion of ["0.2.1", "0.2.0", "latest"]) {
+    for (const oldVersion of ["0.2.2", "0.2.1", "0.2.0", "latest"]) {
       const dshHome = createTempDir("dsh-xver-ver-");
       writeSettings(dshHome, {
         binaryVersion: oldVersion,
@@ -115,7 +115,7 @@ describe("Cross-version & in-place upgrade compatibility", () => {
     }
   });
 
-  it("fetches DEFAULT_BINARY_VERSION on init() when upgrading users have an older cached binary with sandbox or local runtime enabled, while keeping fresh installs download-free", async () => {
+  it("upgrades cached runtimes for enabled local Agents but ignores the retired sandbox flag", async () => {
     const assetName = mapPlatformAssetName(process.platform, process.arch);
     const fakeAgentsJson = JSON.stringify({
       agents: [
@@ -156,7 +156,7 @@ describe("Cross-version & in-place upgrade compatibility", () => {
         return new Response("Not Found", { status: 404 });
       }) as typeof fetch;
 
-    // 1. Fresh install with sandboxFeatureEnabled: true and NO cached binary -> 0 network calls
+    // 1. No cached binary: never start a download on a fresh install.
     const freshHome = createTempDir("dsh-xver-fresh-");
     expect(hasAnyCachedBinary(freshHome)).toBe(false);
     writeSettings(freshHome, {
@@ -183,7 +183,7 @@ describe("Cross-version & in-place upgrade compatibility", () => {
     expect(hasAnyCachedBinary(upgradeHome)).toBe(true);
     writeSettings(upgradeHome, {
       binaryVersion: "0.2.1",
-      sandboxFeatureEnabled: false,
+      sandboxFeatureEnabled: true,
       localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG, exposeLocalRuntime: true, enabledLocalAgents: ["claude"] },
       remoteServers: [],
     });
@@ -228,26 +228,59 @@ describe("Cross-version & in-place upgrade compatibility", () => {
       await upgradePlugin.dispose();
     }
 
-    // 3. Upgrading user with cached 0.2.1 binary + sandboxFeatureEnabled: true only -> auto-downloads and keeps binaryReady=true
+    // 3. An old sandbox preference alone cannot trigger a download or reactivate tools.
     const sandboxHome = createTempDir("dsh-xver-sandbox-");
-    writeFakeCachedBinary(sandboxHome, "0.2.1");
+    const cached = writeFakeCachedBinary(sandboxHome, DEFAULT_BINARY_VERSION);
+    const started = path.join(sandboxHome, "started");
+    fs.writeFileSync(cached, `#!/bin/sh\ntouch "${started}"\necho ${DEFAULT_BINARY_VERSION}\n`);
+    const vault = new Map([["AGENT_REMOTE_PASSWORD_LAB", "vault-fixture"]]);
+    const agent = {
+      id: "codex", name: "Codex", version: "1", via: "executable" as const, allowedModels: ["model-a"],
+    };
     writeSettings(sandboxHome, {
       binaryVersion: "0.2.1",
       sandboxFeatureEnabled: true,
-      localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG },
-      remoteServers: [],
+      localServer: {
+        ...DEFAULT_LOCAL_SERVER_CONFIG, sshPort: 2323, preferSandboxPlacement: true, localTools: "sandbox",
+      },
+      remoteServers: [{
+        id: "lab", name: "Office", enabled: false, host: "lab.invalid:2222", username: "alice",
+        authMode: "password", fingerprint: "SHA256:fixture", tools: "sandbox", placement: "inside",
+        agents: [{ ...agent, agentPlacement: ["outside", "inside"] }],
+      }],
     });
+    const legacyPath = path.join(sandboxHome, "agent-remote", "session-sandboxes.json");
+    const legacyData = JSON.stringify({ "sess-upgrade": { enabled: true } });
+    fs.writeFileSync(legacyPath, legacyData);
     const sandboxCalls: string[] = [];
     const sandboxPlugin = await createAgentRemotePlugin(
-      { dshHomePath: () => sandboxHome },
+      {
+        dshHomePath: () => sandboxHome,
+        credentials: {
+          async get(ref) { return vault.get(ref); },
+          async set(ref, value) { vault.set(ref, value); },
+          async unset(ref) { vault.delete(ref); },
+        },
+      },
       { dshHome: sandboxHome, env: {}, fetchImpl: makeMockFetch(sandboxCalls), dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [] },
     );
     try {
       const snap = await sandboxPlugin.init();
-      expect(snap.binary.state).toBe("ready");
-      const sbState = await sandboxPlugin.rpc.getSessionSandbox("sess-upgrade");
-      expect(sbState.binaryReady).toBe(true);
-      expect(sandboxCalls.some((u) => u.endsWith(`/${assetName}`))).toBe(true);
+      expect(snap.binary.state).toBe("idle");
+      expect(snap.settings).not.toHaveProperty("sandboxFeatureEnabled");
+      expect(snap.settings.localServer.sshPort).toBe(2323);
+      expect(JSON.stringify(snap)).not.toMatch(/sandbox|placement|localTools/i);
+      expect(snap.settings.remoteServers[0]?.agents).toEqual([agent]);
+      await sandboxPlugin.rpc.updateLocalServer({ sshPort: 2324 });
+      const saved = JSON.parse(fs.readFileSync(getPluginSettingsFilePath(sandboxHome), "utf8"));
+      expect(saved).not.toHaveProperty("sandboxFeatureEnabled");
+      expect(saved.localServer.sshPort).toBe(2324);
+      expect(saved.remoteServers[0]).toMatchObject({ fingerprint: "SHA256:fixture", agents: [agent] });
+      expect(JSON.stringify(saved)).not.toMatch(/sandbox|placement|localTools|vault-fixture/i);
+      expect(vault.get("AGENT_REMOTE_PASSWORD_LAB")).toBe("vault-fixture");
+      expect(fs.existsSync(started)).toBe(false);
+      expect(fs.readFileSync(legacyPath, "utf8")).toBe(legacyData);
+      expect(sandboxCalls).toEqual([]);
     } finally {
       await sandboxPlugin.dispose();
     }

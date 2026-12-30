@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-  type AgentPlacement,
   type DshCredentialsService,
   type FingerprintMismatchInfo,
   type ProbedAgentInfo,
@@ -128,15 +127,12 @@ export function sanitizeCardForStorage(card: RemoteServerCard): RemoteServerCard
       ? { identityPath: card.identityPath }
       : {}),
     ...(card.fingerprint ? { fingerprint: card.fingerprint } : {}),
-    tools: card.tools,
-    placement: card.placement,
     agents: card.agents.map((a) => ({
       id: a.id,
       name: a.name,
       ...(a.installed !== undefined ? { installed: a.installed } : {}),
       via: a.via,
       version: a.version,
-      agentPlacement: [...a.agentPlacement],
       ...(Array.isArray(a.allowedModels)
         ? { allowedModels: [...a.allowedModels] }
         : {}),
@@ -147,13 +143,6 @@ export function sanitizeCardForStorage(card: RemoteServerCard): RemoteServerCard
       ? { fingerprintMismatch: card.fingerprintMismatch }
       : {}),
   };
-}
-
-export function resolveRemoteEffectivePlacement(
-  _card: Pick<RemoteServerCard, "placement">,
-  agent: Pick<ProbedAgentInfo, "agentPlacement">,
-): AgentPlacement {
-  return agent.agentPlacement.includes("inside") ? "inside" : "outside";
 }
 
 export async function resolveCredentialSecret(
@@ -242,7 +231,6 @@ function serializeCardProbeSignature(card: RemoteServerCard): string {
     agents: card.agents.map((a) => ({
       id: a.id,
       version: a.version ?? null,
-      agentPlacement: a.agentPlacement ?? [],
       allowedModels: Array.isArray(a.allowedModels)
         ? [...a.allowedModels].sort()
         : null,
@@ -449,8 +437,6 @@ export class RemoteServersManager {
         : !hostChanged && existing?.fingerprint
           ? { fingerprint: existing.fingerprint }
           : {}),
-      tools: input.tools,
-      placement: input.placement,
       agents: resetCatalog ? [] : existing?.agents ?? [],
       lastProbedAt: resetCatalog ? undefined : existing?.lastProbedAt,
       lastError: hostChanged ? null : existing?.lastError,
@@ -525,6 +511,7 @@ export class RemoteServersManager {
         "--user",
         card.username,
         "--json",
+        "--catalog",
       ];
 
       if (card.authMode === "device") {

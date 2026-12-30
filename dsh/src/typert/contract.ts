@@ -1,11 +1,8 @@
 import { z } from "zod";
 import { PLUGIN_ID, TYPERT_NAMESPACE } from "../shared/types.ts";
 
-export const AgentPlacementSchema = z.enum(["outside", "inside"]);
-export const ToolsLocationSchema = z.enum(["client", "sandbox"]);
 export const RemoteAuthModeSchema = z.enum(["password", "identity", "device"]);
 export const RemoteTransportModeSchema = z.enum(["direct", "dsh-remote-p2p"]);
-export const SandboxNetworkModeSchema = z.enum(["public-only", "none"]);
 export const NetworkInterfaceKindSchema = z.enum([
   "loopback",
   "any",
@@ -21,44 +18,6 @@ export const NetworkInterfaceOptionSchema = z.strictObject({
   interfaceName: z.string(),
   kind: NetworkInterfaceKindSchema,
   dnsName: z.string().optional(),
-});
-
-export const SandboxCapabilitiesSummarySchema = z.strictObject({
-  canEnforceNoneNetwork: z.boolean(),
-  canEnforcePublicOnlyNetwork: z.boolean().optional(),
-  backends: z.array(z.strictObject({ backend: z.string() })).optional(),
-  publicOnlyUnavailableReason: z.string().nullable().optional(),
-});
-
-export const SessionSandboxAuditEventSchema = z.strictObject({
-  id: z.string(),
-  timestamp: z.string(),
-  tool: z.string(),
-  summary: z.string(),
-  durationMs: z.number(),
-  status: z.enum(["ok", "error", "denied"]),
-});
-
-export const SessionSandboxStateSchema = z.strictObject({
-  sessionId: z.string(),
-  enabled: z.boolean(),
-  binaryReady: z.boolean(),
-  networkMode: SandboxNetworkModeSchema,
-  effectiveNetworkMode: SandboxNetworkModeSchema,
-  workspacePath: z.string().nullable(),
-  workerStatus: z.enum(["idle", "starting", "running", "error"]),
-  workerError: z.string().nullable(),
-  backend: z.string().nullable(),
-  canEnforceNoneNetwork: z.boolean(),
-  canEnforcePublicOnlyNetwork: z.boolean(),
-  publicOnlyUnavailableReason: z.string().nullable(),
-  auditEvents: z.array(SessionSandboxAuditEventSchema),
-  updatedAt: z.string(),
-});
-
-export const UpdateSessionSandboxInputSchema = z.strictObject({
-  enabled: z.boolean().optional(),
-  networkMode: SandboxNetworkModeSchema.optional(),
 });
 
 export const DshRemoteHostStatusSchema = z.strictObject({
@@ -102,8 +61,6 @@ export const LocalServerConfigSchema = z.strictObject({
   webPort: z.number(),
   exposeLocalRuntime: z.boolean(),
   enabledLocalAgents: z.array(z.string()).optional(),
-  localTools: ToolsLocationSchema,
-  preferSandboxPlacement: z.boolean(),
 });
 
 export const LocalServerConfigPatchSchema = z.strictObject({
@@ -115,8 +72,6 @@ export const LocalServerConfigPatchSchema = z.strictObject({
   webPort: z.number().optional(),
   exposeLocalRuntime: z.boolean().optional(),
   enabledLocalAgents: z.array(z.string()).optional(),
-  localTools: ToolsLocationSchema.optional(),
-  preferSandboxPlacement: z.boolean().optional(),
 });
 
 export const SuggestLocalPortsInputSchema = z.strictObject({
@@ -141,7 +96,6 @@ export const ProbedAgentInfoSchema = z.strictObject({
   installed: z.boolean().optional(),
   via: z.enum(["executable", "bundled"]).nullable(),
   version: z.string().nullable(),
-  agentPlacement: z.array(AgentPlacementSchema),
   allowedModels: z.array(z.string()).optional(),
 });
 
@@ -154,7 +108,6 @@ export const LocalServerStateSchema = z.strictObject({
   initialAdminPassword: z.string().nullable(),
   error: z.string().nullable(),
   agents: z.array(ProbedAgentInfoSchema),
-  sandboxAvailable: z.boolean(),
 });
 
 export const FingerprintMismatchSchema = z.strictObject({
@@ -175,8 +128,6 @@ export const RemoteServerCardSchema = z.strictObject({
   authMode: RemoteAuthModeSchema,
   identityPath: z.string().optional(),
   fingerprint: z.string().optional(),
-  tools: ToolsLocationSchema,
-  placement: AgentPlacementSchema,
   agents: z.array(ProbedAgentInfoSchema),
   lastProbedAt: z.string().optional(),
   lastError: z.string().nullable().optional(),
@@ -196,15 +147,12 @@ export const RemoteServerInputSchema = z.strictObject({
   password: z.string().optional(),
   identityPath: z.string().optional(),
   fingerprint: z.string().optional(),
-  tools: ToolsLocationSchema,
-  placement: AgentPlacementSchema,
 });
 
 export const PluginSettingsStateSchema = z.strictObject({
   binaryPath: z.string().optional(),
   binaryVersion: z.string().optional(),
   releaseBaseUrl: z.string().optional(),
-  sandboxFeatureEnabled: z.boolean().optional(),
   localServer: LocalServerConfigSchema,
   remoteServers: z.array(RemoteServerCardSchema),
 });
@@ -248,7 +196,6 @@ export const PluginStateSnapshotSchema = z.strictObject({
   dshRemoteHost: DshRemoteHostStatusSchema,
   dshRemoteClient: DshRemoteClientStatusSchema,
   networkInterfaces: z.array(NetworkInterfaceOptionSchema),
-  sandboxCapabilities: SandboxCapabilitiesSummarySchema,
   sharedMembers: z.array(SharedMemberInfoSchema),
 });
 
@@ -412,29 +359,6 @@ export const TYPERT_INVOCATIONS: readonly TypertInvocationDescriptor[] = Object.
     { name: "code", schema: z.string().trim().min(1).max(1024) },
   ], z.strictObject({ hostDeviceId: z.string().min(1), hostName: z.string() })),
   defineDirectInvocation("installAcpAdapter", [], PluginStateSnapshotSchema),
-  defineDirectInvocation(
-    "setSandboxFeatureEnabled",
-    [{ name: "enabled", schema: z.boolean() }],
-    PluginStateSnapshotSchema,
-  ),
-  defineDirectInvocation(
-    "getSessionSandbox",
-    [{ name: "sessionId", schema: z.string() }],
-    SessionSandboxStateSchema,
-  ),
-  defineDirectInvocation(
-    "setSessionSandbox",
-    [
-      { name: "sessionId", schema: z.string() },
-      { name: "patch", schema: UpdateSessionSandboxInputSchema },
-    ],
-    SessionSandboxStateSchema,
-  ),
-  defineDirectInvocation(
-    "clearSessionSandboxAudit",
-    [{ name: "sessionId", schema: z.string() }],
-    SessionSandboxStateSchema,
-  ),
   defineDirectInvocation(
     "listLocalAgentModels",
     [{ name: "agentId", schema: z.string().min(1) }],

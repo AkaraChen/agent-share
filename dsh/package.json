@@ -1,10 +1,10 @@
 {
   "name": "dsh-agent-share",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": false,
   "license": "MIT",
   "type": "module",
-  "description": "DSH Agent Share shares local agents, connects to remote agents, and provides a session sandbox for file access and command execution.",
+  "description": "Share coding agents and connect to remote agents in DeepSeek Harness.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/AkaraChen/agent-share.git",
@@ -53,8 +53,7 @@
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-model-selection",
-        "@deepseek-ai/dsh-client-ui-sidebar-right"
+        "@deepseek-ai/dsh-client-ui-model-selection"
       ]
     }
   },

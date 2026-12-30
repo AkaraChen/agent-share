@@ -1,9 +1,10 @@
 import { defaultRuntimes, type Runtime } from "@botiverse/oar";
-import type {
-  AcpcConnectSnippetsDto,
-  AgentPlacement,
-  EffectiveAgentDto,
-  ProbedAgentDto,
+import {
+  AgentPlacementSchema,
+  type AcpcConnectSnippetsDto,
+  type AgentPlacement,
+  type EffectiveAgentDto,
+  type ProbedAgentDto,
 } from "../contracts/index.ts";
 import {
   resolveHostStaticApiKeyForAgent,
@@ -41,6 +42,17 @@ export function computeAgentPlacement(
   sandboxAvailable = true,
 ): AgentPlacement[] {
   return hasStaticApiKey && sandboxAvailable ? ["outside", "inside"] : ["outside"];
+}
+
+const placementOptions = AgentPlacementSchema.array().nonempty();
+
+/** Unknown capabilities are not permission to run on the host. */
+export function preferredAgentPlacement(agentId: string, modes: unknown): AgentPlacement {
+  const allowed = placementOptions.safeParse(modes);
+  if (!allowed.success) {
+    throw new Error(`Cannot determine placement for agent "${agentId}". Check access or upgrade the gateway.`);
+  }
+  return allowed.data.includes("inside") ? "inside" : "outside";
 }
 
 async function probeSingleRuntime(

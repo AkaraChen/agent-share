@@ -268,7 +268,7 @@ describe("Real DSH package & Typert manifest contracts", () => {
       events: [],
       objects: [],
     });
-    expect(typertHost.TYPERT.invocations.length).toBe(23);
+    expect(typertHost.TYPERT.invocations.length).toBe(19);
     const catalog = typertHost.TYPERT.invocations.find(
       (i: { method: string }) => i.method === "listLocalAgentModels",
     );
@@ -369,8 +369,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
           sshPort,
           webPort,
           exposeLocalRuntime: true,
-          localTools: "client",
-          preferSandboxPlacement: true,
         },
       },
       autoStart: true,
@@ -428,6 +426,8 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
         const entry = plugin.acpSync.getEntries()[key]!;
         expect(entry.command).toBe(COMPILED_BIN);
         expect(entry.args[0]).toBe("local");
+        expect(entry.args).not.toContain("--placement");
+        expect(entry.args.slice(3, 5)).toEqual(["--tools", "borrower"]);
         expect("runtime" in entry).toBe(false);
         const agentIdx = entry.args.indexOf("--agent");
         const agentId = agentIdx >= 0 ? entry.args[agentIdx + 1] ?? "" : "";
@@ -484,8 +484,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
           sshPort,
           webPort,
           exposeLocalRuntime: false,
-          localTools: "client",
-          preferSandboxPlacement: true,
         },
         remoteServers: [],
       }),
@@ -639,8 +637,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
           sshPort: 2222,
           webPort: 3000,
           exposeLocalRuntime: false,
-          localTools: "client",
-          preferSandboxPlacement: true,
         },
       },
       autoStart: true,
@@ -648,19 +644,9 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
 
     try {
       // With enabled: false & exposeLocalRuntime: false, init() does NOT auto-probe local agents
-      // or sandbox capabilities; getSessionSandbox("s1") lazily probes lightweight sandbox capabilities only.
       const initSnap = PluginStateSnapshotSchema.parse(await plugin.rpc.getState());
       expect(initSnap.hostname).toBeTruthy();
       expect(initSnap.localServer.agents).toEqual([]);
-      expect(plugin.localServerManager.hasProbedSandboxCapabilities()).toBe(false);
-
-      const sandboxState = await plugin.rpc.getSessionSandbox("s1");
-      expect(plugin.localServerManager.hasProbedSandboxCapabilities()).toBe(true);
-      expect((await plugin.rpc.getState()).localServer.agents).toEqual([]);
-      expect(sandboxState.canEnforceNoneNetwork).toBe(true);
-      expect(sandboxState.backend).toBe(
-        process.platform === "darwin" ? "seatbelt" : "bubblewrap",
-      );
 
       await remoteServer1.start();
       const srv1State = remoteServer1.getState();
@@ -676,8 +662,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
         username: "admin",
         authMode: "password",
         password: adminPassword1,
-        tools: "client",
-        placement: "inside",
       });
 
       const credKey = getRemotePasswordCredentialKey("prod-box");
@@ -749,12 +733,8 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
         expect(entry.runtime).toBeUndefined();
         expect(entry.catalogId).toBe(resolveAcpCatalogId(agent.id));
         expect(entry.env).toEqual({ AGENT_REMOTE_CONFIG: perCardPath });
-        const placementIdx = entry.args.indexOf("--placement");
-        expect(placementIdx).toBeGreaterThan(-1);
-        const expectedPlacement = agent.agentPlacement.includes("inside")
-          ? "inside"
-          : "outside";
-        expect(entry.args[placementIdx + 1]).toBe(expectedPlacement);
+        expect(entry.args).not.toContain("--placement");
+        expect(entry.args.slice(-2)).toEqual(["--tools", "borrower"]);
       }
 
       // 3. Test credentials/updated event re-materializes 0600 file
@@ -789,8 +769,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
         username: "admin",
         authMode: "password",
         password: adminPassword2,
-        tools: "client",
-        placement: "outside",
       });
 
       await expect(plugin.rpc.probeRemoteServer("prod-box")).rejects.toThrow(
@@ -879,8 +857,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
           sshPort: 2222,
           webPort: 3000,
           exposeLocalRuntime: true,
-          localTools: "client",
-          preferSandboxPlacement: false,
         },
         localState: {
           status: "stopped",
@@ -890,7 +866,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
           sshFingerprint: null,
           initialAdminPassword: null,
           error: null,
-          sandboxAvailable: false,
           agents: [
             {
               id: "claude",
@@ -898,7 +873,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
               installed: true,
               via: "executable",
               version: "2.0.0",
-              agentPlacement: ["outside"],
             },
             {
               id: "antigravity",
@@ -906,7 +880,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
               installed: true,
               via: "executable",
               version: "1.0.0",
-              agentPlacement: ["outside"],
             },
             {
               id: "custom-agent",
@@ -914,7 +887,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
               installed: true,
               via: "executable",
               version: "1.0.0",
-              agentPlacement: ["outside"],
             },
           ],
         },
@@ -928,8 +900,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
             port: 2222,
             username: "admin",
             authMode: "password",
-            tools: "client",
-            placement: "outside",
             agents: [
               {
                 id: "grok",
@@ -937,7 +907,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
                 installed: true,
                 via: "executable",
                 version: "1.0.0",
-                agentPlacement: ["outside"],
               },
               {
                 id: "codex",
@@ -945,7 +914,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
                 installed: true,
                 via: "executable",
                 version: "1.0.0",
-                agentPlacement: ["outside"],
               },
               {
                 id: "pi",
@@ -953,7 +921,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
                 installed: true,
                 via: "executable",
                 version: "1.0.0",
-                agentPlacement: ["outside"],
               },
             ],
           },
@@ -1006,8 +973,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
           sshPort,
           webPort,
           exposeLocalRuntime: false,
-          localTools: "client",
-          preferSandboxPlacement: true,
         },
       },
       autoStart: true,
@@ -1048,8 +1013,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
           sshPort: sshPort2,
           webPort: webPort2,
           exposeLocalRuntime: false,
-          localTools: "client",
-          preferSandboxPlacement: true,
         },
       },
       autoStart: false,
@@ -1100,24 +1063,7 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
     expect(fs.readFileSync(skillPath, "utf8").trim().length).toBeGreaterThan(0);
   });
 
-  it("auto-prefers inside placement for remote agents supporting inside and always passes --tools client for DSH workspaces", async () => {
-    const { buildManagedAcpEntries, resolveRemoteEffectivePlacement } = await import(
-      "../src/index.ts"
-    );
-
-    expect(
-      resolveRemoteEffectivePlacement(
-        { placement: "outside" },
-        { agentPlacement: ["outside", "inside"] },
-      ),
-    ).toBe("inside");
-    expect(
-      resolveRemoteEffectivePlacement(
-        { placement: "inside" },
-        { agentPlacement: ["outside"] },
-      ),
-    ).toBe("outside");
-
+  it("requests only the borrower workspace for each remote agent", () => {
     const entries = buildManagedAcpEntries({
       binaryPath: "/usr/local/bin/agent-remote",
       localConfig: {
@@ -1126,8 +1072,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
         sshPort: 2222,
         webPort: 3000,
         exposeLocalRuntime: false,
-        localTools: "client",
-        preferSandboxPlacement: true,
       },
       localState: {
         status: "stopped",
@@ -1138,7 +1082,6 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
         initialAdminPassword: null,
         error: null,
         agents: [],
-        sandboxAvailable: true,
       },
       localDataDir: "/tmp/ar-local",
       remoteCards: [
@@ -1149,22 +1092,18 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
           host: "gpu.internal:2222",
           username: "dev",
           authMode: "password",
-          tools: "sandbox",
-          placement: "outside",
           agents: [
             {
               id: "claude",
               name: "Claude",
               via: "executable",
               version: "1.0.0",
-              agentPlacement: ["outside", "inside"],
             },
             {
               id: "codex",
               name: "Codex",
               via: "executable",
               version: "1.0.0",
-              agentPlacement: ["outside"],
             },
           ],
         },
@@ -1181,9 +1120,7 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
       "--agent",
       "claude",
       "--tools",
-      "client",
-      "--placement",
-      "inside",
+      "borrower",
     ]);
     expect(entries["ar-gpu-box-codex"]?.args).toEqual([
       "connect",
@@ -1194,9 +1131,7 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
       "--agent",
       "codex",
       "--tools",
-      "client",
-      "--placement",
-      "outside",
+      "borrower",
     ]);
   });
 });

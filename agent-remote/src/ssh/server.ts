@@ -483,7 +483,7 @@ export async function startSshGatewayServer(
                   options.probeAgents ??
                   (() => probeHostAgents({ runtimes: options.runtimes }));
                 const resolveHostApiKey =
-                  options.resolveHostApiKey ?? resolveHostStaticApiKeyForAgent;
+                  options.resolveHostApiKey ?? ((id: string) => resolveHostStaticApiKeyForAgent(id, { strict: true }));
                 const [probed, settings] = await Promise.all([
                   probeFn(),
                   Promise.resolve(getServerSettingsRaw(options.db)),

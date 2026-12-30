@@ -55,10 +55,9 @@ describe("Borrower background remote refresh", () => {
       name: string;
       via: "executable";
       version: string;
-      agentPlacement: ("outside" | "inside")[];
       allowedModels?: string[];
     }> = [
-      { id: "claude", name: "Claude Code", via: "executable" as const, version: "2.1.0", agentPlacement: ["outside" as const] },
+      { id: "claude", name: "Claude Code", via: "executable" as const, version: "2.1.0" },
     ];
 
     const fakeBin = path.join(dshHome, "fake-agent-remote.sh");
@@ -89,8 +88,6 @@ describe("Borrower background remote refresh", () => {
           username: "alice",
           authMode: "identity",
           fingerprint: "SHA256:abc",
-          tools: "client",
-          placement: "outside",
           agents: [],
         },
         {
@@ -101,8 +98,6 @@ describe("Borrower background remote refresh", () => {
           port: 2223,
           username: "bob",
           authMode: "password",
-          tools: "client",
-          placement: "outside",
           agents: [],
         },
       ],
@@ -126,15 +121,20 @@ describe("Borrower background remote refresh", () => {
     expect(throttled).toEqual({ refreshed: false, changed: false });
 
     // 4. force: true after 2s safety floor -> probes again, unchanged -> changed=false
+    fs.writeFileSync(stateFile, JSON.stringify({
+      hostKeyFingerprint: "SHA256:abc",
+      agents: returnedAgents.map(a => ({ ...a, agentPlacement: ["outside", "inside"] })),
+    }));
     const forced = await mgr.refreshEnabledCards({ force: true, now: 103_000 });
     expect(forced).toEqual({ refreshed: true, changed: false });
+    expect(mgr.listCards()[0]?.agents).toEqual(returnedAgents);
     probeCalls = fs.readFileSync(countFile, "utf8").trim().split("\n").filter(Boolean).length;
     expect(probeCalls).toBe(2);
 
     // 5. After 5s cooldown with new agent added -> changed=true
     returnedAgents = [
       ...returnedAgents,
-      { id: "codex", name: "Codex", via: "executable", version: "0.180.0", agentPlacement: ["outside"], allowedModels: ["gpt-6.2-sol", "gpt-6.3-astra"] },
+      { id: "codex", name: "Codex", via: "executable", version: "0.180.0", allowedModels: ["gpt-6.2-sol", "gpt-6.3-astra"] },
     ];
     fs.writeFileSync(stateFile, JSON.stringify({ host: "127.0.0.1:2222", username: "alice", hostKeyFingerprint: "SHA256:abc", agents: returnedAgents }));
     const updated = await mgr.refreshEnabledCards({ now: 110_000 });
@@ -179,15 +179,12 @@ describe("Borrower background remote refresh", () => {
         agentRemote: {
           getState: async () => ({
             settings: {
-              sandboxFeatureEnabled: false,
               localServer: {
                 enabled: false,
                 baseIp: "127.0.0.1",
                 sshPort: 2222,
                 webPort: 3000,
                 exposeLocalRuntime: true,
-                localTools: "client",
-                preferSandboxPlacement: true,
               },
               remoteServers: [],
             },
@@ -199,7 +196,6 @@ describe("Borrower background remote refresh", () => {
             dshRemoteHost: { installed: false, registered: false, deviceId: null, hostname: null, streamAuthorized: null },
             dshRemoteClient: { installed: false, available: false },
             networkInterfaces: [],
-            sandboxCapabilities: { platform: "linux", canEnforceNoneNetwork: false, canEnforcePublicOnlyNetwork: false, backends: [] },
             sharedMembers: [],
           }),
           refreshRemoteServers: async (opts?: { force?: boolean }) => {
@@ -246,7 +242,6 @@ describe("Borrower background remote refresh", () => {
       name: "Codex",
       via: "executable",
       version: "0.180.0",
-      agentPlacement: ["outside"],
       allowedModels: ["gpt-6.2-sol"],
     });
     expect(parsed.allowedModels).toEqual(["gpt-6.2-sol"]);
@@ -260,8 +255,6 @@ describe("Borrower background remote refresh", () => {
         sshPort: 2222,
         webPort: 3000,
         exposeLocalRuntime: false,
-        localTools: "client",
-        preferSandboxPlacement: true,
       },
       localState: {
         status: "stopped",
@@ -272,7 +265,6 @@ describe("Borrower background remote refresh", () => {
         initialAdminPassword: null,
         error: null,
         agents: [],
-        sandboxAvailable: false,
       },
       localDataDir: "/tmp/local",
       remoteCards: [
@@ -284,15 +276,12 @@ describe("Borrower background remote refresh", () => {
           port: 2222,
           username: "alice",
           authMode: "password",
-          tools: "client",
-          placement: "outside",
           agents: [
             {
               id: "codex",
               name: "Codex",
               via: "executable",
               version: "0.180.0",
-              agentPlacement: ["outside"],
               allowedModels: ["gpt-6.3-astra", "gpt-6.2-sol"],
             },
             {
@@ -300,7 +289,6 @@ describe("Borrower background remote refresh", () => {
               name: "Claude Code",
               via: "executable",
               version: "2.1.0",
-              agentPlacement: ["outside"],
             },
           ],
         },
@@ -349,15 +337,12 @@ describe("Borrower background remote refresh", () => {
         agentRemote: {
           getState: async () => ({
             settings: {
-              sandboxFeatureEnabled: false,
               localServer: {
                 enabled: false,
                 baseIp: "127.0.0.1",
                 sshPort: 2222,
                 webPort: 3000,
                 exposeLocalRuntime: false,
-                localTools: "client",
-                preferSandboxPlacement: true,
               },
               remoteServers: [],
             },
@@ -369,7 +354,6 @@ describe("Borrower background remote refresh", () => {
             dshRemoteHost: { installed: false, registered: false, deviceId: null, hostname: null, streamAuthorized: null },
             dshRemoteClient: { installed: false, available: false },
             networkInterfaces: [],
-            sandboxCapabilities: { platform: "linux", canEnforceNoneNetwork: false, canEnforcePublicOnlyNetwork: false, backends: [] },
             sharedMembers: [],
           }),
           refreshRemoteServers: async (opts?: { force?: boolean }) => {

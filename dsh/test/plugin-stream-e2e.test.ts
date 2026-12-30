@@ -328,7 +328,7 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
             id: "lab-p2p", name: "Legacy", enabled: true, transport: "dsh-remote-p2p",
             host: "dsh-remote://dev-lab-gpu:3000", dshRemoteDeviceId: "dev-lab-gpu",
             dshRemoteWebPort: 3000, fingerprint: sshServer.hostKeyFingerprint,
-            username: "alice", authMode: "password", tools: "client", placement: "outside", agents: [],
+            username: "alice", authMode: "password", agents: [],
           }],
           localServer: {
             enabled: false,
@@ -336,12 +336,9 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
             sshPort: 2222,
             webPort: 3000,
             exposeLocalRuntime: false,
-            localTools: "client",
-            preferSandboxPlacement: false,
           },
         },
         autoStart: true,
-        sandboxCapabilitiesOverride: { canEnforceNoneNetwork: false },
       });
 
       try {
@@ -360,8 +357,6 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
           transport: "dsh-remote-p2p",
           host: "",
           dshRemoteDeviceId: "dev-lab-gpu",
-          tools: "client",
-          placement: "outside",
         });
 
         expect(migrated.settings.remoteServers[0]?.dshRemoteWebPort).toBeUndefined();
@@ -545,7 +540,6 @@ it("switches SSH and Remote independently without restarting live streams", asyn
     dshHome: home,
     initialConfig: { binaryPath: process.env.TEST_AGENT_REMOTE_BIN || createAgentRemoteCliShim(home) },
     autoStart: false,
-    sandboxCapabilitiesOverride: { canEnforceNoneNetwork: false },
   });
   try {
     const { rpc } = plugin;

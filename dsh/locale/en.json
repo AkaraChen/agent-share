@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Agent Share",
-    "description": "Share local agents, connect to remote agents, and isolate file access and commands in a session sandbox."
+    "description": "Share local agents like Claude Code and Codex or connect to a friend’s agents via Direct IP or DS Harness Remote."
   },
   "nav": {
     "title": "Agent Share"
@@ -78,8 +78,6 @@
     "exposeRuntimeTitle": "Use local agents in DSH",
     "exposeRuntimeDescription": "Requires",
     "downloadComponent": "Download Component",
-    "toolsClient": "Local",
-    "toolsSandbox": "Remote sandbox",
     "openDashboard": "Dashboard",
     "initialPasswordLabel": "Initial password",
     "copyPassword": "Copy",
@@ -142,10 +140,6 @@
       "switchToIdentity": "Use SSH key",
       "switchToPassword": "Use password",
       "advancedOptions": "More options",
-      "tools": "Files",
-      "placement": "Runtime",
-      "placementOutside": "Standard",
-      "placementInside": "Sandbox",
       "cancel": "Cancel",
       "save": "Save",
       "generateInvite": "Generate invitation code",
@@ -172,28 +166,6 @@
       "streamAuth": "On the selected device, enable DS Harness Remote under Share Local Agents. Then open DS Harness Remote settings → Third-party plugin access on that device and allow the sshDevice stream for dsh-agent-share.",
       "migrate": "Update Remote and agent-remote on both devices, authorize dsh-agent-share, then save again to remove the old port."
     }
-  },
-  "sandbox": {
-    "pillLabel": "Sandbox",
-    "purposeShort": "Restricts access to this workspace and hides ~/.ssh & host keys",
-    "purposeDescription": "Restricts file access to this workspace, hides ~/.ssh & host keys, and sandboxes command execution.",
-    "networkNone": "Offline",
-    "networkPublicOnly": "Public only · LAN blocked",
-    "allowNetwork": "Allow public network (block LAN)",
-    "menuOpenPanel": "Details & activity",
-    "menuTurnOff": "Turn off sandbox",
-    "workspaceLabel": "Workspace",
-    "networkPolicyLabel": "Network policy",
-    "featureSectionTitle": "Session Sandbox",
-    "featureSectionDescription": "Show a sandbox toggle in the composer to limit file and network access.",
-    "panelTitle": "Sandbox",
-    "guideTitle": "Sandbox",
-    "guideDescription": "Isolate file and command execution",
-    "activityTitle": "Activity",
-    "clearActivity": "Clear",
-    "activityEmpty": "No activity yet",
-    "noSession": "Open a session to use sandbox.",
-    "binaryNotReadyHint": "Please go to Settings -> Agent Share to download the sandbox component first."
   },
   "members": {
     "title": "Shared Members",

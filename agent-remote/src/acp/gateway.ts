@@ -1682,7 +1682,7 @@ export async function serveAcpOverChannel(
         },
         agentInfo: {
           name: "agent-remote",
-          version: "0.2.2",
+          version: "0.2.3",
         },
       };
     })

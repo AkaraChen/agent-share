@@ -30,7 +30,6 @@ import {
 } from "../shared/types.ts";
 import {
   formatRemoteHostAddress,
-  resolveRemoteEffectivePlacement,
   sanitizeIdSlug,
 } from "./remote-servers.ts";
 
@@ -101,7 +100,7 @@ export function buildManagedAcpEntries(
     return entries;
   }
 
-  // 1. Local sandboxed runtime entries: ar-local-<agentId>
+  // 1. Local runtime entries: ar-local-<agentId>
   if (localConfig.exposeLocalRuntime) {
     const enabledFilter = Array.isArray(localConfig.enabledLocalAgents)
       ? new Set(localConfig.enabledLocalAgents)
@@ -109,10 +108,6 @@ export function buildManagedAcpEntries(
     for (const agent of localState.agents) {
       if (agent.installed === false || agent.id === "dsh") continue;
       if (enabledFilter && !enabledFilter.has(agent.id)) continue;
-      const supportsInside =
-        localState.sandboxAvailable && agent.agentPlacement.includes("inside");
-      const placement =
-        localConfig.preferSandboxPlacement && supportsInside ? "inside" : "outside";
       const entryId = formatAcpEntryId("local", agent.id);
       const catalogId = resolveAcpCatalogId(agent.id);
       // Set `catalogId` for DSH registry icon resolution; NEVER set `runtime`
@@ -125,9 +120,7 @@ export function buildManagedAcpEntries(
           "--agent",
           agent.id,
           "--tools",
-          "client",
-          "--placement",
-          placement,
+          "borrower",
           "--data-dir",
           localDataDir,
         ],
@@ -145,7 +138,6 @@ export function buildManagedAcpEntries(
     const hostAddr = resolvedHost ?? formatRemoteHostAddress(card.host, card.port);
     const clientConfigPath = getCardClientConfigPath(card.id);
     for (const agent of card.agents) {
-      const placement = resolveRemoteEffectivePlacement(card, agent);
       const entryId = formatAcpEntryId(card.id, agent.id);
       const args = [
         "connect",
@@ -156,9 +148,7 @@ export function buildManagedAcpEntries(
         "--agent",
         agent.id,
         "--tools",
-        "client",
-        "--placement",
-        placement,
+        "borrower",
       ];
 
       if (card.authMode === "identity" && card.identityPath) {
@@ -269,7 +259,7 @@ function mergeManagedAgents(
 
   const nextAgents: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(existingAgents)) {
-    const { command, args } = (value ?? {}) as Partial<AcpAdapterAgentEntry>;
+    const { command, args, env } = (value ?? {}) as Partial<AcpAdapterAgentEntry>;
     const managedLocalEntry =
       LOCAL_MANAGED_ENTRY_RE.test(key) &&
       typeof command === "string" &&
@@ -277,8 +267,18 @@ function mergeManagedAgents(
       args[0] === "local" &&
       args.includes("--agent") &&
       args.includes("--data-dir");
+    // A previous plugin instance may have written a custom binary name.
+    // Recognize its per-card config even before the first sync in this process.
+    const managedRemoteEntry =
+      key.startsWith(ACP_ENTRY_PREFIX) &&
+      typeof command === "string" &&
+      Array.isArray(args) &&
+      args[0] === "connect" &&
+      args.includes("--agent") &&
+      typeof env?.AGENT_REMOTE_CONFIG === "string" &&
+      /[\\/]agent-remote[\\/]clients[\\/][a-z0-9-]+\.json$/i.test(env.AGENT_REMOTE_CONFIG);
     const managed =
-      managedLocalEntry ||
+      managedLocalEntry || managedRemoteEntry ||
       (key.startsWith(ACP_ENTRY_PREFIX) &&
         typeof command === "string" &&
         (previous[key]?.command === command || /(?:^|[\\/])agent-remote(?:\.exe)?$/i.test(command)) &&
@@ -630,7 +630,7 @@ function createAcpSubagentProvider(
         try {
           await rpcRequest("initialize", {
             protocolVersion: 1,
-            clientInfo: { name: "dsh-agent-share", version: "0.2.2" },
+            clientInfo: { name: "dsh-agent-share", version: "0.2.3" },
             clientCapabilities: {},
           });
           const newSessionRes = await rpcRequest("session/new", {

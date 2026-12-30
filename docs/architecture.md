@@ -32,6 +32,14 @@
 - **Web 前端 ↔ 控制面后端**：前端用 `hc<AppType>` 调 Hono RPC，Cookie 走 Better-Auth，与 SSH 共用用户表。
 - **单二进制 ↔ 内嵌资产**：构建期内嵌前端、SQL 迁移、MXC 与 Rust N-API，运行时从 `$bunfs` 自释放。
 
+## Agent Share 的工作区入口
+
+DSH 通过 `agents` 和 `remote-agents` 的 `--json --catalog` 获取可用 Agent 和成员可用的模型。本机扫描只列出已安装的 Agent。主会话和子 Agent 共用 `local` 或 `connect` 的启动参数，`--tools borrower` 表示工具使用借用方工作区。执行位置由 `agent-remote` 在启动时选择。
+
+- 本机按静态凭据和可用的断网后端选择。远端在同一条已认证 SSH 连接上请求 `acp-agents`，按当前成员可用的执行方式选择。有 `inside` 时优先使用，只有明确支持宿主机执行时才可选 `outside`。探测失败、结果不明确或隔离启动失败都会中止请求。
+- SSH 执行命令仍传 `--tools client` 和具体位置。独立 CLI 原有的 `--tools client|sandbox`、默认 `outside` 和显式 `--placement` 保持兼容。旧客户端会拒绝无法识别的 `borrower`，避免按旧默认值启动。
+- DSH 内置模型的会话工具由 DSH 自身权限控制，升级前的会话绑定不再生效。
+
 ## 2×2 执行矩阵
 
 | Agent 位置 | Tool 位置 | 约束与行为 |

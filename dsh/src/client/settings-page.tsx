@@ -40,10 +40,6 @@ import {
 } from "../shared/types.ts";
 import { MemberModelRow, useMemberModels } from "./member-models.tsx";
 import { getLocaleBundle, type LocaleBundle } from "./i18n.ts";
-import {
-  emitSandboxBinaryReady,
-  emitSandboxFeatureEnabled,
-} from "./sandbox-bus.ts";
 
 export interface AgentRemoteSettingsPageProps {
   onOpenRemoteSettings?: () => void;
@@ -664,8 +660,6 @@ function RemoteServerEditor({
           ? { identityPath: identityPath.trim() }
           : {}),
         ...(fingerprint.trim() ? { fingerprint: fingerprint.trim() } : {}),
-        tools: "client",
-        placement: "inside",
       });
       if (saved) onClose();
     } catch (err) {
@@ -1654,7 +1648,7 @@ function SharedMemberEditor({
   );
 }
 
-type RowKey = "local" | "runtime" | "sandbox" | `remote:${string}`;
+type RowKey = "local" | "runtime" | `remote:${string}`;
 type RowAction = "probe" | "toggle" | "save" | "delete";
 
 export function AgentRemoteSettingsPage({
@@ -1699,19 +1693,13 @@ export function AgentRemoteSettingsPage({
     };
   }, []);
 
-  const syncDrafts = React.useCallback((next: PluginStateSnapshot) => {
-    setSnapshot(next);
-    emitSandboxFeatureEnabled(Boolean(next.settings.sandboxFeatureEnabled));
-    emitSandboxBinaryReady(next.binary.state === "ready");
-  }, []);
-
   React.useEffect(() => {
     let active = true;
     void api
       .getState()
       .then((res) => {
         if (!active) return;
-        syncDrafts(res);
+        setSnapshot(res);
         // Trigger 2: silently refresh enabled remote servers when opening settings (throttled on host).
         if (
           res.settings.remoteServers.some((srv) => srv.enabled) &&
@@ -1722,7 +1710,7 @@ export function AgentRemoteSettingsPage({
             .then((refreshRes) => {
               if (!active || !refreshRes.changed) return;
               return api.getState().then((updated) => {
-                if (active) syncDrafts(updated);
+                if (active) setSnapshot(updated);
               });
             })
             .catch(() => {
@@ -1736,7 +1724,7 @@ export function AgentRemoteSettingsPage({
     return () => {
       active = false;
     };
-  }, [api, syncDrafts]);
+  }, [api]);
 
   const binaryState = snapshot?.binary.state;
   const shouldPollBinary =
@@ -1761,7 +1749,6 @@ export function AgentRemoteSettingsPage({
               ? { localServer: res.localServer, syncedEntryIds: res.syncedEntryIds }
               : {}),
           } : res);
-          emitSandboxBinaryReady(res.binary.state === "ready");
         })
         .catch(() => {
           // Ignore transient poll errors
@@ -1779,7 +1766,7 @@ export function AgentRemoteSettingsPage({
     setDialogFailure(undefined);
     try {
       const next = await fn();
-      syncDrafts(next);
+      setSnapshot(next);
       return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1787,7 +1774,7 @@ export function AgentRemoteSettingsPage({
       else setErrorMsg(message);
       try {
         const refreshed = await api.getState();
-        syncDrafts(refreshed);
+        setSnapshot(refreshed);
       } catch {
         // Ignore refresh error
       }
@@ -1808,19 +1795,8 @@ export function AgentRemoteSettingsPage({
     setPendingRows(prev => ({ ...prev, [key]: action }));
     setRowErrors(prev => ({ ...prev, [key]: "" }));
     const merge = (next: PluginStateSnapshot) => {
-      if (key === "sandbox") emitSandboxFeatureEnabled(Boolean(next.settings.sandboxFeatureEnabled));
-      if (key === "runtime" || key === "sandbox" || key === "local") {
-        emitSandboxBinaryReady(next.binary.state === "ready");
-      }
       setSnapshot(prev => {
         if (!prev) return next;
-        if (key === "sandbox") {
-          return {
-            ...prev,
-            binary: next.binary,
-            settings: { ...prev.settings, sandboxFeatureEnabled: next.settings.sandboxFeatureEnabled },
-          };
-        }
         if (key === "runtime") {
           return {
             ...prev,
@@ -1986,7 +1962,7 @@ export function AgentRemoteSettingsPage({
     setErrorMsg(null);
     void api
       .ensureBinary()
-      .then(syncDrafts)
+      .then(setSnapshot)
       .catch((err) => {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       })
@@ -2260,9 +2236,6 @@ export function AgentRemoteSettingsPage({
         .ar-feature-header > h3 { overflow-wrap: anywhere; }
         .ar-feature-header > span { display: flex; }
         .ar-settings-features > section.ar-feature-expanded { gap: 10px; }
-        .ar-settings-features > section + section {
-          border-top: 0.5px solid var(--dsw-alias-border-l2);
-        }
         .ar-local-agent-list {
           display: flex;
           flex-direction: column;
@@ -2954,24 +2927,6 @@ export function AgentRemoteSettingsPage({
               </>
             )}
             {rowErrors.runtime && <span role="alert" style={styles.errorText}>{rowErrors.runtime}</span>}
-          </section>
-
-          <section data-testid="sandbox-feature-section" aria-busy={Boolean(pendingRows.sandbox)}>
-            <div className="ar-feature-header">
-              <h3 style={styles.itemTitle}>{t.sandbox.featureSectionTitle}</h3>
-              <span data-testid="sandbox-feature-switch">
-                <Switch
-                  checked={Boolean(settings.sandboxFeatureEnabled)}
-                  disabled={Boolean(pendingRows.sandbox)}
-                  label={t.sandbox.featureSectionTitle}
-                  onChange={(next) =>
-                    void runRowAction("sandbox", "toggle", () => api.setSandboxFeatureEnabled(next))
-                  }
-                />
-              </span>
-            </div>
-            <span style={styles.muted}>{t.sandbox.featureSectionDescription}</span>
-            {rowErrors.sandbox && <span role="alert" style={styles.errorText}>{rowErrors.sandbox}</span>}
           </section>
         </div>
       </SettingsGroup>

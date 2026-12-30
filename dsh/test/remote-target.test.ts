@@ -11,7 +11,7 @@ import { mockRemote } from "./stream-fixture.ts";
 const card: RemoteServerCard = {
   id: "test", name: "Test", enabled: true, transport: "dsh-remote-p2p",
   dshRemoteDeviceId: "B", host: "never-direct", username: "admin",
-  authMode: "password", placement: "outside", tools: "client", agents: [],
+  authMode: "password", agents: [],
 };
 
 function dial(manager: DshRemoteP2pBridgeManager, address: string) {

@@ -19,3 +19,12 @@ for (const lang of ["en", "zh"]) {
 }
 read(pkg.icon);
 read(resolve(root, pkg.main, "../../docs/SKILL.md"));
+
+// Check what DSH actually loads, including bundled schemas, client and Skill.
+// The README carries an upgrade notice and is intentionally excluded.
+for (const file of ["package.json", "docs/SKILL.md", "locale/en.json", "locale/zh.json",
+  ...[".", "./client", "./remote", "./typert"].map(entry => pkg.exports[entry])]) {
+  assert.doesNotMatch(read(file),
+    /sandbox|沙盒|--placement|agentPlacement|canEnforce(None|PublicOnly)Network|localTools|ui-sidebar-right/i,
+    `Retired runtime integration in ${file}`);
+}

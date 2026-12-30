@@ -1,8 +1,4 @@
-import type {
-  AgentPlacement,
-  RemoteTransportMode,
-  ToolsLocation,
-} from "./types.ts";
+import type { RemoteTransportMode } from "./types.ts";
 
 export interface ParsedShareUri {
   transport: RemoteTransportMode;
@@ -14,8 +10,6 @@ export interface ParsedShareUri {
   password?: string;
   name?: string;
   fingerprint?: string;
-  tools?: ToolsLocation;
-  placement?: AgentPlacement;
 }
 
 export interface BuildDirectShareUriOptions {
@@ -124,13 +118,6 @@ export function parseAgentRemoteShareUri(raw: string): ParsedShareUri | null {
   const fingerprint = fpRaw?.trim() || undefined;
   const nameRaw = parsed.searchParams.get("name") ?? undefined;
   const name = nameRaw?.trim() || undefined;
-  const toolsRaw = parsed.searchParams.get("tools");
-  const tools: ToolsLocation | undefined =
-    toolsRaw === "client" || toolsRaw === "sandbox" ? toolsRaw : undefined;
-  const placementRaw = parsed.searchParams.get("placement");
-  const placement: AgentPlacement | undefined =
-    placementRaw === "inside" || placementRaw === "outside" ? placementRaw : undefined;
-
   let password: string | undefined;
   if (parsed.password) {
     try {
@@ -166,8 +153,6 @@ export function parseAgentRemoteShareUri(raw: string): ParsedShareUri | null {
       ...(password ? { password } : {}),
       ...(name ? { name } : {}),
       ...(fingerprint ? { fingerprint } : {}),
-      ...(tools ? { tools } : {}),
-      ...(placement ? { placement } : {}),
     };
   }
 
@@ -191,7 +176,5 @@ export function parseAgentRemoteShareUri(raw: string): ParsedShareUri | null {
     ...(password ? { password } : {}),
     ...(name ? { name } : {}),
     ...(fingerprint ? { fingerprint } : {}),
-    ...(tools ? { tools } : {}),
-    ...(placement ? { placement } : {}),
   };
 }

@@ -37,12 +37,23 @@ function parsePlacementArg(raw: string | undefined): AgentPlacement {
   return val;
 }
 
-function parseToolsArg(raw: string | undefined): ToolsLocation {
-  const val = (raw ?? "client").trim();
-  if (val !== "client" && val !== "sandbox") {
-    throw new Error(`Invalid --tools value "${val}". Expected "client" or "sandbox".`);
+// A distinct, validated tools value also makes old binaries reject this
+// request. They ignore unknown switches and default to outside otherwise.
+function parseExecutionArgs(args: { tools?: string; placement?: string }): {
+  tools: ToolsLocation;
+  placement: AgentPlacement | "auto";
+} {
+  const tools = (args.tools ?? "client").trim();
+  if (tools === "borrower") {
+    return {
+      tools: "client",
+      placement: args.placement === undefined ? "auto" : parsePlacementArg(args.placement),
+    };
   }
-  return val;
+  if (tools !== "client" && tools !== "sandbox") {
+    throw new Error(`Invalid --tools value "${tools}". Expected "client", "borrower" or "sandbox".`);
+  }
+  return { tools, placement: parsePlacementArg(args.placement) };
 }
 
 async function readPasswordFromStdin(): Promise<string> {
@@ -406,12 +417,11 @@ const connectArgs = {
   },
   placement: {
     type: "string" as const,
-    description: 'Agent placement: "outside" (default) or "inside"',
-    default: "outside",
+    description: 'Override agent placement: "outside" or "inside" (default: auto for borrower, outside otherwise)',
   },
   tools: {
     type: "string" as const,
-    description: 'Tool execution location: "client" (default) or "sandbox"',
+    description: 'Workspace tools: "client" (default), "borrower" (client workspace with automatic agent placement), or "sandbox"',
     default: "client",
   },
   cwd: {
@@ -446,7 +456,7 @@ async function executeConnect(args: {
 }): Promise<void> {
   if (!args.host || !args.agent) {
     process.stderr.write(
-      "Usage: agent-remote connect --host <host:port> --user <username> --agent <agentId> [--placement outside|inside] [--tools client|sandbox] [--cwd <dir>] [--allow-home] [--identity <keyPath>]\n",
+      "Usage: agent-remote connect --host <host:port> --user <username> --agent <agentId> [--placement outside|inside] [--tools client|borrower|sandbox] [--cwd <dir>] [--allow-home] [--identity <keyPath>]\n",
     );
     process.exit(1);
   }
@@ -455,8 +465,7 @@ async function executeConnect(args: {
     host: args.host,
     username: args.user ?? "",
     agentId: args.agent,
-    placement: parsePlacementArg(args.placement),
-    tools: parseToolsArg(args.tools),
+    ...parseExecutionArgs(args),
     cwd: args.cwd,
     allowHome: Boolean(args["allow-home"]),
     identityPath: args.identity,
@@ -499,16 +508,8 @@ const localCommand = defineCommand({
       type: "string",
       description: "Local agent ID (e.g. claude, codex)",
     },
-    placement: {
-      type: "string",
-      description: 'Agent placement: "outside" (default) or "inside"',
-      default: "outside",
-    },
-    tools: {
-      type: "string",
-      description: 'Tool execution location: "client" (default) or "sandbox"',
-      default: "client",
-    },
+    placement: connectArgs.placement,
+    tools: connectArgs.tools,
     cwd: {
       type: "string",
       description: "Explicit workspace directory (optional; if omitted, deferred to session/new)",
@@ -527,7 +528,7 @@ const localCommand = defineCommand({
     const agentId = args.agent?.trim();
     if (!agentId) {
       process.stderr.write(
-        "Usage: agent-remote local --agent <agentId> [--placement outside|inside] [--tools client|sandbox] [--cwd <dir>] [--allow-home]\n",
+        "Usage: agent-remote local --agent <agentId> [--placement outside|inside] [--tools client|borrower|sandbox] [--cwd <dir>] [--allow-home]\n",
       );
       process.exit(1);
     }
@@ -538,8 +539,7 @@ const localCommand = defineCommand({
       const { runLocalAcpStdio } = await import("../acp/local.ts");
       const code = await runLocalAcpStdio({
         agentId,
-        placement: parsePlacementArg(args.placement),
-        tools: parseToolsArg(args.tools),
+        ...parseExecutionArgs(args),
         cwd: args.cwd,
         allowHome: Boolean(args["allow-home"]),
         dataDir: args["data-dir"],
@@ -554,12 +554,19 @@ const localCommand = defineCommand({
   },
 });
 
+const catalogArg = {
+  type: "boolean" as const,
+  description: "Return only the installed agent catalog as JSON",
+  default: false,
+};
+
 const agentsCommand = defineCommand({
   meta: {
     name: "agents",
     description: "Probe locally installed agents, static API keys, and sandbox capabilities",
   },
   args: {
+    catalog: catalogArg,
     json: {
       type: "boolean",
       description: "Output a single clean JSON line on stdout",
@@ -569,14 +576,17 @@ const agentsCommand = defineCommand({
   async run({ args }) {
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
-    const [{ buildAdminAgentList, probeHostAgents }, { resolveHostStaticApiKeyForAgent }, { probeSandboxCapabilities }] =
-      await Promise.all([
-        import("../agents/index.ts"),
-        import("../credentials/index.ts"),
-        import("../sandbox/index.ts"),
-      ]);
-
+    const { buildAdminAgentList, probeHostAgents } = await import("../agents/index.ts");
     const probed = await probeHostAgents();
+    // Listing installations for a picker needs neither credential extraction
+    // nor a backend probe. Keep the existing detailed CLI output for callers.
+    if (args.catalog) {
+      const agents = probed.filter(a => a.installed).map(({ id, name, via, version, installed }) =>
+        ({ id, name, via, version, installed }));
+      process.stdout.write(`${JSON.stringify({ agents })}\n`);
+      return;
+    }
+    const { probeSandboxCapabilities } = await import("../sandbox/index.ts");
     const agents = buildAdminAgentList(
       probed,
       {
@@ -584,7 +594,6 @@ const agentsCommand = defineCommand({
         publicSshHost: "",
         updatedAt: new Date(),
       },
-      resolveHostStaticApiKeyForAgent,
     );
     const sandbox = probeSandboxCapabilities();
 
@@ -615,6 +624,7 @@ const remoteAgentsCommand = defineCommand({
     description: "Probe effective agents on a remote agent-remote SSH gateway",
   },
   args: {
+    catalog: catalogArg,
     host: {
       type: "string",
       description: "Remote SSH host:port",
@@ -682,6 +692,12 @@ const remoteAgentsCommand = defineCommand({
         trustNewHostKey: Boolean(args["trust-new-host-key"]),
       });
 
+      if (args.catalog) {
+        const agents = result.agents.map(({ id, name, via, version, allowedModels }) =>
+          ({ id, name, via, version, allowedModels }));
+        process.stdout.write(`${JSON.stringify({ ...result, agents })}\n`);
+        return;
+      }
       if (args.json) {
         process.stdout.write(`${JSON.stringify(result)}\n`);
         return;
@@ -749,7 +765,7 @@ const netInterfacesCommand = defineCommand({
 export const mainCommand = defineCommand({
   meta: {
     name: "agent-remote",
-    version: "0.2.2",
+    version: "0.2.3",
     description: "Remote coding agent server & client over SSH + Machine-as-Tool MCP",
   },
   args: connectArgs,
@@ -782,14 +798,6 @@ if (import.meta.main) {
     await ensureKoffiAddonExtracted();
     const { runHiddenSandboxExec } = await import("../engine/sandbox-exec-runner.ts");
     const exitCode = await runHiddenSandboxExec(process.argv.slice(3));
-    process.exit(exitCode);
-  }
-
-  if (internalCmd === "__sandbox-worker") {
-    ensureNativeAssetsExtracted();
-    await ensureKoffiAddonExtracted();
-    const { runHiddenSandboxWorker } = await import("./sandbox-worker.ts");
-    const exitCode = await runHiddenSandboxWorker(process.argv.slice(3));
     process.exit(exitCode);
   }
 

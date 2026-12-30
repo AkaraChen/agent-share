@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -6,7 +5,6 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "bun:test";
 import {
   ACP_ADAPTER_PACKAGE,
-  DEFAULT_BINARY_VERSION,
   DEFAULT_LOCAL_SERVER_CONFIG,
   NPMMIRROR_REGISTRY_ACP_URL,
   NPM_REGISTRY_ACP_URL,
@@ -14,11 +12,8 @@ import {
   createAgentRemoteManageTool,
   createAgentRemotePlugin,
   getSharedMemberSecretCredentialKey,
-  mapPlatformAssetName,
   resolveRecommendedAcpAdapterSpec,
   satisfiesSemverRange,
-  type DshCommandInvocation,
-  type DshCommandResult,
   type DshPluginContext,
 } from "../src/index.ts";
 
@@ -59,107 +54,32 @@ afterEach(() => {
   }
 });
 
-describe("Stage 19 Path 1: Sandbox default off, no silent download on init(), async download on settings toggle, and composer guidance", () => {
-  it("defaults sandboxFeatureEnabled=false and exposeLocalRuntime=false, skips silent download on init(), blocks /sandbox on & setSessionSandbox when !binaryReady, and downloads asynchronously on setSandboxFeatureEnabled(true)", async () => {
-    const dshHome = createTempDir("dsh-stage19-p1-");
-    const fetchCalls: string[] = [];
-    const commands = new Map<
-      string,
-      (inv: DshCommandInvocation) => Promise<DshCommandResult> | DshCommandResult
-    >();
-
-    const fakeBinContent = Buffer.from(`#!/bin/sh\nif [ "$1" = "--version" ]; then echo ${DEFAULT_BINARY_VERSION}; exit 0; fi\necho '{\"agents\":[],\"sandbox\":{\"canEnforceNoneNetwork\":true}}'\n`);
-    const fakeBinHash = createHash("sha256").update(fakeBinContent).digest("hex");
-    const assetName = mapPlatformAssetName(process.platform, process.arch);
-
-    let releaseBinaryDownload: (() => void) | null = null;
-    const downloadGate = new Promise<void>((resolve) => {
-      releaseBinaryDownload = resolve;
-    });
-
-    const mockFetch = (async (input: string | URL | Request) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      fetchCalls.push(url);
-      if (url.endsWith("/SHA256SUMS")) {
-        return new Response(`${fakeBinHash}  ${assetName}\n`, { status: 200 });
-      }
-      if (url.endsWith(`/${assetName}`)) {
-        await downloadGate;
-        return new Response(fakeBinContent, {
-          status: 200,
-          headers: { "content-length": String(fakeBinContent.byteLength) },
-        });
-      }
-      return new Response("Not Found", { status: 404 });
-    }) as typeof fetch;
-
-    const ctx: DshPluginContext = {
+describe("Agent Share registration", () => {
+  it("starts without a runtime download or installing DSH sandbox tools and commands", async () => {
+    const dshHome = createTempDir("dsh-share-only-");
+    const tools: string[] = [];
+    const commands: string[] = [];
+    const ctx = {
       dshHomePath: () => dshHome,
-      commands: {
-        register(cmd) {
-          commands.set(cmd.name, cmd.handler);
-          return () => commands.delete(cmd.name);
-        },
-      },
+      tools: { register(tool: { name: string }) { tools.push(tool.name); } },
+      commands: { register(command: { name: string }) { commands.push(command.name); } },
     };
-
+    const calls: string[] = [];
     const plugin = await createAgentRemotePlugin(ctx, {
-      dshHome,
-      env: {},
-      fetchImpl: mockFetch,
-      dshRuntimeVersion: null,
-      detectNetworkInterfacesFn: async () => [],
+      dshHome, env: {}, dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [],
+      fetchImpl: (async (input: string) => {
+        calls.push(String(input));
+        return new Response(null, { status: 404 });
+      }) as typeof fetch,
     });
-
     try {
-      const initSnap = await plugin.init();
-
-      // 1. Defaults: sandboxFeatureEnabled=false, exposeLocalRuntime=false, ZERO network downloads on init()
-      expect(initSnap.settings.sandboxFeatureEnabled).toBe(false);
-      expect(DEFAULT_LOCAL_SERVER_CONFIG.exposeLocalRuntime).toBe(false);
-      expect(initSnap.settings.localServer.exposeLocalRuntime).toBe(false);
-      expect(initSnap.binary.state).toBe("idle");
-      expect(fetchCalls).toEqual([]);
-
-      // 2. When sandboxFeatureEnabled is turned on without binary:
-      //    - immediately persists sandboxFeatureEnabled=true
-      //    - triggers non-blocking background download (immediately transitions state out of idle)
-      const toggleSnap = await plugin.rpc.setSandboxFeatureEnabled(true);
-      expect(toggleSnap.settings.sandboxFeatureEnabled).toBe(true);
-      expect(["checking", "downloading"]).toContain(toggleSnap.binary.state);
-
-      const persisted = JSON.parse(fs.readFileSync(plugin.settingsFilePath, "utf8")) as {
-        sandboxFeatureEnabled?: boolean;
-      };
-      expect(persisted.sandboxFeatureEnabled).toBe(true);
-
-      // 3. While binary is still NOT ready on disk:
-      //    - getSessionSandbox reports binaryReady=false
-      //    - setSessionSandbox({ enabled: true }) rejects without triggering a new download
-      //    - /sandbox on returns friendly error pointing to Settings -> Agent Share
-      const beforeReady = await plugin.rpc.getSessionSandbox("sess-p1");
-      expect(beforeReady.binaryReady).toBe(false);
-      expect(beforeReady.enabled).toBe(false);
-
-      await expect(
-        plugin.rpc.setSessionSandbox("sess-p1", { enabled: true }),
-      ).rejects.toThrow(/Settings -> Agent Share/i);
-
-      const slashHandler = commands.get("sandbox")!;
-      const slashRes = await slashHandler({ rawInput: "on" });
-      expect(slashRes.kind).toBe("error");
-      expect(slashRes.text).toContain("Settings -> Agent Share");
-
-      // 4. Release download gate -> binary becomes ready and binaryReady flips to true
-      releaseBinaryDownload!();
-      for (let i = 0; i < 40; i += 1) {
-        if (plugin.binaryManager.getStatus().state === "ready") break;
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      expect(plugin.binaryManager.getStatus().state).toBe("ready");
-
-      const afterReady = await plugin.rpc.getSessionSandbox("sess-p1");
-      expect(afterReady.binaryReady).toBe(true);
+      const snap = await plugin.init();
+      expect(snap.settings.localServer.exposeLocalRuntime).toBe(false);
+      expect(snap.binary.state).toBe("idle");
+      expect(calls).toEqual([]);
+      expect(commands).toEqual([]);
+      expect(tools).toEqual(["agent_remote_manage"]);
+      expect(Object.keys(plugin.rpc).filter(name => /sandbox/i.test(name))).toEqual([]);
     } finally {
       await plugin.dispose();
     }
@@ -299,8 +219,6 @@ describe("Stage 19 Path 3: Loopback web-host, sharedMembers CRUD, and skill reda
           sshPort,
           webPort,
           exposeLocalRuntime: false,
-          localTools: "client",
-          preferSandboxPlacement: false,
         },
       },
       autoStart: true,

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Agent Share",
-    "description": "基于会话沙箱共享 DSH、Codex、Claude Code、Pi 等本地 Agent，也可通过 IP 直连或 DS Harness Remote 连接并使用远程 Agent。"
+    "description": "分享本机的 Claude Code、Codex 等 Agent，或通过 IP 直连、DS Harness Remote 使用朋友的 Agent。"
   },
   "nav": {
     "title": "Agent Share"
@@ -78,8 +78,6 @@
     "exposeRuntimeTitle": "在 DSH 中使用本机 Agent",
     "exposeRuntimeDescription": "依赖",
     "downloadComponent": "下载组件",
-    "toolsClient": "本机目录",
-    "toolsSandbox": "远端沙盒",
     "openDashboard": "管理面板",
     "initialPasswordLabel": "初始密码",
     "copyPassword": "复制",
@@ -142,10 +140,6 @@
       "switchToIdentity": "改用私钥",
       "switchToPassword": "改用密码",
       "advancedOptions": "更多选项",
-      "tools": "文件位置",
-      "placement": "运行方式",
-      "placementOutside": "常规",
-      "placementInside": "沙盒",
       "cancel": "取消",
       "save": "保存",
       "generateInvite": "生成邀请码",
@@ -172,28 +166,6 @@
       "streamAuth": "请在所选设备的「本地共享」中开启 DS Harness Remote，再到该设备的 DS Harness Remote 插件设置 → 第三方插件授权，允许 dsh-agent-share 的 sshDevice 流。",
       "migrate": "请更新两端的 Remote 和 agent-remote，授权 dsh-agent-share 后重新保存以移除旧端口。"
     }
-  },
-  "sandbox": {
-    "pillLabel": "沙盒",
-    "purposeShort": "仅允许读写当前工作区，自动屏蔽 ~/.ssh 等本机密钥",
-    "purposeDescription": "仅允许读写当前工作区，屏蔽 ~/.ssh 等本机密钥并接管命令执行。",
-    "networkNone": "完全断网",
-    "networkPublicOnly": "公网放行·禁内网",
-    "allowNetwork": "允许访问公网（禁内网）",
-    "menuOpenPanel": "沙盒详情与记录",
-    "menuTurnOff": "关闭当前会话沙盒",
-    "workspaceLabel": "工作目录",
-    "networkPolicyLabel": "网络策略",
-    "featureSectionTitle": "会话沙盒",
-    "featureSectionDescription": "在对话输入框提供沙盒开关，限制文件和网络访问。",
-    "panelTitle": "沙盒",
-    "guideTitle": "沙盒",
-    "guideDescription": "隔离文件读写与命令执行",
-    "activityTitle": "运行记录",
-    "clearActivity": "清空",
-    "activityEmpty": "暂无记录",
-    "noSession": "请在对话会话中使用。",
-    "binaryNotReadyHint": "请先前往「设置 → 插件 → Agent Share」完成沙盒组件下载"
   },
   "members": {
     "title": "共享成员",

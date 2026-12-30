@@ -27,6 +27,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { eq } from "drizzle-orm";
 import { Client as Ssh2Client, utils as sshUtils } from "ssh2";
+import { preferredAgentPlacement } from "../src/agents/index.ts";
 import { createAuth } from "../src/auth/index.ts";
 import { loginToRemote, openRemoteAcpSession } from "../src/client/index.ts";
 import { parseOpenSshPublicKey } from "../src/contracts/ssh-key.ts";
@@ -968,7 +969,7 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
       username: "alice",
       privateKey: fixture.alicePrivateKey,
       agentId: "test-agent",
-      placement: "outside",
+      placement: dsh ? "auto" : "outside",
       tools: "client",
       cwd: clientWorkspace,
       configPath: path.join(fixture.rootDir, "client-cfg.json"),
@@ -1178,6 +1179,48 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
       await fixture.close();
     }
   });
+
+  it("only selects host execution from an explicit host-only capability", () => {
+    expect(preferredAgentPlacement("codex", ["outside"])).toBe("outside");
+    expect(preferredAgentPlacement("codex", ["inside"])).toBe("inside");
+    expect(preferredAgentPlacement("codex", ["outside", "inside"])).toBe("inside");
+    for (const invalid of [undefined, [], "outside", ["outside", "unknown"]]) {
+      expect(() => preferredAgentPlacement("codex", invalid)).toThrow("Cannot determine placement");
+    }
+  });
+
+  it("does not retry outside on failed discovery or loss of the advertised static key", async () => {
+    let calls = 0;
+    const fixture = await setupServerFixture({
+      resolveHostApiKey: () => {
+        calls++;
+        if (calls === 1) throw new Error("credential discovery unavailable");
+        if (calls === 2) {
+          return { provider: "openai", apiKey: "fixture", source: "fixture", upstreamBaseUrl: "https://example.invalid" };
+        }
+        return null;
+      },
+    });
+    try {
+      const connect = (agentId: string) => openRemoteAcpSession({
+        host: `127.0.0.1:${fixture.sshServer.port}`,
+        username: "alice",
+        privateKey: fixture.alicePrivateKey,
+        configPath: path.join(fixture.rootDir, "config.json"),
+        cwd: fixture.rootDir,
+        agentId,
+        placement: "auto",
+      });
+      await expect(connect("test-agent")).rejects.toThrow("credential discovery unavailable");
+      expect(calls).toBe(1);
+      if (probeSandboxCapabilities().canEnforceNoneNetwork) {
+        await expect(connect("test-agent")).rejects.toThrow("Unable to exec");
+      }
+      await expect(connect("not-advertised")).rejects.toThrow("Cannot determine placement");
+    } finally {
+      await fixture.close();
+    }
+  }, 15_000);
 
   it("enforces static API key for placement=inside and runs inside real MXC bubblewrap via UDS relay to StaticApiKeyProxy", async () => {
     const caps = probeSandboxCapabilities();

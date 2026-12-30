@@ -32,21 +32,12 @@ function createFakeOarBinary(
   options: {
     filename?: string;
     logFile: string;
-    probeOutput?: Record<string, unknown>;
     agents?: ProbedAgentInfo[];
   },
 ): string {
   const binDir = path.join(dir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   const binPath = path.join(binDir, options.filename ?? "agent-remote");
-  const probeJson = JSON.stringify(
-    options.probeOutput ?? {
-      canEnforceNoneNetwork: true,
-      canEnforcePublicOnlyNetwork: false,
-      backends: [{ backend: "bubblewrap" }],
-      publicOnlyUnavailableReason: null,
-    },
-  );
   const agentsJson = JSON.stringify({
     agents: options.agents ?? [
       {
@@ -55,7 +46,6 @@ function createFakeOarBinary(
         installed: true,
         via: "executable",
         version: "0.3.0",
-        agentPlacement: ["outside"],
       },
       {
         id: "claude",
@@ -63,7 +53,6 @@ function createFakeOarBinary(
         installed: true,
         via: "executable",
         version: "2.1.0",
-        agentPlacement: ["inside", "outside"],
       },
       {
         id: "codex",
@@ -71,23 +60,12 @@ function createFakeOarBinary(
         installed: true,
         via: "executable",
         version: "1.4.0",
-        agentPlacement: ["inside", "outside"],
       },
     ],
-    sandbox: {
-      canEnforceNoneNetwork: true,
-      canEnforcePublicOnlyNetwork: false,
-      backends: [{ backend: "bubblewrap" }],
-      publicOnlyUnavailableReason: null,
-    },
   });
 
   const script = `#!/bin/sh
 echo "$*" >> ${JSON.stringify(options.logFile)}
-if [ "$1" = "probe" ]; then
-  printf '%s\n' '${probeJson}'
-  exit 0
-fi
 if [ "$1" = "agents" ]; then
   printf '%s\n' '${agentsJson}'
   exit 0
@@ -129,21 +107,11 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
     }
   });
 
-  it("never invokes probeLocalAgents on init(), ensureBinary(), or setSandboxFeatureEnabled(true) when default off, and supports nested probe output", async () => {
+  it("does not probe the machine on init() or ensureBinary() with local features off", async () => {
     const dir = createTempDir("dsh-no-silent-probe-");
     const logFile = path.join(dir, "invocations.log");
     const binPath = createFakeOarBinary(dir, {
       logFile,
-      // Nested sandbox shape (like stage19 mock binary)
-      probeOutput: {
-        agents: [],
-        sandbox: {
-          canEnforceNoneNetwork: true,
-          canEnforcePublicOnlyNetwork: true,
-          backends: [{ backend: "seatbelt" }],
-          publicOnlyUnavailableReason: null,
-        },
-      },
     });
 
     const plugin = await createAgentRemotePlugin(
@@ -155,7 +123,6 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
         detectNetworkInterfacesFn: async () => [],
         initialConfig: {
           binaryPath: binPath,
-          sandboxFeatureEnabled: false,
           localServer: {
             ...DEFAULT_LOCAL_SERVER_CONFIG,
             enabled: false,
@@ -168,22 +135,12 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
     try {
       const initSnap = await plugin.init();
       expect(initSnap.localServer.agents).toEqual([]);
-      expect(plugin.localServerManager.hasProbedSandboxCapabilities()).toBe(false);
       expect(readLogLines(logFile)).toEqual([]);
 
       // ensureBinary() with everything off -> zero probeLocalAgents calls
       const ensuredSnap = await plugin.rpc.ensureBinary();
       expect(ensuredSnap.localServer.agents).toEqual([]);
       expect(readLogLines(logFile)).toEqual([]);
-
-      // setSandboxFeatureEnabled(true) -> ONLY lightweight `probe`, never `agents --json`
-      const sandboxOnSnap = await plugin.rpc.setSandboxFeatureEnabled(true);
-      expect(sandboxOnSnap.settings.sandboxFeatureEnabled).toBe(true);
-      expect(sandboxOnSnap.localServer.agents).toEqual([]);
-      expect(plugin.localServerManager.hasProbedSandboxCapabilities()).toBe(true);
-      expect(sandboxOnSnap.sandboxCapabilities.canEnforceNoneNetwork).toBe(true);
-      expect(sandboxOnSnap.sandboxCapabilities.canEnforcePublicOnlyNetwork).toBe(true);
-      expect(readLogLines(logFile)).toEqual(["probe"]);
     } finally {
       await plugin.dispose();
     }
@@ -208,9 +165,9 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
         },
         "ar-srv1-claude": {
           name: "Claude (Remote)",
-          command: "/opt/agent-remote",
-          args: ["connect", "--host", "10.0.0.2:2222", "--agent", "claude"],
-          env: {},
+          command: binPath,
+          args: ["connect", "--host", "10.0.0.2:2222", "--agent", "claude", "--placement", "outside"],
+          env: { AGENT_REMOTE_CONFIG: path.join(dir, "agent-remote", "clients", "srv1.json") },
         },
       },
     };
@@ -283,15 +240,12 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
             host: "10.0.0.2:2222",
             username: "alice",
             authMode: "password",
-            tools: "client",
-            placement: "outside",
             agents: [
               {
                 id: "claude",
                 name: "Claude",
                 via: "executable",
                 version: "2.0.0",
-                agentPlacement: ["outside"],
               },
             ],
           },
@@ -311,12 +265,19 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
       await plugin.init();
       expect(readLogLines(logFile)).toEqual([]);
 
+      const synced = (acpEntry.options.config as { agents: Record<string, { args: string[] }> }).agents;
+      expect(synced["ar-srv1-claude"]?.args.slice(-2)).toEqual(["--tools", "borrower"]);
+      expect(synced["ar-srv1-claude"]?.args).not.toContain("--placement");
+
       // 1. User clicks [Scan Local Agents] -> exposeLocalRuntime: true, enabledLocalAgents: []
       const scannedSnap = await plugin.rpc.updateLocalServer({
         exposeLocalRuntime: true,
         enabledLocalAgents: [],
       });
-      expect(readLogLines(logFile)).toEqual(["agents --json"]);
+      expect(readLogLines(logFile)).toEqual(["agents --json --catalog"]);
+      expect(scannedSnap).not.toHaveProperty("sandboxCapabilities");
+      expect(scannedSnap.localServer).not.toHaveProperty("sandboxAvailable");
+      expect(scannedSnap.localServer.agents[0]).not.toHaveProperty("agentPlacement");
       expect(scannedSnap.settings.localServer.exposeLocalRuntime).toBe(true);
       expect(scannedSnap.settings.localServer.enabledLocalAgents).toEqual([]);
       expect(scannedSnap.localServer.agents.map((a) => a.id)).toEqual(["claude", "codex"]);
@@ -329,7 +290,7 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
         enabledLocalAgents: ["claude"],
       });
       // Should NOT re-invoke `agents --json` just to toggle a single agent
-      expect(readLogLines(logFile)).toEqual(["agents --json"]);
+      expect(readLogLines(logFile)).toEqual(["agents --json --catalog"]);
       expect(claudeOnSnap.syncedEntryIds.sort()).toEqual([
         "ar-local-claude",
         "ar-srv1-claude",
@@ -590,7 +551,7 @@ exit 0
       const finalSnap = await plugin.rpc.getState();
       expect(finalSnap.settings.localServer.exposeLocalRuntime).toBe(false);
       expect(finalSnap.localServer.agents).toEqual([]);
-      expect(plugin.localServerManager.hasProbedSandboxCapabilities()).toBe(true);
+      expect(finalSnap).not.toHaveProperty("sandboxCapabilities");
     } finally {
       if (!fs.existsSync(releaseFile)) {
         fs.writeFileSync(releaseFile, "cleanup");

@@ -6,6 +6,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import type { ServedMcpTools } from "@botiverse/oar/mcp";
 import { Client as Ssh2Client, type ClientChannel, type ConnectConfig } from "ssh2";
+import { preferredAgentPlacement } from "../agents/index.ts";
 import type { AgentPlacement, EffectiveAgentDto } from "../contracts/index.ts";
 import { computeSshKeyFingerprintFromBlob } from "../db/settings.ts";
 import {
@@ -225,6 +226,69 @@ export interface RemoteAgentsProbeResult {
   agents: EffectiveAgentDto[];
 }
 
+async function readRemoteAgents(sshClient: Ssh2Client) {
+  const { stdout, stderr, exitCode } = await new Promise<{
+    stdout: string;
+    stderr: string;
+    exitCode: number | null;
+  }>((resolve, reject) => {
+    sshClient.exec(ACP_AGENTS_EXEC_COMMAND_NAME, (err, stream) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      const outChunks: Buffer[] = [];
+      const errChunks: Buffer[] = [];
+      let code: number | null = null;
+
+      stream.on("data", (chunk: Buffer) => outChunks.push(chunk));
+      stream.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+      stream.once("exit", (exitStatus: number | null) => {
+        code = exitStatus;
+      });
+      stream.once("close", () => {
+        resolve({
+          stdout: Buffer.concat(outChunks).toString("utf8"),
+          stderr: Buffer.concat(errChunks).toString("utf8"),
+          exitCode: code,
+        });
+      });
+      stream.once("error", reject);
+    });
+  });
+
+  if (exitCode !== 0 && exitCode !== null) {
+    throw new Error(
+      stderr.trim() || `Remote acp-agents command failed with exit code ${exitCode}`,
+    );
+  }
+
+  let parsed: {
+    username?: string;
+    hostKeyFingerprint?: string;
+    agents?: EffectiveAgentDto[];
+  };
+  try {
+    parsed = JSON.parse(stdout.trim()) as typeof parsed;
+  } catch {
+    throw new Error("Invalid JSON returned by remote acp-agents.");
+  }
+
+  if (!Array.isArray(parsed?.agents)) {
+    throw new Error("Remote acp-agents response is missing agents array.");
+  }
+
+  return { ...parsed, agents: parsed.agents };
+}
+
+async function resolveRemotePlacement(sshClient: Ssh2Client, agentId: string): Promise<AgentPlacement> {
+  // Probe this authenticated connection, including on older servers. Never
+  // send an unknown mode on the wire or guess when discovery fails.
+  const { agents } = await readRemoteAgents(sshClient);
+  const matches = agents.filter((agent) => agent?.id === agentId);
+  return preferredAgentPlacement(agentId, matches.length === 1 ? matches[0]?.agentPlacement : undefined);
+}
+
 /**
  * Connects over SSH to a remote `agent-remote` gateway and executes the
  * built-in `"acp-agents"` probe command to retrieve the user's effective agents.
@@ -313,57 +377,7 @@ export async function fetchRemoteAgents(
       }
     }
 
-    const { stdout, stderr, exitCode } = await new Promise<{
-      stdout: string;
-      stderr: string;
-      exitCode: number | null;
-    }>((resolve, reject) => {
-      sshClient.exec(ACP_AGENTS_EXEC_COMMAND_NAME, (err, stream) => {
-        if (err) {
-          reject(err);
-          return;
-        }
-        const outChunks: Buffer[] = [];
-        const errChunks: Buffer[] = [];
-        let code: number | null = null;
-
-        stream.on("data", (chunk: Buffer) => outChunks.push(chunk));
-        stream.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
-        stream.once("exit", (exitStatus: number | null) => {
-          code = exitStatus;
-        });
-        stream.once("close", () => {
-          resolve({
-            stdout: Buffer.concat(outChunks).toString("utf8"),
-            stderr: Buffer.concat(errChunks).toString("utf8"),
-            exitCode: code,
-          });
-        });
-        stream.once("error", reject);
-      });
-    });
-
-    if (exitCode !== 0 && exitCode !== null) {
-      throw new Error(
-        stderr.trim() || `Remote acp-agents command failed with exit code ${exitCode}`,
-      );
-    }
-
-    let parsed: {
-      username?: string;
-      hostKeyFingerprint?: string;
-      agents?: EffectiveAgentDto[];
-    };
-    try {
-      parsed = JSON.parse(stdout.trim()) as typeof parsed;
-    } catch {
-      throw new Error(`Invalid JSON returned by remote acp-agents: ${stdout.trim()}`);
-    }
-
-    if (!Array.isArray(parsed.agents)) {
-      throw new Error("Remote acp-agents response is missing agents array.");
-    }
-
+    const parsed = await readRemoteAgents(sshClient);
     return {
       host: canonical,
       username: parsed.username || resolvedAuth.username,
@@ -381,7 +395,7 @@ export async function fetchRemoteAgents(
 
 export interface ConnectRemoteAcpOptions extends SshAuthOptions {
   agentId: string;
-  placement?: AgentPlacement;
+  placement?: AgentPlacement | "auto";
   tools?: ToolsLocation;
   cwd?: string;
   allowHome?: boolean;
@@ -408,7 +422,6 @@ export async function openRemoteAcpSession(
   const { canonical } = parseHostPort(options.host);
   const saved = getSavedHostProfile(canonical, configPath);
 
-  const placement: AgentPlacement = options.placement ?? "outside";
   const tools: ToolsLocation = options.tools ?? "client";
   const cwd = path.resolve(options.cwd ?? process.cwd());
 
@@ -490,6 +503,9 @@ export async function openRemoteAcpSession(
       }
     }
 
+    const placement = options.placement === "auto"
+      ? await resolveRemotePlacement(sshClient, options.agentId)
+      : options.placement ?? "outside";
     let remoteMcpPort: number | undefined;
     if (tools === "client" && mcpServer && localMcpPort !== undefined) {
       router = await startLocalMcpRouter(localMcpPort, localMcpToken!);

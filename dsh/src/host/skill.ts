@@ -27,7 +27,7 @@ export const AGENT_REMOTE_SKILL_RANK = 600;
 export const AGENT_REMOTE_MANAGE_TOOL_NAME = "agent_remote_manage";
 
 const SKILL_DESCRIPTION =
-  "Manage agent-remote gateways, Tailscale/NIC addresses, share links, Remote streams, and session sandboxes.";
+  "Manage agent-remote gateways, Tailscale/NIC addresses, share links, and Remote streams.";
 
 const SKILL_INVOCATION = {
   modelInvocable: true,
@@ -225,7 +225,6 @@ function redactSnapshotForTool(snapshot: PluginStateSnapshot) {
     syncedEntryIds: snapshot.syncedEntryIds,
     dshRemoteHost: snapshot.dshRemoteHost,
     dshRemoteClient: snapshot.dshRemoteClient,
-    sandboxCapabilities: snapshot.sandboxCapabilities,
     networkInterfaces: snapshot.networkInterfaces,
     localServer: {
       status: snapshot.localServer.status,
@@ -237,7 +236,6 @@ function redactSnapshotForTool(snapshot: PluginStateSnapshot) {
       hasInitialAdminPassword: Boolean(snapshot.localServer.initialAdminPassword),
       error: snapshot.localServer.error,
       agents: snapshot.localServer.agents,
-      sandboxAvailable: snapshot.localServer.sandboxAvailable,
     },
     sharedMembers: (snapshot.sharedMembers ?? []).map((member) => ({
       id: member.id,
@@ -258,8 +256,6 @@ function redactSnapshotForTool(snapshot: PluginStateSnapshot) {
       username: card.username,
       authMode: card.authMode,
       fingerprint: card.fingerprint,
-      tools: card.tools,
-      placement: card.placement,
       agents: card.agents,
       lastProbedAt: card.lastProbedAt,
       lastError: card.lastError,
@@ -351,14 +347,7 @@ export function createAgentRemoteManageTool(
             const snap = await rpc.probeLocalAgents();
             const redacted = redactSnapshotForTool(snap);
             return toLosslessJson({
-              text: JSON.stringify(
-                {
-                  agents: redacted.localServer.agents,
-                  sandboxCapabilities: redacted.sandboxCapabilities,
-                },
-                null,
-                2,
-              ),
+              text: JSON.stringify({ agents: redacted.localServer.agents }, null, 2),
               data: redacted,
             });
           }
@@ -432,8 +421,6 @@ export function createAgentRemoteManageTool(
                 ? { identityPath: input.identityPath.trim() }
                 : {}),
               ...(parsed.fingerprint ? { fingerprint: parsed.fingerprint } : {}),
-              tools: parsed.tools ?? "client",
-              placement: parsed.placement ?? "outside",
             });
             const created = snap.settings.remoteServers.at(-1);
             return toLosslessJson({
