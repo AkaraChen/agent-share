@@ -143,6 +143,13 @@ export async function runHiddenSandboxRelay(argv: readonly string[]): Promise<nu
 }
 
 if (import.meta.main) {
-  const exitCode = await runHiddenSandboxRelay(process.argv.slice(2));
-  process.exit(exitCode);
+  void runHiddenSandboxRelay(process.argv.slice(2)).then(
+    (exitCode) => process.exit(exitCode),
+    (err) => {
+      process.stderr.write(
+        `[agent-remote __sandbox-relay] ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      process.exit(1);
+    },
+  );
 }

@@ -152,10 +152,13 @@ describe("Glue CLI JSON probes & SSH acp-agents", () => {
         },
       },
     });
-    // Ensure disabledAgents is persisted in SQLite.
+    // Ensure disabledAgents and allowedModels are persisted in SQLite.
     dbCtx.db
       .update(user)
-      .set({ disabledAgents: JSON.stringify(["codex"]) })
+      .set({
+        disabledAgents: JSON.stringify(["codex"]),
+        allowedModels: JSON.stringify({ claude: ["claude-sonnet", "claude-opus"] }),
+      })
       .where(eq(user.username, "alice"))
       .run();
 
@@ -264,13 +267,14 @@ describe("Glue CLI JSON probes & SSH acp-agents", () => {
       host: string;
       username: string;
       hostKeyFingerprint: string;
-      agents: Array<{ id: string; agentPlacement: string[] }>;
+      agents: Array<{ id: string; agentPlacement: string[]; allowedModels?: string[] }>;
     };
     expect(probeResult.host).toBe(hostArg);
     expect(probeResult.username).toBe("alice");
     expect(probeResult.hostKeyFingerprint).toBe(sshServer.hostKeyFingerprint);
     expect(probeResult.agents.map((a) => a.id)).toEqual(["claude"]);
     expect(probeResult.agents[0]?.agentPlacement).toEqual(["outside", "inside"]);
+    expect(probeResult.agents[0]?.allowedModels).toEqual(["claude-opus", "claude-sonnet"]);
 
     // 3. Non-interactive `login --password-stdin --fingerprint <wrong> --json` fails non-0
     const badLoginProc = await runCli(

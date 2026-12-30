@@ -48,7 +48,14 @@ describe("Borrower background remote refresh", () => {
     let hasBin = false;
     let ensureCalls = 0;
     let probeCalls = 0;
-    let returnedAgents = [
+    let returnedAgents: Array<{
+      id: string;
+      name: string;
+      via: "executable";
+      version: string;
+      agentPlacement: ("outside" | "inside")[];
+      allowedModels?: string[];
+    }> = [
       { id: "claude", name: "Claude Code", via: "executable" as const, version: "2.1.0", agentPlacement: ["outside" as const] },
     ];
 
@@ -112,25 +119,34 @@ describe("Borrower background remote refresh", () => {
     expect(probeCalls).toBe(1);
     expect(mgr.getCard("srv-enabled")?.agents.map((a) => a.id)).toEqual(["claude"]);
 
-    // 3. Within 45s cooldown -> skipped
-    const throttled = await mgr.refreshEnabledCards({ now: 120_000 });
+    // 3. Within 5s cooldown -> skipped
+    const throttled = await mgr.refreshEnabledCards({ now: 103_000 });
     expect(throttled).toEqual({ refreshed: false, changed: false });
 
-    // 4. force: true after 10s safety floor -> probes again, unchanged -> changed=false
-    const forced = await mgr.refreshEnabledCards({ force: true, now: 120_000 });
+    // 4. force: true after 2s safety floor -> probes again, unchanged -> changed=false
+    const forced = await mgr.refreshEnabledCards({ force: true, now: 103_000 });
     expect(forced).toEqual({ refreshed: true, changed: false });
     probeCalls = fs.readFileSync(countFile, "utf8").trim().split("\n").filter(Boolean).length;
     expect(probeCalls).toBe(2);
 
-    // 5. After 45s cooldown with new agent added -> changed=true
+    // 5. After 5s cooldown with new agent added -> changed=true
     returnedAgents = [
       ...returnedAgents,
-      { id: "codex", name: "Codex", via: "executable", version: "0.180.0", agentPlacement: ["outside"] },
+      { id: "codex", name: "Codex", via: "executable", version: "0.180.0", agentPlacement: ["outside"], allowedModels: ["gpt-6.2-sol", "gpt-6.3-astra"] },
     ];
     fs.writeFileSync(stateFile, JSON.stringify({ host: "127.0.0.1:2222", username: "alice", hostKeyFingerprint: "SHA256:abc", agents: returnedAgents }));
-    const updated = await mgr.refreshEnabledCards({ now: 170_000 });
+    const updated = await mgr.refreshEnabledCards({ now: 110_000 });
     expect(updated).toEqual({ refreshed: true, changed: true });
     expect(mgr.getCard("srv-enabled")?.agents.map((a) => a.id)).toEqual(["claude", "codex"]);
+
+    // 6. Changing ONLY allowedModels on an existing agent -> changed=true (triggers DSH catalog refresh)
+    returnedAgents = returnedAgents.map((a) =>
+      a.id === "codex" ? { ...a, allowedModels: ["gpt-6.2-sol"] } : a,
+    );
+    fs.writeFileSync(stateFile, JSON.stringify({ host: "127.0.0.1:2222", username: "alice", hostKeyFingerprint: "SHA256:abc", agents: returnedAgents }));
+    const modelRestricted = await mgr.refreshEnabledCards({ now: 116_000 });
+    expect(modelRestricted).toEqual({ refreshed: true, changed: true });
+    expect(mgr.getCard("srv-enabled")?.agents.find((a) => a.id === "codex")?.allowedModels).toEqual(["gpt-6.2-sol"]);
   });
 
   it("triggers background refresh on model picker open and acp-ar-* catalog errors, and restores hooks on dispose", async () => {

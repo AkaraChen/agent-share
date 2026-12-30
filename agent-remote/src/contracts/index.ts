@@ -127,6 +127,8 @@ export interface EffectiveAgentDto {
   via: "executable" | "bundled" | null;
   version: string | null;
   agentPlacement: AgentPlacement[];
+  /** Sorted per-member model whitelist for this agent when restricted; omitted when unrestricted. */
+  allowedModels?: string[];
 }
 
 export interface ServerSettingsDto {
