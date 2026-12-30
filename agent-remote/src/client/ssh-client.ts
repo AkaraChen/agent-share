@@ -45,6 +45,7 @@ export interface LoginResult {
 
 const SSH_KEEPALIVE_INTERVAL_MS = 15_000;
 const SSH_KEEPALIVE_COUNT_MAX = 4;
+const SSH_CLIENT_IDENT = "agent-remote";
 
 function buildSshConnectConfig(
   options: SshAuthOptions,
@@ -56,6 +57,7 @@ function buildSshConnectConfig(
     ...(wsStream
       ? { sock: wsStream }
       : { host: endpoint.host, port: endpoint.port }),
+    ident: SSH_CLIENT_IDENT,
     username: options.username,
     hostVerifier: (key: Buffer) => {
       const fingerprint = computeSshKeyFingerprintFromBlob(key);
@@ -582,7 +584,7 @@ export async function openRemoteAcpSession(
         if (!router || !line.includes("mcpServers")) return;
         let frame;
         try { frame = JSON.parse(line); } catch { return; }
-        if (!["session/new", "session/load", "session/fork"].includes(frame?.method)) return;
+        if (!["session/new", "session/load", "session/resume", "session/fork"].includes(frame?.method)) return;
         for (const target of dshRoutes(frame.params?.mcpServers)) {
           router.dshRoutes.set(target.route, target);
         }

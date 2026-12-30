@@ -198,6 +198,8 @@ export async function startSshGatewayServer(
       activeConnections.add(client);
       if (!device) directConnections.add(client);
       const remoteIp = info.ip || "unknown";
+      const clientSoftware = info.header?.versions?.software ?? "";
+      const clientSupportsResumeDshMcp = !/^ssh2js/i.test(clientSoftware);
       let authenticatedUser: AuthenticatedSshUser | null = null;
       const forwards = new Map<number, ForwardedBind>();
       const activeDisposers = new Set<() => Promise<void>>();
@@ -574,6 +576,7 @@ export async function startSshGatewayServer(
                 probeAgents: options.probeAgents,
                 resolveHostApiKey: options.resolveHostApiKey,
                 openReverseStream,
+                clientSupportsResumeDshMcp,
                 forwardBindAddr: boundForward?.bindAddr ?? "127.0.0.1",
                 proxyServerPort: options.proxyServerPort,
                 proxyTokenStore: options.proxyTokenStore,

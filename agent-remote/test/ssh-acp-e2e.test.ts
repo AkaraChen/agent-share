@@ -825,11 +825,70 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
       await conn.agent.request("session/load", { cwd, sessionId, mcpServers: lease("session/load", "b") });
       expect((await fetch(first.url, { headers: first.headers })).status).toBe(404);
       await prompt(sessionId);
-      expect((await callHttpMcpTool(endpoint(1), "skill", { name: "dsh-doc" })).text).toBe("full skill content");
+      const second = endpoint(1);
+      expect((await callHttpMcpTool(second, "skill", { name: "dsh-doc" })).text).toBe("full skill content");
+      await conn.agent.request("session/resume", { cwd, sessionId, mcpServers: lease("session/resume", "c") });
+      expect((await fetch(second.url, { headers: second.headers })).status).toBe(404);
+      await prompt(sessionId);
+      expect((await callHttpMcpTool(endpoint(2), "skill", { name: "dsh-doc" })).text).toBe("full skill content");
     } finally {
       host.stop(true);
       conn.close();
       await remote.close();
+      await fixture.close();
+    }
+  });
+
+  it("omits sessionCapabilities.resume for legacy v0.2.2 ssh2js DSH tunnel clients so DSH falls back to session/load", async () => {
+    const fixture = await setupServerFixture();
+    const rawClient = new Ssh2Client();
+    await new Promise<void>((resolve, reject) => {
+      rawClient.once("ready", () => resolve());
+      rawClient.once("error", reject);
+      rawClient.connect({
+        host: "127.0.0.1",
+        port: fixture.sshServer.port,
+        username: "alice",
+        privateKey: fixture.alicePrivateKey,
+      });
+    });
+
+    try {
+      const remotePort = await new Promise<number>((resolve, reject) => {
+        rawClient.forwardIn("127.0.0.1", 0, (err, port) => {
+          if (err) reject(err);
+          else resolve(port);
+        });
+      });
+
+      const execCmd = `agent-remote-acp --agent test-agent --placement outside --tools client --mcp-port ${remotePort} --mcp-token ar_mcp_legacy`;
+      const channel = await new Promise<import("ssh2").ClientChannel>((resolve, reject) => {
+        rawClient.exec(execCmd, (err, stream) => {
+          if (err) reject(err);
+          else resolve(stream);
+        });
+      });
+
+      const conn = createAcpClientApp({ name: "legacy-dsh-test" }).connect(
+        ndJsonStream(
+          Writable.toWeb(channel) as unknown as WritableStream<Uint8Array>,
+          Readable.toWeb(channel) as unknown as ReadableStream<Uint8Array>,
+        ),
+      );
+      try {
+        const init = await conn.agent.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "@zaimokuza/dsh-acp-adapter", version: "0.2.2" },
+        });
+        expect(init.agentCapabilities?.loadSession).toBe(true);
+        expect(init.agentCapabilities?.sessionCapabilities?.resume).toBeUndefined();
+      } finally {
+        conn.close();
+        channel.destroy();
+      }
+    } finally {
+      rawClient.end();
+      rawClient.destroy();
       await fixture.close();
     }
   });
