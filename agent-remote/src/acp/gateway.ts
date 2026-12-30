@@ -134,6 +134,7 @@ export interface AcpGatewayOptions {
   /** When set, runs in local direct-stdio mode (in-process host MCP for `--tools client` instead of SSH reverse tunnel). */
   localMode?: {
     allowHome?: boolean;
+    disabledTools?: ReadonlySet<string>;
   };
   /**
    * Opt-in gate for routing `Bash` through ACP client `terminal/*` RPCs when
@@ -1300,6 +1301,7 @@ export async function serveAcpOverChannel(
         sandboxMcpServer = await serveWorkspaceMcp({
           workspaceRoot,
           bashMode: "host",
+          disabledTools: options.localMode.disabledTools,
           authorizeToolCall: params.authorizeToolCall,
           executeBash: params.executeBash,
         });

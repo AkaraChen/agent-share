@@ -47,6 +47,7 @@ import {
 } from "../src/proxy/index.ts";
 import { probeSandboxCapabilities, runInSandbox } from "../src/sandbox/index.ts";
 import { startSshGatewayServer, type SshGatewayServer } from "../src/ssh/index.ts";
+import { WORKSPACE_TOOL_NAMES } from "../src/tools/selection.ts";
 import { createWebApp } from "../src/web/index.ts";
 
 const tempDirs: string[] = [];
@@ -755,7 +756,7 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
     }
   });
 
-  it("routes DSH skill discovery and calls over SSH and replaces the lease on load", async () => {
+  it.each(["default", "empty"])("routes DSH skills over SSH with a %s workspace tool list and replaces the lease on load", async mode => {
     // Feed the installed OAR handler the wire shape emitted by Codex 0.180.0.
     const codex = new URL("./runtimes/codex/", import.meta.resolve("@botiverse/oar"));
     const { codexServerRequests } = await import(new URL("runtime-requests.js", codex).href);
@@ -785,6 +786,7 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
     const remote = await openRemoteAcpSession({
       host: `127.0.0.1:${fixture.sshServer.port}`, username: "alice",
       privateKey: fixture.alicePrivateKey, agentId: "codex", placement: "outside",
+      disabledTools: mode === "empty" ? new Set(WORKSPACE_TOOL_NAMES) : undefined,
       tools: "client", cwd, configPath: path.join(fixture.rootDir, "client.json"),
     });
     const conn = createAcpClientApp({ name: "dsh-test" })
@@ -844,6 +846,13 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
       const { sessionId } = await conn.agent.request("session/new", { cwd, mcpServers: lease("session/new", "a") }) as { sessionId: string };
       await prompt(sessionId);
       expect(sessions[0]?.mcpServers?.map(s => s.name)).toEqual(["workspace", "dshteam_aaaaaaaaaaaaaaaa"]);
+      const workspace = sessions[0]!.mcpServers![0]!;
+      if (!("type" in workspace) || workspace.type !== "http") throw new Error("Expected HTTP");
+      fs.writeFileSync(path.join(cwd, "file.txt"), "client file");
+      const read = callHttpMcpTool(workspace, "Read", { path: "file.txt" });
+      if (mode === "empty") await expect(read).rejects.toThrow("unknown tool: Read");
+      else expect((await read).text).toContain("client file");
+      expect(sessions[0]?.appendSystemPrompt).toContain("Prefer a DSH tool");
       const first = endpoint(0);
       const approval = {
         serverName: first.name, mode: "form",

@@ -24,6 +24,7 @@ export interface LocalAcpOptions {
   agentId: string;
   placement?: AgentPlacement | "auto";
   tools?: ToolsLocation;
+  disabledTools?: ReadonlySet<string>;
   /** Explicit CLI `--cwd`. When omitted, `$HOME`/`/` validation is deferred to `session/new` / `session/load`. */
   cwd?: string;
   allowHome?: boolean;
@@ -154,6 +155,7 @@ export async function startLocalAcpSession(
       dataDir,
       localMode: {
         allowHome: Boolean(options.allowHome),
+        disabledTools: options.disabledTools,
       },
       extraDeniedPaths: options.extraDeniedPaths,
       runtimes: options.runtimes,

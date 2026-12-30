@@ -18,6 +18,7 @@ import {
   ensureKoffiAddonExtracted,
   ensureNativeAssetsExtracted,
 } from "../runtime/native-assets.ts";
+import { parseDisabledTools, WORKSPACE_TOOL_NAMES } from "../tools/selection.ts";
 import { extractBearerToken, matchesControlToken } from "../web/middleware.ts";
 import { createWebApp } from "../web/index.ts";
 
@@ -39,21 +40,27 @@ function parsePlacementArg(raw: string | undefined): AgentPlacement {
 
 // A distinct, validated tools value also makes old binaries reject this
 // request. They ignore unknown switches and default to outside otherwise.
-function parseExecutionArgs(args: { tools?: string; placement?: string }): {
+function parseExecutionArgs(args: { tools?: string; placement?: string; "disable-tools"?: string }): {
   tools: ToolsLocation;
   placement: AgentPlacement | "auto";
+  disabledTools?: ReadonlySet<string>;
 } {
   const tools = (args.tools ?? "client").trim();
+  const disabledTools = parseDisabledTools(args["disable-tools"]);
   if (tools === "borrower") {
     return {
       tools: "client",
       placement: args.placement === undefined ? "auto" : parsePlacementArg(args.placement),
+      disabledTools,
     };
   }
   if (tools !== "client" && tools !== "sandbox") {
     throw new Error(`Invalid --tools value "${tools}". Expected "client", "borrower" or "sandbox".`);
   }
-  return { tools, placement: parsePlacementArg(args.placement) };
+  if (tools === "sandbox" && disabledTools) {
+    throw new Error("--disable-tools applies only to --tools client or borrower.");
+  }
+  return { tools, placement: parsePlacementArg(args.placement), disabledTools };
 }
 
 async function readSecretFromStdin(): Promise<string> {
@@ -427,6 +434,10 @@ const connectArgs = {
     description: 'Workspace tools: "client" (default), "borrower" (client workspace with automatic agent placement), or "sandbox"',
     default: "client",
   },
+  "disable-tools": {
+    type: "string" as const,
+    description: `Omit client/borrower workspace tools by name (comma-separated, case-sensitive: ${WORKSPACE_TOOL_NAMES.join(", ")})`,
+  },
   cwd: {
     type: "string" as const,
     description: "Local workspace directory (default: current working directory)",
@@ -452,6 +463,7 @@ async function executeConnect(args: {
   agent?: string;
   placement?: string;
   tools?: string;
+  "disable-tools"?: string;
   cwd?: string;
   identity?: string;
   password?: string;
@@ -459,23 +471,22 @@ async function executeConnect(args: {
 }): Promise<void> {
   if (!args.host || !args.agent) {
     process.stderr.write(
-      "Usage: agent-remote connect --host <host:port> --user <username> --agent <agentId> [--placement outside|inside] [--tools client|borrower|sandbox] [--cwd <dir>] [--allow-home] [--identity <keyPath>]\n",
+      "Usage: agent-remote connect --host <host:port> --user <username> --agent <agentId> [--placement outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home] [--identity <keyPath>]\n",
     );
     process.exit(1);
   }
 
-  const connectOpts: ConnectRemoteAcpOptions = {
-    host: args.host,
-    username: args.user ?? "",
-    agentId: args.agent,
-    ...parseExecutionArgs(args),
-    cwd: args.cwd,
-    allowHome: Boolean(args["allow-home"]),
-    identityPath: args.identity,
-    password: args.password,
-  };
-
   try {
+    const connectOpts: ConnectRemoteAcpOptions = {
+      host: args.host,
+      username: args.user ?? "",
+      agentId: args.agent,
+      ...parseExecutionArgs(args),
+      cwd: args.cwd,
+      allowHome: Boolean(args["allow-home"]),
+      identityPath: args.identity,
+      password: args.password,
+    };
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
     const { runConnectStdio } = await import("../client/index.ts");
@@ -513,6 +524,7 @@ const localCommand = defineCommand({
     },
     placement: connectArgs.placement,
     tools: connectArgs.tools,
+    "disable-tools": connectArgs["disable-tools"],
     cwd: {
       type: "string",
       description: "Explicit workspace directory (optional; if omitted, deferred to session/new)",
@@ -531,7 +543,7 @@ const localCommand = defineCommand({
     const agentId = args.agent?.trim();
     if (!agentId) {
       process.stderr.write(
-        "Usage: agent-remote local --agent <agentId> [--placement outside|inside] [--tools client|borrower|sandbox] [--cwd <dir>] [--allow-home]\n",
+        "Usage: agent-remote local --agent <agentId> [--placement outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home]\n",
       );
       process.exit(1);
     }

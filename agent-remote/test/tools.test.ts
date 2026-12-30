@@ -9,6 +9,7 @@ import {
   serveWorkspaceMcp,
   type AuthorizeToolCallFn,
 } from "../src/tools/index.ts";
+import { parseDisabledTools, WORKSPACE_TOOL_NAMES } from "../src/tools/selection.ts";
 
 const tempDirs: string[] = [];
 
@@ -45,6 +46,53 @@ function isPidAlive(pid: number): boolean {
 }
 
 describe("Machine-as-Tool workspace MCP server", () => {
+  test("parses exact workspace tool names, trims whitespace and rejects bad lists", () => {
+    expect(parseDisabledTools()).toBeUndefined();
+    expect(parseDisabledTools(" Read ,Write, Read ")).toEqual(new Set(["Read", "Write"]));
+    for (const raw of ["", " ", ",Read", "Read,", "Read, ,Bash", "read", "Read,Unknown", "skill", "*"]) {
+      expect(() => parseDisabledTools(raw)).toThrow("--disable-tools");
+    }
+  });
+
+  test.each(["Write,Bash", WORKSPACE_TOOL_NAMES.join(",")])(
+    "omits %s from discovery and dispatch without invoking handlers",
+    async raw => {
+      const workspaceRoot = makeTempDir("ar-tool-selection-");
+      const disabledTools = parseDisabledTools(raw)!;
+      const calls: string[] = [];
+      const served = await serveWorkspaceMcp({
+        workspaceRoot, disabledTools,
+        authorizeToolCall: async req => {
+          calls.push(req.toolName);
+          return { allowed: true };
+        },
+      });
+      const client = new Client({ name: "test-client", version: "1" });
+      try {
+        await client.connect(new StreamableHTTPClientTransport(new URL(served.server.url), {
+          requestInit: { headers: served.server.headers },
+        }));
+        const expected = WORKSPACE_TOOL_NAMES.filter(name => !disabledTools.has(name));
+        expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(expected);
+        for (const name of disabledTools) {
+          await expect(client.callTool({ name, arguments: {
+            path: "out.txt", content: "blocked", command: "echo blocked", pattern: "*",
+            oldString: "a", newString: "b",
+          } })).rejects.toThrow(`unknown tool: ${name}`);
+        }
+        expect(calls).toEqual([]);
+        expect(fs.existsSync(path.join(workspaceRoot, "out.txt"))).toBe(false);
+        if (expected.includes("Glob")) {
+          expect((await client.callTool({ name: "Glob", arguments: { pattern: "*" } })).isError).toBeFalsy();
+          expect(calls).toEqual(["Glob"]);
+        }
+      } finally {
+        await client.close();
+        await served.close();
+      }
+    },
+  );
+
   test("serves all 6 tools over Streamable HTTP with Bearer auth and enforces workspace isolation", async () => {
     const workspace = makeTempDir("ar-tools-ws-");
     const outside = makeTempDir("ar-tools-out-");

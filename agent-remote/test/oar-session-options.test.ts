@@ -18,6 +18,8 @@ it("keeps Codex workspace MCP usable with native shell disabled and read-only sa
   expect(opts.disallowedTools).toBeUndefined();
   expect(opts.mcpServers?.[0]?.name).toBe("workspace");
   expect(opts.appendSystemPrompt).toContain("workspace");
+  expect(opts.appendSystemPrompt).not.toContain("DSH");
+  expect(opts.appendSystemPrompt).not.toContain("Bash");
   expect(opts.approvals).toBe("host");
   expect(opts.launchArgs).toContain("features.shell_tool=false");
   expect(opts.launchArgs).toContain("features.unified_exec=false");

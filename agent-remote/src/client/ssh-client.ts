@@ -432,6 +432,7 @@ export interface ConnectRemoteAcpOptions extends SshAuthOptions {
   agentId: string;
   placement?: AgentPlacement | "auto";
   tools?: ToolsLocation;
+  disabledTools?: ReadonlySet<string>;
   cwd?: string;
   allowHome?: boolean;
 }
@@ -490,6 +491,7 @@ export async function openRemoteAcpSession(
     mcpServer = await serveWorkspaceMcp({
       workspaceRoot: cwd,
       bashMode: "host",
+      disabledTools: options.disabledTools,
     });
     localMcpPort = Number(new URL(mcpServer.server.url).port);
     const authHeader = mcpServer.server.headers?.Authorization ?? "";

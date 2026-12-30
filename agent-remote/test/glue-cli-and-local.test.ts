@@ -345,6 +345,23 @@ describe("Glue CLI JSON probes & SSH acp-agents", () => {
   }, 30_000);
 });
 
+describe("borrower workspace tool selection", () => {
+  it.each(["local", "connect"])("rejects invalid --disable-tools before %s starts", command => {
+    const args = [process.execPath, CLI_ENTRY, command, "--agent", "claude"];
+    if (command === "connect") args.push("--host", "127.0.0.1:1");
+    for (const flags of [
+      ["--disable-tools", "Read,unknown"],
+      ["--disable-tools"],
+      ["--tools", "sandbox", "--disable-tools", "Bash"],
+    ]) {
+      const proc = Bun.spawnSync([...args, ...flags], { stdin: "ignore" });
+      expect(proc.exitCode).toBe(1);
+      expect(proc.stdout.length).toBe(0);
+      expect(proc.stderr.toString()).toContain("--disable-tools");
+    }
+  });
+});
+
 describe("`agent-remote local` direct stdio ACP v1", () => {
   it.each(["outside", "auto"] as const)("checks workspace permissions for %s placement without a static key, and rejects $HOME after initialize", async (placement) => {
     const workspaceDir = createTempDir("ar-local-ws-");
@@ -392,6 +409,9 @@ describe("`agent-remote local` direct stdio ACP v1", () => {
           (m): m is Extract<McpServer, { type: "http" }> =>
             "type" in m && m.type === "http",
         );
+        if (placement === "auto" && httpMcp) {
+          await expect(callHttpMcpTool(httpMcp, "Read", { path: "file.txt" })).rejects.toThrow("unknown tool: Read");
+        }
 
         const session = {
           id: sessionId,
@@ -536,6 +556,7 @@ describe("`agent-remote local` direct stdio ACP v1", () => {
       placement,
       resolveHostApiKey: () => null,
       tools: "client",
+      disabledTools: placement === "auto" ? new Set(["Read", "Bash"]) : undefined,
       dataDir,
       runtimes: [localTestRuntime],
       probeAgents: probeFn,

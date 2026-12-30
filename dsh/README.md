@@ -38,6 +38,21 @@
 >
 > 本机和共享 Agent 的执行隔离由 `agent-remote` 决定。若旧网关无法启动隔离会话，请升级共享端。插件不会自动改用宿主机重试。
 
+## 为 ACP 会话选择工作区工具
+
+调用方在启动前已确认会话提供同类工具时，可以从借用方的 `workspace` MCP 中移除指定工具。先用 `agent-remote local --help` 或 `connect --help` 确认使用端支持 `--disable-tools`，旧版可能忽略未知参数。
+
+```sh
+agent-remote local --agent claude --tools borrower --disable-tools Read,Write
+agent-remote connect --host dev.example:2222 --user alice --agent codex --tools borrower --disable-tools Read,Write,Edit,Glob,Grep,Bash
+```
+
+- 不传时保留六项。用英文逗号分隔，区分大小写，忽略每项两端空白和重复名称。空值、空项、未知名称均报错。请将名称放在一个参数中，重复传参时仅最后一个值生效。
+- 适用于默认的 `--tools client` 和 `--tools borrower`，与 `--tools sandbox` 同用会报错。全部移除后，`workspace` 返回空列表，DSH 的 MCP 路由和 Skill 仍可用，具体工具以会话实际提供的列表为准。
+- 选择只影响本次启动的内置工具，其他工具仍可执行同类操作。远程网关在转发前审批，直接请求已移除的 `Write`、`Edit` 或 `Bash` 仍可能触发审批，批准后使用端也会返回 `unknown tool`。
+
+Agent Share 同步的是静态启动命令。主会话在 ACP 初始化后才注入 MCP 服务，`dshteam_*` 的名称无法说明有哪些工具。支持追加系统提示的运行时会收到指引，优先使用会话中已列出的匹配 DSH 工具，被拒绝后停止。当前子 Agent 发送 `mcpServers: []`。两者默认都保留内置工具。要按会话自动裁剪，宿主需在启动前确认可用工具并传参。
+
 ## 组件管理
 
 查看 ACP 适配器（`@zaimokuza/dsh-acp-adapter`）和 Agent 运行时（`agent-remote`）的状态。点击复制图标可复制适配器的完整包名，如有推荐版本会一并复制。安装后重载 DSH。
