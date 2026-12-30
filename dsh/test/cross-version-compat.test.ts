@@ -136,7 +136,7 @@ describe("Cross-version & in-place upgrade compatibility", () => {
       },
     });
     const fakeBin = Buffer.from(
-      `#!/bin/sh\nif [ "$1" = "agents" ]; then printf '%s\\n' '${fakeAgentsJson}'; exit 0; fi\nif [ "$1" = "probe" ]; then printf '%s\\n' '{"canEnforceNoneNetwork":true,"canEnforcePublicOnlyNetwork":false,"backends":[{"backend":"bubblewrap"}],"publicOnlyUnavailableReason":null}'; exit 0; fi\nexit 0\n`,
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then echo ${DEFAULT_BINARY_VERSION}; exit 0; fi\nif [ "$1" = "agents" ]; then printf '%s\\n' '${fakeAgentsJson}'; exit 0; fi\nif [ "$1" = "probe" ]; then printf '%s\\n' '{"canEnforceNoneNetwork":true,"canEnforcePublicOnlyNetwork":false,"backends":[{"backend":"bubblewrap"}],"publicOnlyUnavailableReason":null}'; exit 0; fi\nexit 0\n`,
     );
     const fakeHash = createHash("sha256").update(fakeBin).digest("hex");
 
@@ -253,7 +253,7 @@ describe("Cross-version & in-place upgrade compatibility", () => {
     }
   });
 
-  it("handles a pre-0006 v0.2.2 local admin API safely and fails closed with rollback when allowedModels is stripped", async () => {
+  it("checks a pre-0006 server before any restricted member write and preserves existing permissions", async () => {
     const users = new Map<
       string,
       { id: string; username: string; role: string; banned: boolean; disabledAgents: string[] }
@@ -261,6 +261,7 @@ describe("Cross-version & in-place upgrade compatibility", () => {
       ["u1", { id: "u1", username: "alice", role: "user", banned: false, disabledAgents: ["codex"] }],
     ]);
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    let supportsOnRead = false;
     let nextId = 2;
 
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -271,7 +272,8 @@ describe("Cross-version & in-place upgrade compatibility", () => {
 
       if (method === "GET" && url.pathname === "/api/admin/users") {
         // v0.2.2 omits allowedModels completely
-        return new Response(JSON.stringify({ users: [...users.values()] }), { status: 200 });
+        const rows = [...users.values()].map((u) => supportsOnRead ? { ...u, allowedModels: {} } : u);
+        return Response.json({ users: rows });
       }
       if (method === "POST" && url.pathname === "/api/admin/users") {
         const id = `u${nextId++}`;
@@ -328,14 +330,22 @@ describe("Cross-version & in-place upgrade compatibility", () => {
     const afterBan = await manager.updateMember({ userId: "u1", enabled: false });
     expect(afterBan.find((m) => m.id === "u1")?.banned).toBe(true);
 
-    // Partial update with allowedModels must send disabledAgents array AND fail closed when stripped
+    // Re-enabling Codex with a model restriction must not grant unrestricted access on 0.2.2.
+    const before = calls.length;
+    await expect(manager.updateMember({
+      userId: "u1", disabledAgents: [], allowedModels: { codex: ["astra"] }, enabled: true,
+    })).rejects.toThrow(/outdated.*model restrictions/i);
+    expect(users.get("u1")).toMatchObject({ banned: true, disabledAgents: ["codex"] });
     await expect(
       manager.updateMember({ userId: "u1", allowedModels: { claude: ["claude-sonnet-5-6"] } }),
     ).rejects.toThrow(/outdated.*model restrictions/i);
-    const putCall = calls.find((c) => c.method === "PUT" && c.path === "/api/admin/users/u1/disabled-agents");
-    expect((putCall?.body as { disabledAgents?: string[] })?.disabledAgents).toEqual(["codex"]);
+    await expect(manager.createMember({
+      username: "dave", disabledAgents: [], allowedModels: { codex: ["astra"] },
+    })).rejects.toThrow(/outdated.*model restrictions/i);
+    expect(calls.slice(before).every((c) => c.method === "GET")).toBe(true);
 
-    // createMember with non-empty allowedModels MUST fail closed and DELETE the half-created user
+    // Keep the post-write rollback if a server reports support and then strips the field.
+    supportsOnRead = true;
     await expect(
       manager.createMember({
         username: "dave",
@@ -347,6 +357,7 @@ describe("Cross-version & in-place upgrade compatibility", () => {
     expect(calls.some((c) => c.method === "DELETE" && c.path === "/api/admin/users/u3")).toBe(true);
 
     // Updating only disabledAgents continues to work smoothly on v0.2.2
+    supportsOnRead = false;
     const afterDisabled = await manager.updateMember({ userId: "u1", disabledAgents: ["dsh"] });
     expect(afterDisabled.find((m) => m.id === "u1")?.disabledAgents).toEqual(["dsh"]);
   });

@@ -216,6 +216,22 @@ export class LocalMembersManager {
     return models;
   }
 
+  private async readUsers(): Promise<AdminUserDto[]> {
+    const res = await this.requestAdminJson<{ users?: AdminUserDto[] }>("/api/admin/users");
+    return res.users ?? [];
+  }
+
+  // Pre-0006 servers silently strip allowedModels but still apply disabledAgents.
+  // Check a fresh DTO before the first write. The UI cache normalizes missing fields to {}.
+  private async requireModelSupport(userId?: string): Promise<AdminUserDto> {
+    const users = await this.readUsers();
+    const user = userId === undefined ? users[0] : users.find((u) => u.id === userId);
+    if (!user?.allowedModels || typeof user.allowedModels !== "object" || Array.isArray(user.allowedModels)) {
+      throw new Error(OUTDATED_MODEL_WHITELIST_BINARY_ERROR);
+    }
+    return user;
+  }
+
   async listMembers(): Promise<SharedMemberInfo[]> {
     const webPort = this.getWebPort();
     if (!webPort) {
@@ -223,10 +239,7 @@ export class LocalMembersManager {
       return [];
     }
 
-    const res = await this.requestAdminJson<{ users?: AdminUserDto[] }>(
-      "/api/admin/users",
-    );
-    const nonAdminUsers = (res.users ?? []).filter((u) => u.role !== "admin");
+    const nonAdminUsers = (await this.readUsers()).filter((u) => u.role !== "admin");
     const members: SharedMemberInfo[] = [];
 
     for (const u of nonAdminUsers) {
@@ -260,6 +273,7 @@ export class LocalMembersManager {
     input: CreateSharedMemberInput,
   ): Promise<SharedMemberInfo[]> {
     const username = validateSharedMemberUsername(input.username);
+    if (hasModelRestrictions(input.allowedModels)) await this.requireModelSupport();
     const secret = generateShareSecret();
     const disabledAgents = Array.isArray(input.disabledAgents)
       ? [...new Set(input.disabledAgents)]
@@ -311,11 +325,14 @@ export class LocalMembersManager {
     }
 
     if (input.disabledAgents !== undefined || input.allowedModels !== undefined) {
+      const current = hasModelRestrictions(input.allowedModels)
+        ? await this.requireModelSupport(userId)
+        : undefined;
       const effectiveDisabled =
         input.disabledAgents ??
-        this.cachedMembers.find((m) => m.id === userId)?.disabledAgents ??
-        (await this.listMembers()).find((m) => m.id === userId)?.disabledAgents ??
-        [];
+        current?.disabledAgents ??
+        (await this.readUsers()).find((m) => m.id === userId)?.disabledAgents;
+      if (!Array.isArray(effectiveDisabled)) throw new Error("Cannot determine current Agent permissions.");
       const updated = await this.requestAdminJson<{ user?: AdminUserDto }>(
         `/api/admin/users/${encodeURIComponent(userId)}/disabled-agents`,
         {

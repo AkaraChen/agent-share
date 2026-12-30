@@ -8,6 +8,7 @@ import {
   ACP_ADAPTER_PACKAGE,
   AcpAdapterSynchronizer,
   LocalServerManager,
+  DEFAULT_BINARY_VERSION,
   DEFAULT_LOCAL_SERVER_CONFIG,
   createAgentRemotePlugin,
   detectAcpAdapterInstalled,
@@ -453,6 +454,7 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
     const dir = createTempDir("dsh-first-scan-download-");
     const fakeBinContent = Buffer.from(
       `#!/bin/sh
+if [ "$1" = "--version" ]; then echo ${DEFAULT_BINARY_VERSION}; exit 0; fi
 if [ "$1" = "agents" ]; then
   sleep 0.15
   printf '%s\\n' '{"agents":[{"id":"claude","name":"Claude Code","installed":true,"via":"executable","version":"2.1.0","agentPlacement":["inside","outside"]},{"id":"codex","name":"Codex","installed":true,"via":"executable","version":"1.4.0","agentPlacement":["outside"]}],"sandbox":{"canEnforceNoneNetwork":true,"backends":[{"backend":"bubblewrap"}]}}'
