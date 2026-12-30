@@ -1,0 +1,353 @@
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it } from "bun:test";
+import {
+  ACP_ADAPTER_NAMESPACE,
+  DEFAULT_BINARY_VERSION,
+  DEFAULT_LOCAL_SERVER_CONFIG,
+  LocalMembersManager,
+  createAgentRemotePlugin,
+  getCachedBinaryPath,
+  getPluginSettingsFilePath,
+  hasAnyCachedBinary,
+  mapPlatformAssetName,
+  type CordisEntryLike,
+  type DshPluginContext,
+} from "../src/index.ts";
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeSettings(dshHome: string, data: Record<string, unknown>): void {
+  const filePath = getPluginSettingsFilePath(dshHome);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+}
+
+function writeFakeCachedBinary(
+  dshHome: string,
+  version: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const binPath = getCachedBinaryPath(dshHome, version, platform);
+  fs.mkdirSync(path.dirname(binPath), { recursive: true });
+  fs.writeFileSync(binPath, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+  return binPath;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Cross-version & in-place upgrade compatibility", () => {
+  it("auto-upgrades older SemVer and 'latest' binaryVersion values while preserving custom binaryPath and newer pins", async () => {
+    for (const oldVersion of ["0.2.1", "0.2.0", "latest"]) {
+      const dshHome = createTempDir("dsh-xver-ver-");
+      writeSettings(dshHome, {
+        binaryVersion: oldVersion,
+        sandboxFeatureEnabled: false,
+        localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG },
+        remoteServers: [],
+      });
+      const plugin = await createAgentRemotePlugin(
+        { dshHomePath: () => dshHome },
+        { dshHome, env: {}, dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [] },
+      );
+      try {
+        const snap = await plugin.init();
+        expect(snap.settings.binaryVersion).toBe(DEFAULT_BINARY_VERSION);
+        expect(snap.binary.version).toBe(DEFAULT_BINARY_VERSION);
+      } finally {
+        await plugin.dispose();
+      }
+    }
+
+    // Custom binaryPath preserves explicit binaryVersion
+    const customHome = createTempDir("dsh-xver-custom-");
+    const customBin = path.join(customHome, "my-agent-remote");
+    fs.writeFileSync(customBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    writeSettings(customHome, {
+      binaryPath: customBin,
+      binaryVersion: "0.2.1",
+      sandboxFeatureEnabled: false,
+      localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG },
+      remoteServers: [],
+    });
+    const customPlugin = await createAgentRemotePlugin(
+      { dshHomePath: () => customHome },
+      { dshHome: customHome, env: {}, dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [] },
+    );
+    try {
+      const snap = await customPlugin.init();
+      expect(snap.settings.binaryVersion).toBe("0.2.1");
+      expect(snap.settings.binaryPath).toBe(customBin);
+    } finally {
+      await customPlugin.dispose();
+    }
+
+    // Newer pinned version (9.9.9) must not be downgraded
+    const newerHome = createTempDir("dsh-xver-newer-");
+    writeSettings(newerHome, {
+      binaryVersion: "9.9.9",
+      sandboxFeatureEnabled: false,
+      localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG },
+      remoteServers: [],
+    });
+    const newerPlugin = await createAgentRemotePlugin(
+      { dshHomePath: () => newerHome },
+      { dshHome: newerHome, env: {}, dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [] },
+    );
+    try {
+      const snap = await newerPlugin.init();
+      expect(snap.settings.binaryVersion).toBe("9.9.9");
+    } finally {
+      await newerPlugin.dispose();
+    }
+  });
+
+  it("fetches DEFAULT_BINARY_VERSION on init() when upgrading users have an older cached binary with sandbox or local runtime enabled, while keeping fresh installs download-free", async () => {
+    const assetName = mapPlatformAssetName(process.platform, process.arch);
+    const fakeAgentsJson = JSON.stringify({
+      agents: [
+        {
+          id: "claude",
+          name: "Claude Code",
+          installed: true,
+          via: "executable",
+          version: "2.1.0",
+          agentPlacement: ["outside"],
+        },
+      ],
+      sandbox: {
+        canEnforceNoneNetwork: true,
+        canEnforcePublicOnlyNetwork: false,
+        backends: [{ backend: "bubblewrap" }],
+        publicOnlyUnavailableReason: null,
+      },
+    });
+    const fakeBin = Buffer.from(
+      `#!/bin/sh\nif [ "$1" = "agents" ]; then printf '%s\\n' '${fakeAgentsJson}'; exit 0; fi\nif [ "$1" = "probe" ]; then printf '%s\\n' '{"canEnforceNoneNetwork":true,"canEnforcePublicOnlyNetwork":false,"backends":[{"backend":"bubblewrap"}],"publicOnlyUnavailableReason":null}'; exit 0; fi\nexit 0\n`,
+    );
+    const fakeHash = createHash("sha256").update(fakeBin).digest("hex");
+
+    const makeMockFetch = (calls: string[]) =>
+      (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        calls.push(url);
+        if (url.endsWith("/SHA256SUMS")) {
+          return new Response(`${fakeHash}  ${assetName}\n`, { status: 200 });
+        }
+        if (url.endsWith(`/${assetName}`)) {
+          return new Response(fakeBin, {
+            status: 200,
+            headers: { "content-length": String(fakeBin.byteLength) },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      }) as typeof fetch;
+
+    // 1. Fresh install with sandboxFeatureEnabled: true and NO cached binary -> 0 network calls
+    const freshHome = createTempDir("dsh-xver-fresh-");
+    expect(hasAnyCachedBinary(freshHome)).toBe(false);
+    writeSettings(freshHome, {
+      sandboxFeatureEnabled: true,
+      localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG, exposeLocalRuntime: true, enabledLocalAgents: ["claude"] },
+      remoteServers: [],
+    });
+    const freshCalls: string[] = [];
+    const freshPlugin = await createAgentRemotePlugin(
+      { dshHomePath: () => freshHome },
+      { dshHome: freshHome, env: {}, fetchImpl: makeMockFetch(freshCalls), dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [] },
+    );
+    try {
+      const snap = await freshPlugin.init();
+      expect(snap.binary.state).toBe("idle");
+      expect(freshCalls).toEqual([]);
+    } finally {
+      await freshPlugin.dispose();
+    }
+
+    // 2. Upgrading user with cached 0.2.1 binary + exposeLocalRuntime: true -> auto-downloads new version and preserves ar-local-claude
+    const upgradeHome = createTempDir("dsh-xver-upgrade-");
+    writeFakeCachedBinary(upgradeHome, "0.2.1");
+    expect(hasAnyCachedBinary(upgradeHome)).toBe(true);
+    writeSettings(upgradeHome, {
+      binaryVersion: "0.2.1",
+      sandboxFeatureEnabled: false,
+      localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG, exposeLocalRuntime: true, enabledLocalAgents: ["claude"] },
+      remoteServers: [],
+    });
+    const acpConfig: Record<string, unknown> = { agents: {} };
+    const acpEntry: CordisEntryLike = {
+      id: ACP_ADAPTER_NAMESPACE,
+      options: {
+        id: ACP_ADAPTER_NAMESPACE,
+        name: "@zaimokuza/dsh-acp-adapter",
+        config: acpConfig,
+      },
+    };
+    const ctx: DshPluginContext = {
+      dshHomePath: () => upgradeHome,
+      configEditor: {
+        entries: () => [acpEntry],
+        async edit(_entry, updater) {
+          const next = updater((acpEntry.options.config ?? {}) as never);
+          acpEntry.options.config = next as Record<string, unknown>;
+        },
+        async editRow(_entry, updater) {
+          const next = updater((acpEntry.options.config ?? {}) as never);
+          acpEntry.options.config = next as Record<string, unknown>;
+        },
+      },
+    };
+    const upgradeCalls: string[] = [];
+    const upgradePlugin = await createAgentRemotePlugin(ctx, {
+      dshHome: upgradeHome,
+      env: {},
+      fetchImpl: makeMockFetch(upgradeCalls),
+      dshRuntimeVersion: null,
+      detectNetworkInterfacesFn: async () => [],
+    });
+    try {
+      const snap = await upgradePlugin.init();
+      expect(snap.binary.state).toBe("ready");
+      expect(snap.binary.version).toBe(DEFAULT_BINARY_VERSION);
+      expect(upgradeCalls.some((u) => u.endsWith(`/${assetName}`))).toBe(true);
+      expect(snap.syncedEntryIds).toContain("ar-local-claude");
+    } finally {
+      await upgradePlugin.dispose();
+    }
+
+    // 3. Upgrading user with cached 0.2.1 binary + sandboxFeatureEnabled: true only -> auto-downloads and keeps binaryReady=true
+    const sandboxHome = createTempDir("dsh-xver-sandbox-");
+    writeFakeCachedBinary(sandboxHome, "0.2.1");
+    writeSettings(sandboxHome, {
+      binaryVersion: "0.2.1",
+      sandboxFeatureEnabled: true,
+      localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG },
+      remoteServers: [],
+    });
+    const sandboxCalls: string[] = [];
+    const sandboxPlugin = await createAgentRemotePlugin(
+      { dshHomePath: () => sandboxHome },
+      { dshHome: sandboxHome, env: {}, fetchImpl: makeMockFetch(sandboxCalls), dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [] },
+    );
+    try {
+      const snap = await sandboxPlugin.init();
+      expect(snap.binary.state).toBe("ready");
+      const sbState = await sandboxPlugin.rpc.getSessionSandbox("sess-upgrade");
+      expect(sbState.binaryReady).toBe(true);
+      expect(sandboxCalls.some((u) => u.endsWith(`/${assetName}`))).toBe(true);
+    } finally {
+      await sandboxPlugin.dispose();
+    }
+  });
+
+  it("handles a pre-0006 v0.2.2 local admin API safely and fails closed with rollback when allowedModels is stripped", async () => {
+    const users = new Map<
+      string,
+      { id: string; username: string; role: string; banned: boolean; disabledAgents: string[] }
+    >([
+      ["u1", { id: "u1", username: "alice", role: "user", banned: false, disabledAgents: ["codex"] }],
+    ]);
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    let nextId = 2;
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, path: url.pathname, body });
+
+      if (method === "GET" && url.pathname === "/api/admin/users") {
+        // v0.2.2 omits allowedModels completely
+        return new Response(JSON.stringify({ users: [...users.values()] }), { status: 200 });
+      }
+      if (method === "POST" && url.pathname === "/api/admin/users") {
+        const id = `u${nextId++}`;
+        const created = {
+          id,
+          username: String(body.username),
+          role: "user",
+          banned: false,
+          disabledAgents: Array.isArray(body.disabledAgents) ? body.disabledAgents : [],
+        };
+        users.set(id, created);
+        // Simulate Zod stripping unknown `allowedModels`
+        return new Response(JSON.stringify({ user: created }), { status: 201 });
+      }
+      const delMatch = /^\/api\/admin\/users\/([^/]+)$/.exec(url.pathname);
+      if (method === "DELETE" && delMatch) {
+        users.delete(decodeURIComponent(delMatch[1]!));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      const putMatch = /^\/api\/admin\/users\/([^/]+)\/disabled-agents$/.exec(url.pathname);
+      if (method === "PUT" && putMatch) {
+        if (!Array.isArray(body?.disabledAgents)) {
+          return new Response(JSON.stringify({ error: "disabledAgents is required" }), { status: 400 });
+        }
+        const target = users.get(decodeURIComponent(putMatch[1]!));
+        if (!target) return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+        target.disabledAgents = body.disabledAgents;
+        return new Response(JSON.stringify({ user: target }), { status: 200 });
+      }
+      const banMatch = /^\/api\/admin\/users\/([^/]+)\/ban$/.exec(url.pathname);
+      if (method === "PATCH" && banMatch) {
+        const target = users.get(decodeURIComponent(banMatch[1]!));
+        if (!target) return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+        target.banned = Boolean(body.banned);
+        return new Response(JSON.stringify({ user: target }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
+    }) as typeof fetch;
+
+    const manager = new LocalMembersManager({
+      getWebPort: () => 3000,
+      getControlToken: () => "tok-test",
+      fetchImpl: mockFetch,
+    });
+
+    // Normal list / create (no allowedModels) / ban / toggle without allowedModels succeed
+    const initial = await manager.listMembers();
+    expect(initial).toHaveLength(1);
+    expect(initial[0]?.username).toBe("alice");
+
+    const afterCreateOk = await manager.createMember({ username: "carol", disabledAgents: [] });
+    expect(afterCreateOk.some((m) => m.username === "carol")).toBe(true);
+
+    const afterBan = await manager.updateMember({ userId: "u1", enabled: false });
+    expect(afterBan.find((m) => m.id === "u1")?.banned).toBe(true);
+
+    // Partial update with allowedModels must send disabledAgents array AND fail closed when stripped
+    await expect(
+      manager.updateMember({ userId: "u1", allowedModels: { claude: ["claude-sonnet-5-6"] } }),
+    ).rejects.toThrow(/outdated.*model restrictions/i);
+    const putCall = calls.find((c) => c.method === "PUT" && c.path === "/api/admin/users/u1/disabled-agents");
+    expect((putCall?.body as { disabledAgents?: string[] })?.disabledAgents).toEqual(["codex"]);
+
+    // createMember with non-empty allowedModels MUST fail closed and DELETE the half-created user
+    await expect(
+      manager.createMember({
+        username: "dave",
+        disabledAgents: [],
+        allowedModels: { claude: ["claude-sonnet-5-6"] },
+      }),
+    ).rejects.toThrow(/outdated.*model restrictions/i);
+    expect([...users.values()].some((u) => u.username === "dave")).toBe(false);
+    expect(calls.some((c) => c.method === "DELETE" && c.path === "/api/admin/users/u3")).toBe(true);
+
+    // Updating only disabledAgents continues to work smoothly on v0.2.2
+    const afterDisabled = await manager.updateMember({ userId: "u1", disabledAgents: ["dsh"] });
+    expect(afterDisabled.find((m) => m.id === "u1")?.disabledAgents).toEqual(["dsh"]);
+  });
+});

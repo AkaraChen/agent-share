@@ -13,6 +13,12 @@ import {
 } from "./remote-servers.ts";
 
 const USERNAME_RE = /^[a-zA-Z0-9_-]{2,32}$/;
+const OUTDATED_MODEL_WHITELIST_BINARY_ERROR =
+  "Local agent-remote binary is outdated and does not support per-agent model restrictions. Please update agent-remote.";
+
+function hasModelRestrictions(allowedModels?: AllowedModels): boolean {
+  return Boolean(allowedModels && Object.keys(allowedModels).length > 0);
+}
 
 export function getSharedMemberSecretCredentialKey(userId: string): string {
   const upper = userId
@@ -274,6 +280,20 @@ export class LocalMembersManager {
     );
 
     const userId = created.user?.id;
+    if (
+      hasModelRestrictions(input.allowedModels) &&
+      (!created.user ||
+        !Object.prototype.hasOwnProperty.call(created.user, "allowedModels"))
+    ) {
+      if (userId) {
+        await this.requestAdminJson(
+          `/api/admin/users/${encodeURIComponent(userId)}`,
+          { method: "DELETE" },
+        ).catch(() => {});
+      }
+      throw new Error(OUTDATED_MODEL_WHITELIST_BINARY_ERROR);
+    }
+
     if (userId && this.credentials) {
       const credKey = getSharedMemberSecretCredentialKey(userId);
       await this.credentials.set(credKey, secret);
@@ -291,16 +311,28 @@ export class LocalMembersManager {
     }
 
     if (input.disabledAgents !== undefined || input.allowedModels !== undefined) {
-      await this.requestAdminJson(
+      const effectiveDisabled =
+        input.disabledAgents ??
+        this.cachedMembers.find((m) => m.id === userId)?.disabledAgents ??
+        (await this.listMembers()).find((m) => m.id === userId)?.disabledAgents ??
+        [];
+      const updated = await this.requestAdminJson<{ user?: AdminUserDto }>(
         `/api/admin/users/${encodeURIComponent(userId)}/disabled-agents`,
         {
           method: "PUT",
           body: {
-            disabledAgents: input.disabledAgents && [...new Set(input.disabledAgents)],
+            disabledAgents: [...new Set(effectiveDisabled)],
             allowedModels: input.allowedModels,
           },
         },
       );
+      if (
+        hasModelRestrictions(input.allowedModels) &&
+        (!updated.user ||
+          !Object.prototype.hasOwnProperty.call(updated.user, "allowedModels"))
+      ) {
+        throw new Error(OUTDATED_MODEL_WHITELIST_BINARY_ERROR);
+      }
     }
 
     if (input.enabled !== undefined) {
