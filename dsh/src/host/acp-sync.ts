@@ -627,7 +627,7 @@ function createAcpSubagentProvider(
         try {
           await rpcRequest("initialize", {
             protocolVersion: 1,
-            clientInfo: { name: "dsh-agent-share", version: "0.2.2" },
+            clientInfo: { name: "dsh-agent-share", version: "0.2.3" },
             clientCapabilities: {},
           });
           const newSessionRes = await rpcRequest("session/new", {

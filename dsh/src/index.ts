@@ -279,12 +279,22 @@ function readPluginSettingsFile(
     localServer.configured = true;
   }
 
+  const isOlderOrLatestVersion = (raw: string | undefined, target: string): boolean => {
+    if (!raw) return false;
+    const normalized = raw.trim().replace(/^v/i, "");
+    if (normalized === "latest") return true;
+    const a = /^(\d+)\.(\d+)\.(\d+)$/.exec(normalized);
+    const b = /^(\d+)\.(\d+)\.(\d+)$/.exec(target.trim().replace(/^v/i, ""));
+    if (!a || !b) return false;
+    for (let i = 1; i <= 3; i++) {
+      const diff = Number(a[i]) - Number(b[i]);
+      if (diff !== 0) return diff < 0;
+    }
+    return false;
+  };
   const diskLegacyVersion =
     fallback?.binaryVersion === undefined &&
-    (fromDisk?.binaryVersion === "latest" ||
-      fromDisk?.binaryVersion === "0.1.0" ||
-      fromDisk?.binaryVersion === "0.1.1" ||
-      fromDisk?.binaryVersion === "0.2.0");
+    isOlderOrLatestVersion(fromDisk?.binaryVersion, DEFAULT_BINARY_VERSION);
   const diskLegacyReleaseUrl =
     fallback?.releaseBaseUrl === undefined &&
     typeof fromDisk?.releaseBaseUrl === "string" &&
