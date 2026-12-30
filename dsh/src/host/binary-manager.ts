@@ -66,6 +66,25 @@ export function getCachedBinaryPath(
   return path.join(dshHome, "cache", "agent-remote", safeVersion, filename);
 }
 
+export function hasAnyCachedBinary(
+  dshHome: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const cacheRoot = path.join(dshHome, "cache", "agent-remote");
+  const filename = platform === "win32" ? "agent-remote.exe" : "agent-remote";
+  try {
+    for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (isUsableBinaryFile(path.join(cacheRoot, entry.name, filename))) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function parseSha256Sums(content: string): Map<string, string> {
   const map = new Map<string, string>();
   for (const rawLine of content.split(/\r?\n/)) {

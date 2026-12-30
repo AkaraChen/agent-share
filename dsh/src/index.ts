@@ -25,6 +25,7 @@ import {
 import {
   BinaryManager,
   getCachedBinaryPath,
+  hasAnyCachedBinary,
   mapPlatformAssetName,
   parseSha256Sums,
   resolveDshHome,
@@ -164,6 +165,7 @@ export {
   formatRemoteHostAddress,
   generateShareSecret,
   getCachedBinaryPath,
+  hasAnyCachedBinary,
   AgentShareStreamHost,
   getDshRemoteClientStatus,
   getRemotePasswordCredentialKey,
@@ -279,12 +281,17 @@ function readPluginSettingsFile(
     localServer.configured = true;
   }
 
+  const diskVersion = fromDisk?.binaryVersion;
+  const parsedDiskVersion =
+    typeof diskVersion === "string" ? parseSemver(diskVersion) : null;
+  const parsedDefaultVersion = parseSemver(DEFAULT_BINARY_VERSION);
   const diskLegacyVersion =
     fallback?.binaryVersion === undefined &&
-    (fromDisk?.binaryVersion === "latest" ||
-      fromDisk?.binaryVersion === "0.1.0" ||
-      fromDisk?.binaryVersion === "0.1.1" ||
-      fromDisk?.binaryVersion === "0.2.0");
+    !merged.binaryPath &&
+    (diskVersion === "latest" ||
+      (parsedDiskVersion !== null &&
+        parsedDefaultVersion !== null &&
+        compareSemver(parsedDiskVersion, parsedDefaultVersion) < 0));
   const diskLegacyReleaseUrl =
     fallback?.releaseBaseUrl === undefined &&
     typeof fromDisk?.releaseBaseUrl === "string" &&
@@ -936,7 +943,10 @@ export async function createAgentRemotePlugin(
 
     const needsBinary =
       sharingEnabled(settings.localServer) ||
-      settings.remoteServers.some((c: RemoteServerCard) => c.enabled);
+      settings.remoteServers.some((c: RemoteServerCard) => c.enabled) ||
+      ((Boolean(settings.localServer.exposeLocalRuntime) ||
+        Boolean(settings.sandboxFeatureEnabled)) &&
+        hasAnyCachedBinary(dshHome, options.platform));
 
     if (needsBinary) {
       try {
