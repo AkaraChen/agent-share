@@ -30,7 +30,7 @@ describe("BinaryManager", () => {
   it("downloads from mock GitHub Release, verifies SHA256SUMS, caches, and shares concurrent downloads", async () => {
     const dshHome = createTempDir("dsh-bin-ok-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
-    const payload = Buffer.from("#!/bin/sh\necho ok\n", "utf8");
+    const payload = Buffer.from("#!/bin/sh\necho 0.1.0\n", "utf8");
     const expectedSha = createHash("sha256").update(payload).digest("hex");
     const sumsBody = `${expectedSha}  ${assetName}\n`;
 
@@ -103,6 +103,42 @@ describe("BinaryManager", () => {
     } finally {
       server.stop(true);
     }
+  });
+
+  it("pins the default download to the target release and never caches another version", async () => {
+    const dshHome = createTempDir("dsh-version-gate-");
+    const version = "0.3.0";
+    const file = getCachedBinaryPath(dshHome, version);
+    const asset = mapPlatformAssetName(process.platform, process.arch);
+    const base = "https://github.com/AkaraChen/agent-share/releases/download/v0.3.0";
+    const requests: string[] = [];
+    let actual = "0.2.2";
+    const fetchImpl = (async (input: string) => {
+      requests.push(input);
+      const bytes = Buffer.from(`#!/bin/sh\n[ "$1" = "--version" ] && echo ${actual}\n`);
+      const sha = createHash("sha256").update(bytes).digest("hex");
+      return input.endsWith("/SHA256SUMS")
+        ? new Response(`${sha}  ${asset}\n`)
+        : new Response(bytes);
+    }) as typeof fetch;
+    const manager = new BinaryManager({ dshHome, env: {}, version, fetchImpl });
+    await expect(manager.ensureBinary()).rejects.toThrow(/version mismatch.*0.3.0.*0.2.2/);
+    expect(requests).toEqual([`${base}/SHA256SUMS`, `${base}/${asset}`]);
+    expect(manager.resolveExistingBinaryPath()).toBeNull();
+    expect(fs.readdirSync(path.dirname(file))).toEqual([]);
+
+    // A previous plugin may have already written the wrong version into this directory.
+    fs.writeFileSync(file, "#!/bin/sh\necho 0.2.2\n", { mode: 0o755 });
+    expect(await manager.restoreExistingBinary()).toBeNull();
+    expect(requests).toHaveLength(2);
+    actual = version;
+    expect(await manager.ensureBinary()).toBe(file);
+    expect(requests).toHaveLength(4);
+    expect(manager.resolveExistingBinaryPath()).toBe(file);
+    const rebooted = new BinaryManager({ dshHome, env: {}, version, fetchImpl });
+    expect(await rebooted.restoreExistingBinary()).toBe(file);
+    expect(await rebooted.ensureBinary()).toBe(file);
+    expect(requests).toHaveLength(4);
   });
 
   it("fails closed on SHA-256 mismatch and immediately deletes the .tmp file", async () => {
@@ -178,7 +214,7 @@ describe("BinaryManager", () => {
     const dshHome = createTempDir("dsh-bin-zst-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
     const zstAssetName = `${assetName}.zst`;
-    const rawPayload = Buffer.from(`#!/bin/sh\necho zstd-ok-${"x".repeat(4096)}\n`, "utf8");
+    const rawPayload = Buffer.from(`#!/bin/sh\necho 0.2.2\n# zstd-ok-${"x".repeat(4096)}\n`, "utf8");
     const zstPayload = Buffer.from(Bun.zstdCompressSync(rawPayload));
     const rawSha = createHash("sha256").update(rawPayload).digest("hex");
     const zstSha = createHash("sha256").update(zstPayload).digest("hex");
@@ -243,7 +279,7 @@ describe("BinaryManager", () => {
     const dshHome = createTempDir("dsh-bin-zst-fallback-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
     const zstAssetName = `${assetName}.zst`;
-    const rawPayload = Buffer.from("#!/bin/sh\necho fallback-ok\n", "utf8");
+    const rawPayload = Buffer.from("#!/bin/sh\necho 0.2.2\n", "utf8");
     const rawSha = createHash("sha256").update(rawPayload).digest("hex");
     const dummyZstSha = "a".repeat(64);
     const sumsBody = `${rawSha}  ${assetName}\n${dummyZstSha}  ${zstAssetName}\n`;

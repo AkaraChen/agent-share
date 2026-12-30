@@ -111,6 +111,20 @@ jobs:
             release-assets/agent-remote-*
             release-assets/SHA256SUMS
 
+  publish-plugin:
+    name: Start npm publication after raw binaries are available
+    needs: release
+    if: github.repository == 'AkaraChen/agent-share' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      # Preserve the workflow identity registered for npm trusted publishing.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run dsh-agent-share.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f publish_npm=true
+
   compress:
     name: Compress & Append .zst Assets
     needs: release

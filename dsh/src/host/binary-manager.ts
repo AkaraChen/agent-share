@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -114,6 +116,45 @@ function joinUrl(baseUrl: string, asset: string): string {
   return `${baseUrl.replace(/\/+$/, "")}/${asset.replace(/^\/+/, "")}`;
 }
 
+const runBinary = promisify(execFile);
+
+function targetVersion(version?: string): string {
+  const value = version?.trim();
+  return !value || value === "latest" ? DEFAULT_BINARY_VERSION : value;
+}
+
+function downloadBase(base: string, version: string): string {
+  // Existing plugin-settings.json files may contain the old /latest/download URL.
+  if (base.replace(/\/+$/, "") !== DEFAULT_RELEASE_BASE_URL) return base;
+  return DEFAULT_RELEASE_BASE_URL.replace(
+    /latest\/download$/, `download/v${encodeURIComponent(version.replace(/^v/, ""))}`,
+  );
+}
+
+async function verifyVersion(file: string, version: string): Promise<void> {
+  const { stdout } = await runBinary(file, ["--version"], {
+    cwd: path.dirname(file), timeout: 10_000, maxBuffer: 16_384, windowsHide: true,
+  });
+  const actual = stdout.trim().replace(/^v/, "");
+  if (actual !== version.replace(/^v/, "")) {
+    throw new Error(`agent-remote version mismatch: expected ${version}, got ${actual.slice(0, 64)}`);
+  }
+}
+
+// Avoid starting a process for each settings refresh. Never reuse a previous
+// version check after a cache file has been replaced.
+function fileIdentity(file: string): string | undefined {
+  try {
+    const stat = fs.statSync(file);
+    if (stat.isFile() && stat.size > 0) {
+      return [file, stat.ino, stat.size, stat.ctimeMs, stat.mtimeMs].join(":");
+    }
+  } catch {
+    // An empty cache is normal on first install.
+  }
+  return undefined;
+}
+
 function supportsZstdDecompress(): boolean {
   return typeof (zlib as unknown as { createZstdDecompress?: unknown }).createZstdDecompress === "function";
 }
@@ -135,6 +176,7 @@ export class BinaryManager {
   private fetchImpl: typeof fetch;
   private onStatusChange?: (status: BinaryStatus) => void;
 
+  private verifiedCache?: string;
   private status: BinaryStatus;
   private inflight: Promise<string> | null = null;
 
@@ -142,7 +184,7 @@ export class BinaryManager {
     this.env = options.env ?? process.env;
     this.dshHome = resolveDshHome(options.dshHome, this.env);
     this.customBinaryPath = options.binaryPath?.trim() || undefined;
-    this.version = options.version?.trim() || DEFAULT_BINARY_VERSION;
+    this.version = targetVersion(options.version);
     this.releaseBaseUrl = options.releaseBaseUrl?.trim() || DEFAULT_RELEASE_BASE_URL;
     this.platform = options.platform ?? process.platform;
     this.arch = options.arch ?? process.arch;
@@ -165,31 +207,33 @@ export class BinaryManager {
     return { ...this.status };
   }
 
-  /**
-   * Synchronously resolves an already-available local binary (custom path, `AGENT_REMOTE_BIN`,
-   * or cached download) without triggering any network download.
-   */
-  resolveExistingBinaryPath(): string | null {
-    const candidates = [
-      this.status.binaryPath,
-      this.customBinaryPath ? path.resolve(this.customBinaryPath) : undefined,
-      this.env.AGENT_REMOTE_BIN?.trim()
-        ? path.resolve(this.env.AGENT_REMOTE_BIN.trim())
-        : undefined,
-      getCachedBinaryPath(this.dshHome, this.version, this.platform),
-    ];
-    for (const candidate of candidates) {
-      if (candidate && isUsableBinaryFile(candidate)) {
-        return candidate;
-      }
+  private async checkCache(cachePath: string): Promise<boolean> {
+    const identity = fileIdentity(cachePath);
+    if (!identity) return false;
+    if (identity === this.verifiedCache) return true;
+    try {
+      await verifyVersion(cachePath, this.version);
+    } catch {
+      // Older versions could cache a /latest binary under the wrong version.
+      // Keep the old file until a verified replacement is ready.
+      return false;
     }
-    return null;
+    if (identity !== fileIdentity(cachePath)) return false;
+    this.verifiedCache = identity;
+    return true;
   }
 
-  /**
-   * Synchronously marks an already-available local binary as `ready` without any network call.
-   */
-  syncExistingBinary(): string | null {
+  /** Synchronous callers can only see an already-verified cache or an explicit override. */
+  resolveExistingBinaryPath(): string | null {
+    for (const candidate of [this.customBinaryPath, this.env.AGENT_REMOTE_BIN?.trim()]) {
+      if (candidate && isUsableBinaryFile(path.resolve(candidate))) return path.resolve(candidate);
+    }
+    const cached = getCachedBinaryPath(this.dshHome, this.version, this.platform);
+    return this.verifiedCache && fileIdentity(cached) === this.verifiedCache ? cached : null;
+  }
+
+  /** Restore a local binary without triggering any network call. */
+  async restoreExistingBinary(): Promise<string | null> {
     if (this.customBinaryPath) {
       const resolved = path.resolve(this.customBinaryPath);
       if (isUsableBinaryFile(resolved)) {
@@ -222,7 +266,7 @@ export class BinaryManager {
       }
     }
     const cachePath = getCachedBinaryPath(this.dshHome, this.version, this.platform);
-    if (isUsableBinaryFile(cachePath)) {
+    if (await this.checkCache(cachePath)) {
       this.updateStatus({
         state: "ready",
         binaryPath: cachePath,
@@ -246,7 +290,7 @@ export class BinaryManager {
       this.customBinaryPath = patch.binaryPath.trim() || undefined;
     }
     if (patch.version !== undefined) {
-      this.version = patch.version.trim() || DEFAULT_BINARY_VERSION;
+      this.version = targetVersion(patch.version);
     }
     if (patch.releaseBaseUrl !== undefined) {
       this.releaseBaseUrl = patch.releaseBaseUrl.trim() || DEFAULT_RELEASE_BASE_URL;
@@ -324,8 +368,9 @@ export class BinaryManager {
       }
 
       // 3. Cached binary under $DSH_HOME/cache/agent-remote/<version>/agent-remote[.exe]
-      const cachePath = getCachedBinaryPath(this.dshHome, this.version, this.platform);
-      if (isUsableBinaryFile(cachePath)) {
+      const version = this.version;
+      const cachePath = getCachedBinaryPath(this.dshHome, version, this.platform);
+      if (await this.checkCache(cachePath)) {
         this.updateStatus({
           state: "ready",
           binaryPath: cachePath,
@@ -343,7 +388,8 @@ export class BinaryManager {
       // fallback to the uncompressed binary for older releases.
       const assetName = mapPlatformAssetName(this.platform, this.arch);
       const zstAssetName = `${assetName}.zst`;
-      const sumsUrl = joinUrl(this.releaseBaseUrl, "SHA256SUMS");
+      const base = downloadBase(this.releaseBaseUrl, version);
+      const sumsUrl = joinUrl(base, "SHA256SUMS");
 
       this.updateStatus({
         state: "downloading",
@@ -370,7 +416,7 @@ export class BinaryManager {
       let useZstd = Boolean(expectedZstHash && supportsZstdDecompress());
       let downloadAssetName = useZstd ? zstAssetName : assetName;
       let expectedDownloadHash = (useZstd ? expectedZstHash : expectedRawHash)!;
-      let binaryUrl = joinUrl(this.releaseBaseUrl, downloadAssetName);
+      let binaryUrl = joinUrl(base, downloadAssetName);
 
       let binRes = await this.fetchImpl(binaryUrl);
       if (!binRes.ok && useZstd && expectedRawHash && binRes.status === 404) {
@@ -378,7 +424,7 @@ export class BinaryManager {
         useZstd = false;
         downloadAssetName = assetName;
         expectedDownloadHash = expectedRawHash;
-        binaryUrl = joinUrl(this.releaseBaseUrl, downloadAssetName);
+        binaryUrl = joinUrl(base, downloadAssetName);
         binRes = await this.fetchImpl(binaryUrl);
       }
       if (!binRes.ok) {
@@ -393,7 +439,8 @@ export class BinaryManager {
 
       const cacheDir = path.dirname(cachePath);
       fs.mkdirSync(cacheDir, { recursive: true, mode: 0o755 });
-      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+      const suffix = this.platform === "win32" ? ".tmp.exe" : ".tmp";
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}${suffix}`;
 
       const downloadHasher = createHash("sha256");
       const rawHasher = useZstd && expectedRawHash ? createHash("sha256") : null;
@@ -419,7 +466,8 @@ export class BinaryManager {
             };
             decompressor.once("error", onError);
             outStream.once("error", onError);
-            outStream.once("finish", () => resolve());
+            // --version must run only after the writable file handle is closed.
+            outStream.once("close", () => resolve());
           });
           // Prevent unhandled rejection if the read loop fails before `await streamDone`.
           streamDone.catch(() => {});
@@ -557,7 +605,9 @@ export class BinaryManager {
         if (this.platform !== "win32") {
           fs.chmodSync(tmpPath, 0o755);
         }
+        await verifyVersion(tmpPath, version);
         fs.renameSync(tmpPath, cachePath);
+        this.verifiedCache = fileIdentity(cachePath);
 
         this.updateStatus({
           state: "ready",

@@ -744,7 +744,7 @@ export async function createAgentRemotePlugin(
       await sessionSandbox.setFeatureEnabled(nextEnabled);
       await persistSettings();
       if (nextEnabled) {
-        const existingBinary = binaryManager.syncExistingBinary();
+        const existingBinary = await binaryManager.restoreExistingBinary();
         if (!existingBinary) {
           triggerBackgroundBinaryEnsure();
         } else if (
@@ -975,7 +975,7 @@ export async function createAgentRemotePlugin(
         );
       }
     } else {
-      const readyBinary = binaryManager.syncExistingBinary();
+      const readyBinary = await binaryManager.restoreExistingBinary();
       if (readyBinary) {
         if (settings.localServer.exposeLocalRuntime) {
           await localServerManager
