@@ -19,6 +19,7 @@ import {
 } from "../../agent-remote/src/ssh/index.ts";
 import {
   createAgentRemotePlugin,
+  getPluginSettingsFilePath,
   type CordisEntryLike,
   type DshPluginContext,
 } from "../src/index.ts";
@@ -600,6 +601,8 @@ it("rejects share codes at the save RPC before credentials, card IDs, settings o
       { host: code }, { host: code, id: undefined, name: "" }, { id: code }, { name: "alias " + code },
       { username: code }, { identityPath: code }, { password: code }, { fingerprint: code },
       { dshRemoteDeviceId: code }, { host: "agent-share:v2:unknown" },
+      { host: "agent-share:v1:" }, { name: "Invite " + encodeURIComponent(code) },
+      { host: "https://example.test/?q=AGENT-SHARE%3av42%3Abad" },
     ]) {
       await expect(rpc.saveRemoteServer({ ...ip, enabled: true, password: "ignored", ...patch }))
         .rejects.toThrow(/^Use Agent Share codes only when adding a Remote connection\.$/);
@@ -615,24 +618,50 @@ it("rejects share codes at the save RPC before credentials, card IDs, settings o
   } finally { await plugin.dispose(); }
 });
 
-it("skips contaminated legacy cards before startup can probe or expose them", async () => {
+const directHosts = ["agent-share:2222", "lab-agent-share:2222", "wss://my-agent-share:443/api/ws-ssh", "192.0.2.12:2222"];
+
+it("keeps legitimate legacy hosts through startup and an unrelated save, dropping only the invitation", async () => {
   const dshHome = createTempDir("share-old-card-");
-  const code = "agent-share:v1:demo";
-  const card = { id: "lab", name: "Lab", host: "127.0.0.1:2222", username: "alice",
-    authMode: "password" as const, enabled: false, agents: [] };
+  const code = "agent-share:v1:" + Buffer.from(JSON.stringify({
+    code: "demo", target: "lab", fingerprint: "SHA256:" + "A".repeat(43), token: "t".repeat(43), expiresAt: Date.now() + 60_000,
+  })).toString("base64url");
+  const cards = directHosts.map((host, i) => ({
+    id: "lab-" + i, name: "Lab " + i, host, username: "alice",
+    authMode: "password" as const, enabled: false, agents: [],
+  }));
+  const file = getPluginSettingsFilePath(dshHome);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({
+    remoteServers: [...cards, { ...cards[0], id: "bad", enabled: true, host: code }],
+  }));
   const plugin = await createAgentRemotePlugin({}, {
     dshHome, autoStart: false, dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [],
-    initialConfig: {
-      binaryPath: path.join(dshHome, "must-not-run"),
-      remoteServers: [card, { ...card, id: "bad", enabled: true, host: code }],
-    },
+    initialConfig: { binaryPath: path.join(dshHome, "must-not-run") },
   });
   try {
     const snapshot = await plugin.init();
     expect(snapshot.binary.state).toBe("idle");
-    expect(snapshot.settings.remoteServers).toEqual([card]);
+    expect(snapshot.settings.remoteServers).toEqual(cards);
     expect(fs.existsSync(plugin.remoteServersManager.getCardClientConfigPath("bad"))).toBe(false);
     expect(JSON.stringify(await plugin.rpc.getState())).not.toContain(code);
+    const renamed = { ...cards[3]!, name: "Renamed" };
+    await plugin.rpc.saveRemoteServer(renamed);
+    const disk = fs.readFileSync(file, "utf8");
+    expect(disk).not.toContain(code);
+    expect(JSON.parse(disk).remoteServers).toEqual([...cards.slice(0, 3), renamed]);
+  } finally { await plugin.dispose(); }
+});
+
+it("accepts new direct hosts ending in agent-share and derives their names", async () => {
+  const plugin = await createAgentRemotePlugin({}, {
+    dshHome: createTempDir("direct-host-"), autoStart: false, dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [],
+  });
+  try {
+    for (const host of directHosts) {
+      await plugin.rpc.saveRemoteServer({ name: "", host, username: "agent-share", enabled: false });
+    }
+    const { remoteServers } = JSON.parse(fs.readFileSync(plugin.settingsFilePath, "utf8"));
+    expect(remoteServers).toMatchObject(directHosts.map(host => ({ name: host, host, username: "agent-share" })));
   } finally { await plugin.dispose(); }
 });
 

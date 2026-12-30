@@ -3,10 +3,10 @@ import type { RemoteTransportMode } from "./types.ts";
 
 export const INVITE_PREFIX = "agent-share:v1:";
 
-// Recognize even malformed or embedded codes before treating input as card
-// metadata. In particular, never derive a server name or slug from a code.
+// Match the versioned prefix even in embedded or URL-encoded text, regardless
+// of payload validity. A bare "agent-share:" can be a host or SSH username.
 export function containsShareCode(value: unknown): boolean {
-  return typeof value === "string" && /agent-share(?::|%3a)/i.test(value);
+  return typeof value === "string" && /agent-share(?::|%3a)v\d+(?::|%3a)/i.test(value);
 }
 
 export const ShareEnvelope = z.strictObject({

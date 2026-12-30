@@ -13,6 +13,7 @@ import { Window } from "happy-dom";
 import * as React from "react";
 import { act } from "react";
 import type { Root } from "react-dom/client";
+import { buildDirectShareUri } from "../src/shared/share-uri.ts";
 import type {
   AgentRemoteRpcApi,
   DshRemoteDeviceInfo,
@@ -701,6 +702,23 @@ describe("Shared member model permissions", () => {
     await act(async () => { hostInput().dispatchEvent(event as unknown as Event); });
     expect(event.defaultPrevented).toBe(true);
   };
+
+  it.each(["inline", "tabs"])("pastes direct links with agent-share as username or hostname (%s)", async layout => {
+    const { calls } = await renderMembers(layout, undefined, false, state => {
+      state.dshRemoteClient = { available: true, canAcceptInvite: true };
+    });
+    await click(addServer);
+    for (const [username, host] of [["agent-share", "192.0.2.12"], ["alice", "agent-share"]] as const) {
+      const password = "demo-" + username;
+      await paste(buildDirectShareUri({ username, password, host, sshPort: 2222 }));
+      expect(hostInput().value).toBe(host + ":2222");
+      expect((find("#ar-remote-user") as HTMLInputElement).value).toBe(username);
+      expect((find("#ar-remote-password") as HTMLInputElement).value).toBe(password);
+      expect((find('[data-testid="remote-modal-save"]') as HTMLButtonElement).disabled).toBe(false);
+    }
+    await click('[data-testid="remote-modal-save"]');
+    expect(calls).toEqual(["save"]);
+  });
 
   it.each(["inline", "tabs"])("routes share codes to masked confirmation before redeeming (%s)", async layout => {
     const code = makeCode();
