@@ -13,6 +13,7 @@ import {
   createAgentRemotePlugin,
   getSharedMemberSecretCredentialKey,
   resolveRecommendedAcpAdapterSpec,
+  parseSemver,
   satisfiesSemverRange,
   type DshPluginContext,
 } from "../src/index.ts";
@@ -87,6 +88,15 @@ describe("Agent Share registration", () => {
 });
 
 describe("Stage 19 Path 2: ACP adapter exact version matching & installAcpAdapter spec forwarding", () => {
+  it("applies npm range semantics, keeps short legacy pins and rejects malformed versions", () => {
+    expect(parseSemver("v0.2")?.version).toBe("0.2.0");
+    expect(parseSemver("0.3.0-rc.01")).toBeNull();
+    expect(parseSemver("unknown 0.3.0")).toBeNull();
+    expect(satisfiesSemverRange("0.3.2", "0.3.0 - 0.3.5 || ^0.4.0")).toBe(true);
+    expect(satisfiesSemverRange("0.3.0-rc.2", "*")).toBe(false);
+    expect(satisfiesSemverRange("0.3.2", "")).toBe(false);
+  });
+
   it("selects highest SemVer matching engines.dsh for 0.3.0-rc.4, falls back to npmmirror, and falls back safely on no match or error", async () => {
     expect(satisfiesSemverRange("0.3.0-rc.4", "0.3.0-rc.4")).toBe(true);
     expect(satisfiesSemverRange("0.3.0-rc.4", ">=0.3.0-rc.1 <0.3.0-rc.5")).toBe(true);
