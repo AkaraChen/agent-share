@@ -43,14 +43,21 @@ interface DiskModelCachePayload {
   models: readonly ModelEntry[];
 }
 
+export type ModelCatalogDiscoveryStatus = "ok" | "unsupported" | "failed";
+
+export interface ModelCatalogDiscoveryResult {
+  readonly models: readonly ModelEntry[];
+  readonly status: ModelCatalogDiscoveryStatus;
+}
+
 // Keyed per Runtime instance so production singletons share the 60s cache across
 // connections while isolated test runtimes never cross-contaminate.
 let memoryCache = new WeakMap<Runtime, Map<string, CachedModelEntry>>();
-let inFlightCache = new WeakMap<Runtime, Map<string, Promise<readonly ModelEntry[]>>>();
+let inFlightCache = new WeakMap<Runtime, Map<string, Promise<ModelCatalogDiscoveryResult>>>();
 
 export function clearModelCatalogCache(): void {
   memoryCache = new WeakMap<Runtime, Map<string, CachedModelEntry>>();
-  inFlightCache = new WeakMap<Runtime, Map<string, Promise<readonly ModelEntry[]>>>();
+  inFlightCache = new WeakMap<Runtime, Map<string, Promise<ModelCatalogDiscoveryResult>>>();
 }
 
 function buildCacheKey(
@@ -226,16 +233,17 @@ export async function warmModelCatalogsInBackground(options: {
 }
 
 /**
- * Queries `runtime.listModels` with a bounded 5-minute TTL cache (in-memory per
- * `${agentId}:${placement}:${version ?? ""}` plus optional 0600 disk cache for
- * short-lived `local` probes) and returns only usable (`!m.disabled`) models.
- * Never throws: absent/unsupported/unauthenticated/failing calls return `[]`.
+ * Queries `runtime.listModels` with a bounded 5-minute TTL cache and reports
+ * whether discovery succeeded (`"ok"`), the runtime does not expose a catalog
+ * (`"unsupported"`), or discovery transiently failed / timed out / was
+ * unauthenticated (`"failed"`). Failed results are never cached so retries
+ * re-probe the runtime.
  */
-export async function discoverRuntimeModels(
+export async function discoverRuntimeModelsWithStatus(
   options: DiscoverRuntimeModelsOptions,
-): Promise<readonly ModelEntry[]> {
+): Promise<ModelCatalogDiscoveryResult> {
   if (typeof options.runtime.listModels !== "function") {
-    return [];
+    return { models: [], status: "unsupported" };
   }
 
   const now = options.now ?? Date.now();
@@ -249,7 +257,7 @@ export async function discoverRuntimeModels(
 
   const memHit = readMemoryCache(options.runtime, cacheKey, now);
   if (memHit !== undefined) {
-    return memHit;
+    return { models: memHit, status: "ok" };
   }
 
   if (options.useDiskCache && options.dataDir) {
@@ -264,7 +272,7 @@ export async function discoverRuntimeModels(
     if (diskHit !== undefined) {
       const remainingTtl = Math.max(0, diskHit.cachedAt + ttlMs - now);
       writeMemoryCache(options.runtime, cacheKey, diskHit.models, now, remainingTtl);
-      return diskHit.models;
+      return { models: diskHit.models, status: "ok" };
     }
   }
 
@@ -273,15 +281,18 @@ export async function discoverRuntimeModels(
     return await existingInFlight;
   }
 
-  const fetchPromise = (async (): Promise<readonly ModelEntry[]> => {
+  const fetchPromise = (async (): Promise<ModelCatalogDiscoveryResult> => {
     try {
       const result = await options.runtime.listModels!(options.installation, {
         ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(options.env ? { env: options.env } : {}),
         timeoutMs: options.timeoutMs ?? 15_000,
       });
+      if (result.kind === "unsupported") {
+        return { models: [], status: "unsupported" };
+      }
       if (result.kind !== "ok") {
-        return [];
+        return { models: [], status: "failed" };
       }
       const usable = result.models.filter((m) => !m.disabled);
       if (usable.length > 0) {
@@ -297,9 +308,9 @@ export async function discoverRuntimeModels(
           );
         }
       }
-      return usable;
+      return { models: usable, status: "ok" };
     } catch {
-      return [];
+      return { models: [], status: "failed" };
     }
   })();
 
@@ -318,6 +329,18 @@ export async function discoverRuntimeModels(
       current.delete(cacheKey);
     }
   }
+}
+
+/**
+ * Queries `runtime.listModels` with a bounded 5-minute TTL cache (in-memory per
+ * `${agentId}:${placement}:${version ?? ""}` plus optional 0600 disk cache for
+ * short-lived `local` probes) and returns only usable (`!m.disabled`) models.
+ * Never throws: absent/unsupported/unauthenticated/failing calls return `[]`.
+ */
+export async function discoverRuntimeModels(
+  options: DiscoverRuntimeModelsOptions,
+): Promise<readonly ModelEntry[]> {
+  return (await discoverRuntimeModelsWithStatus(options)).models;
 }
 
 export function hasMultipleProviders(models: readonly ModelEntry[]): boolean {

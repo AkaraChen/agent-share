@@ -91,8 +91,10 @@ import {
   REASONING_EFFORT_CONFIG_ID,
   WORKSPACE_TOOLS_CONFIG_ID,
   buildSessionConfigOptions,
-  discoverRuntimeModels,
+  discoverRuntimeModelsWithStatus,
   resolveEffectiveOarModelAndEffort,
+  type ModelCatalogDiscoveryResult,
+  type ModelCatalogDiscoveryStatus,
 } from "./model-catalog.ts";
 import { forkHistory, withForkHistory } from "./fork-history.ts";
 import {
@@ -181,6 +183,7 @@ interface ActiveManagedSession {
   sessionTempDir?: string;
   clientStubDir?: string;
   catalog: readonly ModelEntry[];
+  catalogStatus: ModelCatalogDiscoveryStatus;
   selectedModel?: string;
   selectedEffort?: string;
   hasCompletedTurn: boolean;
@@ -904,14 +907,14 @@ export async function serveAcpOverChannel(
   const discoverModelsForCwd = async (
     sessionCwd: string,
     tools: "client" | "sandbox" = options.execCommand.tools,
-  ): Promise<readonly ModelEntry[]> => {
+  ): Promise<ModelCatalogDiscoveryResult> => {
     let listingCwd: string;
     if (options.localMode && tools === "client") {
       listingCwd = validateLocalClientCwd(sessionCwd, tools);
     } else {
       listingCwd = options.dataDir;
     }
-    return discoverRuntimeModels({
+    return discoverRuntimeModelsWithStatus({
       runtime: admission.runtime,
       installation: admission.installation,
       agentId: options.execCommand.agentId,
@@ -929,7 +932,10 @@ export async function serveAcpOverChannel(
 
   // Keep the unfiltered catalog per session. A member can gain or lose models
   // on an open channel, and the runtime cache is shared across members.
-  function memberModels(catalog: readonly ModelEntry[]): readonly ModelEntry[] {
+  function memberModels(
+    catalog: readonly ModelEntry[],
+    catalogStatus: ModelCatalogDiscoveryStatus = "ok",
+  ): readonly ModelEntry[] {
     const { agentId } = options.execCommand;
     const user = options.db.select({
       banned: userTable.banned,
@@ -954,6 +960,9 @@ export async function serveAcpOverChannel(
     ) {
       throw RequestError.invalidParams("This agent cannot enforce a specific model.");
     }
+    if (catalogStatus === "failed") {
+      throw RequestError.invalidParams("Unable to verify permitted models right now. Please retry.");
+    }
     if (catalog.length === 0) return catalog;
     const allowed = new Set(ids);
     const models = catalog.filter((model) => allowed.has(model.id));
@@ -966,7 +975,7 @@ export async function serveAcpOverChannel(
 
   function refreshMemberConfig(managed: ActiveManagedSession) {
     const built = buildSessionConfigOptions({
-      usableModels: memberModels(managed.catalog),
+      usableModels: memberModels(managed.catalog, managed.catalogStatus),
       preferredModel: managed.selectedModel,
       preferredEffort: managed.selectedEffort,
       toolsConfig: buildToolsConfig(managed.selectedTools),
@@ -1443,6 +1452,7 @@ export async function serveAcpOverChannel(
     client: AgentContext;
     resumeNativeSessionId?: string;
     catalog: readonly ModelEntry[];
+    catalogStatus: ModelCatalogDiscoveryStatus;
     selectedModel?: string;
     selectedEffort?: string;
     hasCompletedTurn: boolean;
@@ -1577,6 +1587,7 @@ export async function serveAcpOverChannel(
         sessionTempDir,
         clientStubDir,
         catalog: params.catalog,
+        catalogStatus: params.catalogStatus,
         selectedModel: params.selectedModel,
         selectedEffort: params.selectedEffort,
         hasCompletedTurn: params.hasCompletedTurn,
@@ -1660,9 +1671,12 @@ export async function serveAcpOverChannel(
         validateLocalClientCwd(sessionCwd, initialTools);
       }
 
-      const catalog = await discoverModelsForCwd(sessionCwd, initialTools);
+      const { models: catalog, status: catalogStatus } = await discoverModelsForCwd(
+        sessionCwd,
+        initialTools,
+      );
       const builtConfig = buildSessionConfigOptions({
-        usableModels: memberModels(catalog),
+        usableModels: memberModels(catalog, catalogStatus),
         toolsConfig: buildToolsConfig(initialTools),
       });
 
@@ -1684,6 +1698,7 @@ export async function serveAcpOverChannel(
           selectedTools: initialTools,
           client,
           catalog,
+          catalogStatus,
           selectedModel: builtConfig.selectedModel,
           selectedEffort: builtConfig.selectedEffort,
           hasCompletedTurn: false,
@@ -1726,14 +1741,19 @@ export async function serveAcpOverChannel(
         validateLocalClientCwd(sessionCwd, selectedTools);
       }
       const initialNextSeq = getNextSessionEventSeq(options.db, source.id);
-      const catalog = await discoverModelsForCwd(sessionCwd, selectedTools);
+      const { models: catalog, status: catalogStatus } = await discoverModelsForCwd(
+        sessionCwd,
+        selectedTools,
+      );
       const config = buildSessionConfigOptions({
-        usableModels: memberModels(catalog), preferredModel: source.model, preferredEffort: source.effort,
+        usableModels: memberModels(catalog, catalogStatus),
+        preferredModel: source.model,
+        preferredEffort: source.effort,
         toolsConfig: buildToolsConfig(selectedTools),
       });
       const sessionId = crypto.randomUUID();
       const managed = await prepareManagedSession({
-        sessionId, sessionCwd, selectedTools, client, catalog,
+        sessionId, sessionCwd, selectedTools, client, catalog, catalogStatus,
         selectedModel: config.selectedModel, selectedEffort: config.selectedEffort,
         hasCompletedTurn: true, initialNextSeq,
       });
@@ -2331,9 +2351,12 @@ export async function serveAcpOverChannel(
       if (options.localMode && restoredTools === "client") {
         validateLocalClientCwd(sessionCwd, restoredTools);
       }
-      const catalog = await discoverModelsForCwd(sessionCwd, restoredTools);
+      const { models: catalog, status: catalogStatus } = await discoverModelsForCwd(
+        sessionCwd,
+        restoredTools,
+      );
       const builtConfig = buildSessionConfigOptions({
-        usableModels: memberModels(catalog),
+        usableModels: memberModels(catalog, catalogStatus),
         preferredModel: row.model,
         preferredEffort: row.effort,
         toolsConfig: buildToolsConfig(restoredTools),
@@ -2346,6 +2369,7 @@ export async function serveAcpOverChannel(
         client,
         resumeNativeSessionId: row.nativeSessionId ?? undefined,
         catalog,
+        catalogStatus,
         selectedModel: builtConfig.selectedModel,
         selectedEffort: builtConfig.selectedEffort,
         hasCompletedTurn,
