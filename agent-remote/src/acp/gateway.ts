@@ -1,4 +1,4 @@
-import { dshRoutes } from "../engine/dsh-mcp.ts";
+import { dshRoutes, type DshRoute } from "../engine/dsh-mcp.ts";
 import { startLocalMcpRouter } from "../engine/mcp-bridge.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -791,6 +791,18 @@ export async function serveAcpOverChannel(
         const prompt = approvalOf(record.body.type, record.body.native);
         if (!prompt) return;
 
+        let lease: DshRoute | undefined;
+        if (record.body.type === "mcpServer/elicitation/request") {
+          // A matching name alone does not establish a current DSH lease.
+          const { serverName } = record.body.native as { serverName: string };
+          const routes = managed.clientMcpBridge?.dshRoutes;
+          lease = routes && [...routes.values()].find(route => route.name === serverName);
+          if (!isDshClient || !lease) {
+            void oarSession.answerApproval(record.id, { kind: "reject" }).catch(() => {});
+            return;
+          }
+        }
+
         void (async () => {
           try {
             const acpOptions: PermissionOption[] =
@@ -821,7 +833,10 @@ export async function serveAcpOverChannel(
               options: acpOptions,
             });
 
-            if (res.outcome.outcome === "cancelled") {
+            // A session/load can replace the lease while the permission dialog is open.
+            if (lease && managed.clientMcpBridge?.dshRoutes.get(lease.route) !== lease) {
+              await oarSession.answerApproval?.(record.id, { kind: "reject" });
+            } else if (res.outcome.outcome === "cancelled") {
               await oarSession.answerApproval?.(record.id, { kind: "cancel" });
             } else {
               const chosen = res.outcome.optionId;

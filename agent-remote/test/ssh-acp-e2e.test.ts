@@ -102,6 +102,7 @@ function createDeterministicTestRuntime(params: {
   id?: string;
   forkMode?: string;
   onPrompt?: (input: string) => void;
+  approvalHandler?: (emit: (event: RawEvent) => void) => OarSession["answerApproval"];
   onSessionCreated?: (info: {
     sessionId: string;
     options: SessionOptions;
@@ -163,6 +164,9 @@ function createDeterministicTestRuntime(params: {
 
       const session = {
         id: sessionId,
+        answerApproval: params.approvalHandler?.(event => {
+          for (const observer of rawObservers) observer(event);
+        }),
         placement: "in_process" as const,
         capabilities: {
           queue: { durable: false },
@@ -751,9 +755,30 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
   });
 
   it("routes DSH skill discovery and calls over SSH and replaces the lease on load", async () => {
+    // Feed the installed OAR handler the wire shape emitted by Codex 0.180.0.
+    const codex = new URL("./runtimes/codex/", import.meta.resolve("@botiverse/oar"));
+    const { codexServerRequests } = await import(new URL("runtime-requests.js", codex).href);
+    const { createSessionKernel } = await import(new URL("../../shared/session-kernel.js", codex).href);
+    const { createCodexApprovals } = await import(new URL("approvals.js", codex).href);
+    const permissions: RequestPermissionRequest[] = [];
+    let choice = "allow_once";
+    const waiting = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let requestApproval!: (params: object) => Promise<unknown>;
     const sessions: SessionOptions[] = [];
     const fixture = await setupServerFixture({ runtimes: [createDeterministicTestRuntime({
       id: "codex", onSessionCreated: ({ options }) => sessions.push(options),
+      approvalHandler(emit) {
+        const kernel = createSessionKernel();
+        kernel.rawEvents(emit);
+        const approvals = createCodexApprovals(kernel);
+        requestApproval = params => new Promise(resolve => {
+          const client = { respond: (_id: string, reply: unknown) => resolve(reply) };
+          const handle = codexServerRequests(kernel, client, undefined, undefined, approvals);
+          handle(crypto.randomUUID(), "mcpServer/elicitation/request", params);
+        });
+        return approvals.answer;
+      },
     })] });
     const cwd = createTempDir("dsh-client-");
     const remote = await openRemoteAcpSession({
@@ -763,6 +788,14 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
     });
     const conn = createAcpClientApp({ name: "dsh-test" })
       .onNotification("session/update", () => {})
+      .onRequest("session/request_permission", async ({ params }): Promise<RequestPermissionResponse> => {
+        permissions.push(params);
+        if (choice === "wait") {
+          waiting.resolve();
+          await resume.promise;
+        }
+        return { outcome: { outcome: "selected", optionId: choice } };
+      })
       .connect(ndJsonStream(Writable.toWeb(remote.channel) as WritableStream<Uint8Array>,
         Readable.toWeb(remote.channel) as unknown as ReadableStream<Uint8Array>));
     let expectedPath = "";
@@ -811,6 +844,29 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
       await prompt(sessionId);
       expect(sessions[0]?.mcpServers?.map(s => s.name)).toEqual(["workspace", "dshteam_aaaaaaaaaaaaaaaa"]);
       const first = endpoint(0);
+      const approval = {
+        serverName: first.name, mode: "form",
+        requestedSchema: { type: "object", properties: {} },
+        _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "skill", tool_params: { name: "dsh-doc" } },
+      };
+      const declined = { result: { action: "decline" } };
+      expect(await requestApproval(approval)).toEqual({ result: { action: "accept", content: {} } });
+      expect(permissions[0]?.toolCall.name).toBe(`mcp__${first.name}__skill`);
+      expect(permissions[0]?.toolCall.rawInput).toEqual({ name: "dsh-doc" });
+      expect(permissions[0]?.options.map(o => o.kind)).toEqual(["allow_once", "reject_once"]);
+      choice = "reject_once";
+      expect(await requestApproval(approval)).toEqual(declined);
+      expect(permissions).toHaveLength(2);
+      choice = "allow_once";
+      expect(await requestApproval({ ...approval, _meta: {} })).toEqual(declined);
+      expect(await requestApproval({ ...approval, serverName: "workspace" })).toEqual(declined);
+      expect(await requestApproval({ ...approval, requestedSchema: {
+        type: "object", properties: { secret: { type: "string" } },
+      } })).toEqual(declined);
+      expect(await requestApproval({ ...approval, requestedSchema: {
+        ...approval.requestedSchema, required: ["token"],
+      } })).toEqual(declined);
+      expect(permissions).toHaveLength(2);
       const mcp = new McpClient({ name: "test", version: "1" });
       try {
         await mcp.connect(new StreamableHTTPClientTransport(new URL(first.url), {
@@ -822,9 +878,17 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
       } finally {
         await mcp.close();
       }
+      choice = "wait";
+      const pending = requestApproval(approval);
+      await waiting.promise;
       await conn.agent.request("session/load", { cwd, sessionId, mcpServers: lease("session/load", "b") });
+      choice = "allow_once";
+      resume.resolve();
+      expect(await pending).toEqual(declined);
       expect((await fetch(first.url, { headers: first.headers })).status).toBe(404);
       await prompt(sessionId);
+      expect(await requestApproval(approval)).toEqual(declined);
+      expect(permissions).toHaveLength(3);
       expect((await callHttpMcpTool(endpoint(1), "skill", { name: "dsh-doc" })).text).toBe("full skill content");
     } finally {
       host.stop(true);
