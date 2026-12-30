@@ -66,6 +66,7 @@ function createFakeOarBinary(
 
   const script = `#!/bin/sh
 echo "$*" >> ${JSON.stringify(options.logFile)}
+if [ "$1" = "--version" ]; then echo ${DEFAULT_BINARY_VERSION}; exit 0; fi
 if [ "$1" = "agents" ]; then
   printf '%s\n' '${agentsJson}'
   exit 0
@@ -140,7 +141,7 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
       // ensureBinary() with everything off -> zero probeLocalAgents calls
       const ensuredSnap = await plugin.rpc.ensureBinary();
       expect(ensuredSnap.localServer.agents).toEqual([]);
-      expect(readLogLines(logFile)).toEqual([]);
+      expect(readLogLines(logFile)).toEqual(["--version"]);
     } finally {
       await plugin.dispose();
     }
@@ -263,7 +264,7 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
 
     try {
       await plugin.init();
-      expect(readLogLines(logFile)).toEqual([]);
+      expect(readLogLines(logFile)).toEqual(["--version"]);
 
       const synced = (acpEntry.options.config as { agents: Record<string, { args: string[] }> }).agents;
       expect(synced["ar-srv1-claude"]?.args.slice(-2)).toEqual(["--tools", "borrower"]);
@@ -274,7 +275,7 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
         exposeLocalRuntime: true,
         enabledLocalAgents: [],
       });
-      expect(readLogLines(logFile)).toEqual(["agents --json --catalog"]);
+      expect(readLogLines(logFile)).toEqual(["--version", "agents --json --catalog"]);
       expect(scannedSnap).not.toHaveProperty("sandboxCapabilities");
       expect(scannedSnap.localServer).not.toHaveProperty("sandboxAvailable");
       expect(scannedSnap.localServer.agents[0]).not.toHaveProperty("agentPlacement");
@@ -290,7 +291,7 @@ describe("On-demand local OAR agent scan, per-agent toggles, and thorough cleanu
         enabledLocalAgents: ["claude"],
       });
       // Should NOT re-invoke `agents --json` just to toggle a single agent
-      expect(readLogLines(logFile)).toEqual(["agents --json --catalog"]);
+      expect(readLogLines(logFile)).toEqual(["--version", "agents --json --catalog"]);
       expect(claudeOnSnap.syncedEntryIds.sort()).toEqual([
         "ar-local-claude",
         "ar-srv1-claude",
@@ -491,6 +492,7 @@ exit 0
     fs.writeFileSync(
       binPath,
       `#!/bin/sh
+if [ "$1" = "--version" ]; then echo ${DEFAULT_BINARY_VERSION}; exit 0; fi
 if [ "$1" = "agents" ]; then
   touch ${JSON.stringify(startedFile)}
   while [ ! -f ${JSON.stringify(releaseFile)} ]; do

@@ -262,7 +262,7 @@ describe("Cross-version & in-place upgrade compatibility", () => {
           async unset(ref) { vault.delete(ref); },
         },
       },
-      { dshHome: sandboxHome, env: {}, fetchImpl: makeMockFetch(sandboxCalls), dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [] },
+      { dshHome: sandboxHome, env: { AGENT_REMOTE_BIN: cached }, fetchImpl: makeMockFetch(sandboxCalls), dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [] },
     );
     try {
       const snap = await sandboxPlugin.init();
@@ -283,6 +283,108 @@ describe("Cross-version & in-place upgrade compatibility", () => {
       expect(sandboxCalls).toEqual([]);
     } finally {
       await sandboxPlugin.dispose();
+    }
+  });
+
+  it.each(["binaryPath", "AGENT_REMOTE_BIN"])("checks %s before registering local or remote providers and recovers on replacement", async (source) => {
+    const dshHome = createTempDir("dsh-xver-runtime-");
+    const file = path.join(dshHome, "my-cli");
+    const log = path.join(dshHome, "calls");
+    const agent = { id: "claude", name: "Claude", via: "executable", version: "2.1.0" } as const;
+    const install = (version: string, dest = file) => {
+      // Old CLIs also accept the catalog command. Only --version distinguishes them.
+      fs.writeFileSync(dest + ".new", `#!/bin/sh
+echo "$*" >> ${JSON.stringify(log)}
+if [ "$1" = "--version" ]; then echo "${version}"; exit 0; fi
+printf '%s\\n' '${JSON.stringify({ agents: [agent] })}'
+`, { mode: 0o755 });
+      fs.renameSync(dest + ".new", dest);
+    };
+    install("0.2.2");
+    const localServer = {
+      ...DEFAULT_LOCAL_SERVER_CONFIG, exposeLocalRuntime: true, enabledLocalAgents: ["claude"],
+    };
+    const remote = {
+      id: "lab", name: "Lab", enabled: true, host: "lab.invalid:2222", username: "alice",
+      authMode: "password", agents: [agent],
+    };
+    writeSettings(dshHome, {
+      ...(source === "binaryPath" ? { binaryPath: file } : {}),
+      localServer, remoteServers: [remote],
+    });
+    const adapter: CordisEntryLike = {
+      id: ACP_ADAPTER_NAMESPACE,
+      options: { name: "@zaimokuza/dsh-acp-adapter", config: { agents: {} } },
+    };
+    const providers = new Set<string>();
+    const ctx: DshPluginContext = {
+      configEditor: {
+        entries: () => [adapter],
+        edit(entry, update) {
+          entry.options.config = update(entry.options.config as never) as Record<string, unknown>;
+        },
+      },
+      subagents: {
+        registerProvider(provider) {
+          providers.add(provider.name);
+          return () => { providers.delete(provider.name); };
+        },
+      },
+    };
+    let downloads = 0;
+    const plugin = await createAgentRemotePlugin(ctx, {
+      dshHome, env: source === "AGENT_REMOTE_BIN" ? { AGENT_REMOTE_BIN: file } : {},
+      fetchImpl: new Proxy(fetch, {
+        apply() { downloads++; throw new Error("Unexpected download"); },
+      }),
+      dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [],
+    });
+    const entries = () => adapter.options.config!.agents as Record<string, { command: string; args: string[] }>;
+    const expectEntries = (ids: string[]) => {
+      expect(Object.keys(entries()).sort()).toEqual(ids);
+      expect([...providers].sort()).toEqual(ids);
+      expect(plugin.acpSync.getSyncedEntryIds().sort()).toEqual(ids);
+    };
+    try {
+      const first = await plugin.init();
+      expect(first.binary).toMatchObject({ state: "error", version: "0.2.2", binaryPath: null });
+      expect(first.binary.error).toContain(source);
+      expect(first.binary.error).toContain("Upgrade to 0.2.3");
+      expect(first.settings.remoteServers[0]?.agents).toEqual([agent]);
+      expect(first.settings.localServer.enabledLocalAgents).toEqual(["claude"]);
+      expect(plugin.binaryManager.resolveExistingBinaryPath()).toBeNull();
+      expectEntries([]);
+      await plugin.syncNow();
+      expectEntries([]);
+      expect(fs.readFileSync(log, "utf8")).toBe("--version\n");
+
+      install("v0.3.0");
+      const ready = await plugin.rpc.ensureBinary();
+      expect(ready.binary).toMatchObject({ state: "ready", version: "0.3.0", binaryPath: file });
+      const ids = ["ar-lab-claude", "ar-local-claude"];
+      expectEntries(ids);
+      for (const id of ids) {
+        expect(entries()[id]?.args).toContain("borrower");
+        expect(entries()[id]?.command).toBe(file);
+      }
+
+      install("0.2.2");
+      expect(plugin.binaryManager.resolveExistingBinaryPath()).toBeNull();
+      await expect(plugin.rpc.ensureBinary()).rejects.toThrow("Upgrade");
+      expectEntries([]);
+      const replacement = path.join(dshHome, "compatible");
+      install(DEFAULT_BINARY_VERSION, replacement);
+      const restored = await plugin.rpc.setBinaryPath(replacement);
+      expect(restored.binary.version).toBe(DEFAULT_BINARY_VERSION);
+      expectEntries(ids);
+      expect(entries()["ar-local-claude"]?.command).toBe(replacement);
+      expect((await plugin.rpc.setBinaryPath(file)).binary.state).toBe("error");
+      expectEntries([]);
+      const saved = JSON.parse(fs.readFileSync(getPluginSettingsFilePath(dshHome), "utf8"));
+      expect(saved).toMatchObject({ binaryPath: file, localServer, remoteServers: [remote] });
+      expect(downloads).toBe(0);
+    } finally {
+      await plugin.dispose();
     }
   });
 

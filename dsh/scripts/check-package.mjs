@@ -25,6 +25,6 @@ read(resolve(root, pkg.main, "../../docs/SKILL.md"));
 for (const file of ["package.json", "docs/SKILL.md", "locale/en.json", "locale/zh.json",
   ...[".", "./client", "./remote", "./typert"].map(entry => pkg.exports[entry])]) {
   assert.doesNotMatch(read(file),
-    /sandbox|沙盒|--placement|agentPlacement|canEnforce(None|PublicOnly)Network|localTools|ui-sidebar-right/i,
+    /sandbox|沙盒|--placement|agentPlacement|canEnforce(None|PublicOnly)Network|localTools|ui-sidebar-right|#acp-style/i,
     `Retired runtime integration in ${file}`);
 }

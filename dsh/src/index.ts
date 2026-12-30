@@ -356,9 +356,21 @@ export async function createAgentRemotePlugin(
     fetchImpl: options.fetchImpl,
   });
 
+  // A replaced executable can fail validation after providers were registered.
+  // Withdraw their commands before returning the error to the caller.
+  async function ensureBinary(): Promise<string> {
+    try {
+      return await binaryManager.ensureBinary();
+    } catch (error) {
+      localServerManager.clearProbedAgents();
+      if (acpSync.getSyncedEntryIds().length) await syncAcp();
+      throw error;
+    }
+  }
+
   const localServerManager = new LocalServerManager({
     dshHome,
-    ensureBinary: () => binaryManager.ensureBinary(),
+    ensureBinary,
     resolveExistingBinaryPath: () => binaryManager.resolveExistingBinaryPath(),
     credentials: credentialsSvc,
     config: settings.localServer,
@@ -444,19 +456,6 @@ export async function createAgentRemotePlugin(
     }
   };
 
-  const triggerBackgroundBinaryEnsure = (): void => {
-    void binaryManager
-      .ensureBinary()
-      .then(async (binPath) => {
-        const cfg = localServerManager.getConfig();
-        if (sharingEnabled(cfg) || cfg.exposeLocalRuntime) {
-          await localServerManager.probeLocalAgents(binPath).catch(() => {});
-        }
-        await syncAcp().catch(() => {});
-      })
-      .catch(() => {});
-  };
-
   const persistSettings = async () => {
     settings = {
       ...settings,
@@ -468,7 +467,7 @@ export async function createAgentRemotePlugin(
 
   const syncAcp = async (): Promise<void> => {
     const entries = buildManagedAcpEntries({
-      binaryPath: binaryManager.getStatus().binaryPath,
+      binaryPath: binaryManager.resolveExistingBinaryPath(),
       localConfig: localServerManager.getConfig(),
       localState: localServerManager.getState(),
       localDataDir: localServerManager.getDataDir(),
@@ -485,7 +484,7 @@ export async function createAgentRemotePlugin(
 
   const remoteServersManager = new RemoteServersManager({
     dshHome,
-    ensureBinary: () => binaryManager.ensureBinary(),
+    ensureBinary,
     hasExistingBinary: () => Boolean(binaryManager.resolveExistingBinaryPath()),
     credentials: credentialsSvc,
     initialCards: settings.remoteServers,
@@ -556,13 +555,15 @@ export async function createAgentRemotePlugin(
       };
       binaryManager.configure({ binaryPath: trimmed });
       await persistSettings();
-      await binaryManager.ensureBinary().catch(() => {});
-      await syncAcp();
-      return getSnapshot();
+      localServerManager.clearProbedAgents();
+      return rpc.ensureBinary().catch(error => {
+        if (binaryManager.getStatus().state !== "error") throw error;
+        return getSnapshot();
+      });
     },
 
     async ensureBinary() {
-      const binPath = await binaryManager.ensureBinary();
+      const binPath = await ensureBinary();
       const cfg = localServerManager.getConfig();
       if (sharingEnabled(cfg) || cfg.exposeLocalRuntime) {
         await localServerManager.probeLocalAgents(binPath).catch(() => {});
@@ -583,12 +584,12 @@ export async function createAgentRemotePlugin(
         !binaryManager.resolveExistingBinaryPath()
       ) {
         if (Array.isArray(patch.enabledLocalAgents)) {
-          const binPath = await binaryManager.ensureBinary();
+          const binPath = await ensureBinary();
           if (localServerManager.getConfig().exposeLocalRuntime) {
             await localServerManager.probeLocalAgents(binPath);
           }
         } else {
-          triggerBackgroundBinaryEnsure();
+          void rpc.ensureBinary().catch(() => {});
         }
       }
       await refreshSharedMembers();
@@ -610,6 +611,10 @@ export async function createAgentRemotePlugin(
 
     async saveRemoteServer(input: RemoteServerInput) {
       const card = await remoteServersManager.saveCard(input);
+      if (card.enabled && card.agents.length && !binaryManager.resolveExistingBinaryPath()) {
+        await ensureBinary();
+        await syncAcp();
+      }
       // New connections default to enabled. Discover their Agents immediately
       // so the adapter can publish them without a separate Probe click.
       if (card.enabled && !card.agents.length) {
@@ -639,8 +644,8 @@ export async function createAgentRemotePlugin(
         const card = remoteServersManager.getCard(id);
         if (card && (!card.agents.length || card.fingerprintMismatch)) {
           await remoteServersManager.probeCard(id);
-        } else if (card && !binaryManager.getStatus().binaryPath) {
-          await binaryManager.ensureBinary();
+        } else if (card && !binaryManager.resolveExistingBinaryPath()) {
+          await ensureBinary();
         }
       }
       await remoteServersManager.toggleCard(id, enabled);
@@ -834,7 +839,7 @@ export async function createAgentRemotePlugin(
 
     if (needsBinary) {
       try {
-        await binaryManager.ensureBinary();
+        await ensureBinary();
         if (sharingEnabled(settings.localServer)) {
           await localServerManager.start();
           await refreshSharedMembers();
@@ -852,9 +857,9 @@ export async function createAgentRemotePlugin(
           `[dsh-agent-share] Startup binary/local init warning: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-    } else if (settings.localServer.exposeLocalRuntime || binaryManager.resolveExistingBinaryPath()) {
+    } else if (settings.localServer.exposeLocalRuntime) {
       const readyBinary = await binaryManager.restoreExistingBinary();
-      if (readyBinary && settings.localServer.exposeLocalRuntime) {
+      if (readyBinary) {
         await localServerManager.probeLocalAgents(readyBinary).catch(() => {});
       }
     }

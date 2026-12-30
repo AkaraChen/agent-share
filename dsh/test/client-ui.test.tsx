@@ -800,6 +800,38 @@ const remoteGateways = [
 ];
 
 describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
+  it("does not inject a placeholder into the chat input from an iframe", async () => {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "<!doctype html>";
+    document.body.appendChild(frame);
+    const child = frame.contentWindow!;
+    expect(child.parent).not.toBe(child);
+    const slots: string[] = [];
+    const registrations: unknown[] = [];
+    let apply!: typeof import("../src/client/index.tsx").apply;
+    Object.assign(child, {
+      __ModuleLoader__: {
+        load({ factory }: { factory: (load: (id: string) => unknown) => { apply: typeof apply } }) {
+          apply = factory(id => id === "react" ? React : mockDshPrimitives).apply;
+        },
+      },
+    });
+    new Function("window", "document", fs.readFileSync(CLIENT_BUNDLE_PATH, "utf8"))(child, child.document);
+    const cleanup = await apply({
+      slots: {
+        inject(name, setup) { slots.push(name); return setup(); },
+        register(options) { registrations.push(options.id); },
+      },
+    });
+    try {
+      expect(slots).toContain("plugins.bundle.config");
+      expect(registrations).not.toContain("dsh-agent-share#acp-style");
+      expect(slots).not.toContain("conversation.input.left");
+    } finally {
+      await cleanup();
+    }
+  });
+
   it.each(remoteGateways)("DSH %s (%s) loads dist/client.js with ONLY react + dsh-client-ui-primitives/client, zero fabricated tokens or light hex fallbacks, and enforces progressive disclosure", async (_version, prefix) => {
     expect(fs.existsSync(CLIENT_BUNDLE_PATH)).toBe(true);
     const bundleSource = fs.readFileSync(CLIENT_BUNDLE_PATH, "utf8");

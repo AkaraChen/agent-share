@@ -402,25 +402,6 @@ export async function apply(
   if (disposeMainBusyStyle) {
     disposers.push(disposeMainBusyStyle);
   }
-  const mountedOwnerDocs = new Set<Document>();
-  const ensureOwnerDocBusyStyle = (doc: Document | null | undefined) => {
-    if (
-      !doc ||
-      (typeof document !== "undefined" && doc === document) ||
-      mountedOwnerDocs.has(doc) ||
-      cleanedUp
-    ) {
-      return;
-    }
-    const dispose = mountAcpTriggerBusyStyle(doc);
-    if (dispose) {
-      mountedOwnerDocs.add(doc);
-      disposers.push(() => {
-        mountedOwnerDocs.delete(doc);
-        dispose();
-      });
-    }
-  };
 
   let modelDirectoriesSvc = readOptionalClientService<DshModelDirectoriesServiceLike>(
     ctx,
@@ -666,17 +647,6 @@ export async function apply(
     );
     if (typeof disposeBundleConfig === "function") {
       disposers.push(disposeBundleConfig);
-    }
-
-    // The conversation can render in a separate document from the plugin.
-    if (typeof window !== "undefined" && window.parent && window.parent !== window) {
-      const disposeFrameStyle = ctx.slots.inject("conversation.input.left", () =>
-        ctx.slots!.register(
-          { name: "conversation.input.left", id: `${PLUGIN_ID}#acp-style`, order: 50 },
-          () => <span hidden ref={node => ensureOwnerDocBusyStyle(node?.ownerDocument)} />,
-        ),
-      );
-      if (typeof disposeFrameStyle === "function") disposers.push(disposeFrameStyle);
     }
   }
 

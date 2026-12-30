@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
+import { compareSemver, parseSemver } from "./acp-version.ts";
 import {
   DEFAULT_BINARY_VERSION,
   DEFAULT_RELEASE_BASE_URL,
@@ -131,11 +132,29 @@ function downloadBase(base: string, version: string): string {
   );
 }
 
-async function verifyVersion(file: string, version: string): Promise<void> {
+// First runtime supporting the borrower workspace used by managed ACP entries.
+// The release pin can advance without raising this compatibility floor.
+const MIN_RUNTIME_VERSION = "0.2.3";
+const minimumVersion = parseSemver(MIN_RUNTIME_VERSION)!;
+
+function assertCompatible(version: string, source: string): void {
+  const parsed = parseSemver(version);
+  if (!parsed || compareSemver(parsed, minimumVersion) < 0) {
+    throw new Error(
+      `Incompatible agent-remote ${version} (${source}). Upgrade to ${MIN_RUNTIME_VERSION} or later.`,
+    );
+  }
+}
+
+async function readVersion(file: string): Promise<string> {
   const { stdout } = await runBinary(file, ["--version"], {
     cwd: path.dirname(file), timeout: 10_000, maxBuffer: 16_384, windowsHide: true,
   });
-  const actual = stdout.trim().replace(/^v/, "");
+  return stdout.trim().replace(/^v/, "");
+}
+
+async function verifyVersion(file: string, version: string): Promise<void> {
+  const actual = await readVersion(file);
   if (actual !== version.replace(/^v/, "")) {
     throw new Error(`agent-remote version mismatch: expected ${version}, got ${actual.slice(0, 64)}`);
   }
@@ -177,6 +196,7 @@ export class BinaryManager {
   private onStatusChange?: (status: BinaryStatus) => void;
 
   private verifiedCache?: string;
+  private verifiedOverride?: { identity: string; version: string };
   private status: BinaryStatus;
   private inflight: Promise<string> | null = null;
 
@@ -204,6 +224,9 @@ export class BinaryManager {
   }
 
   getStatus(): BinaryStatus {
+    if (this.status.state === "ready" && !this.resolveExistingBinaryPath()) {
+      return { ...this.status, state: "idle", binaryPath: null, percent: null };
+    }
     return { ...this.status };
   }
 
@@ -223,47 +246,30 @@ export class BinaryManager {
     return true;
   }
 
-  /** Synchronous callers can only see an already-verified cache or an explicit override. */
+  private override() {
+    const candidate = this.customBinaryPath || this.env.AGENT_REMOTE_BIN?.trim();
+    if (!candidate) return null;
+    const source = this.customBinaryPath ? "custom" : "env";
+    return { file: path.resolve(candidate), source } as const;
+  }
+
+  /** Never expose an unchecked or replaced executable to scans or ACP sync. */
   resolveExistingBinaryPath(): string | null {
-    for (const candidate of [this.customBinaryPath, this.env.AGENT_REMOTE_BIN?.trim()]) {
-      if (candidate && isUsableBinaryFile(path.resolve(candidate))) return path.resolve(candidate);
-    }
-    const cached = getCachedBinaryPath(this.dshHome, this.version, this.platform);
-    return this.verifiedCache && fileIdentity(cached) === this.verifiedCache ? cached : null;
+    if (this.status.state !== "ready") return null;
+    const override = this.override();
+    const file = override?.file ?? getCachedBinaryPath(this.dshHome, this.version, this.platform);
+    const verified = override ? this.verifiedOverride?.identity : this.verifiedCache;
+    return verified && file === this.status.binaryPath && fileIdentity(file) === verified ? file : null;
   }
 
   /** Restore a local binary without triggering any network call. */
   async restoreExistingBinary(): Promise<string | null> {
-    if (this.customBinaryPath) {
-      const resolved = path.resolve(this.customBinaryPath);
-      if (isUsableBinaryFile(resolved)) {
-        this.updateStatus({
-          state: "ready",
-          binaryPath: resolved,
-          source: "custom",
-          downloadedBytes: 0,
-          totalBytes: null,
-          percent: 100,
-          error: null,
-        });
-        return resolved;
-      }
-    }
-    const envBin = this.env.AGENT_REMOTE_BIN?.trim();
-    if (envBin) {
-      const resolved = path.resolve(envBin);
-      if (isUsableBinaryFile(resolved)) {
-        this.updateStatus({
-          state: "ready",
-          binaryPath: resolved,
-          source: "env",
-          downloadedBytes: 0,
-          totalBytes: null,
-          percent: 100,
-          error: null,
-        });
-        return resolved;
-      }
+    if (this.override()) return this.ensureBinary().catch(() => null);
+    try {
+      assertCompatible(this.version, "binaryVersion");
+    } catch (error) {
+      this.updateStatus({ state: "error", binaryPath: null, error: (error as Error).message });
+      return null;
     }
     const cachePath = getCachedBinaryPath(this.dshHome, this.version, this.platform);
     if (await this.checkCache(cachePath)) {
@@ -296,7 +302,12 @@ export class BinaryManager {
       this.releaseBaseUrl = patch.releaseBaseUrl.trim() || DEFAULT_RELEASE_BASE_URL;
     }
     this.updateStatus({
+      state: "idle",
+      binaryPath: null,
+      source: null,
       version: this.version,
+      error: null,
+      percent: null,
     });
   }
 
@@ -323,51 +334,43 @@ export class BinaryManager {
   }
 
   private async resolveOrDownload(): Promise<string> {
+    const override = this.override();
     this.updateStatus({
       state: "checking",
+      binaryPath: null,
+      source: override?.source ?? null,
       error: null,
-      version: this.version,
+      percent: null,
+      version: override ? "unknown" : this.version,
     });
 
     try {
-      // 1. Custom binaryPath from settings
-      if (this.customBinaryPath) {
-        const resolved = path.resolve(this.customBinaryPath);
-        if (!isUsableBinaryFile(resolved)) {
-          throw new Error(`Configured binaryPath does not exist or is not a file: ${resolved}`);
+      if (override) {
+        const { file, source } = override;
+        const label = source === "custom" ? "binaryPath" : "AGENT_REMOTE_BIN";
+        const identity = fileIdentity(file);
+        if (!identity) throw new Error(`${label} does not exist or is not a file: ${file}`);
+        const reported = this.verifiedOverride?.identity === identity
+          ? this.verifiedOverride.version
+          : await readVersion(file).catch(() => "");
+        if (identity !== fileIdentity(file) || this.override()?.file !== file) {
+          throw new Error(`${label} changed during verification. Retry the runtime check.`);
         }
+        const version = /^\d+\.\d+\.\d+/.test(reported) && parseSemver(reported) ? reported : "unknown";
+        this.updateStatus({ version });
+        assertCompatible(version, label);
+        this.verifiedOverride = { identity, version };
         this.updateStatus({
           state: "ready",
-          binaryPath: resolved,
-          source: "custom",
+          binaryPath: file,
           downloadedBytes: 0,
           totalBytes: null,
           percent: 100,
-          error: null,
         });
-        return resolved;
+        return file;
       }
 
-      // 2. AGENT_REMOTE_BIN environment variable
-      const envBin = this.env.AGENT_REMOTE_BIN?.trim();
-      if (envBin) {
-        const resolved = path.resolve(envBin);
-        if (!isUsableBinaryFile(resolved)) {
-          throw new Error(`AGENT_REMOTE_BIN does not exist or is not a file: ${resolved}`);
-        }
-        this.updateStatus({
-          state: "ready",
-          binaryPath: resolved,
-          source: "env",
-          downloadedBytes: 0,
-          totalBytes: null,
-          percent: 100,
-          error: null,
-        });
-        return resolved;
-      }
-
-      // 3. Cached binary under $DSH_HOME/cache/agent-remote/<version>/agent-remote[.exe]
+      assertCompatible(this.version, "binaryVersion");
       const version = this.version;
       const cachePath = getCachedBinaryPath(this.dshHome, version, this.platform);
       if (await this.checkCache(cachePath)) {
@@ -383,7 +386,7 @@ export class BinaryManager {
         return cachePath;
       }
 
-      // 4. Download from GitHub Release and verify SHA256SUMS (Fail-Closed).
+      // Download from GitHub Release and verify SHA256SUMS (Fail-Closed).
       // Prefer `.zst` compressed asset when available and supported, with transparent
       // fallback to the uncompressed binary for older releases.
       const assetName = mapPlatformAssetName(this.platform, this.arch);
