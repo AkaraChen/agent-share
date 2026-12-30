@@ -145,6 +145,12 @@ export interface AcpGatewayOptions {
   probeAgents?: AgentProbeFn;
   resolveHostApiKey?: HostApiKeyResolverFn;
   openReverseStream?: OpenReverseTunnelStreamFn;
+  /**
+   * False when connected from a legacy `agent-remote connect` SSH client (`<= v0.2.2`,
+   * default `ssh2js*` ident) whose `observeAcpFrame` did not register `dshteam_*`
+   * MCP routes on `session/resume`. Defaults to `true`.
+   */
+  clientSupportsResumeDshMcp?: boolean;
   forwardBindAddr?: string;
   proxyServerPort?: number;
   proxyTokenStore?: SessionProxyTokenStore;
@@ -1594,6 +1600,11 @@ export async function serveAcpOverChannel(
         options.enableClientTerminal && params.clientCapabilities?.terminal,
       );
       clientSupportsFormElicitation = Boolean(params.clientCapabilities?.elicitation?.form);
+      const advertiseSessionResume =
+        !isDshClient ||
+        Boolean(options.localMode) ||
+        !canUseClientTools ||
+        options.clientSupportsResumeDshMcp !== false;
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentCapabilities: {
@@ -1608,7 +1619,7 @@ export async function serveAcpOverChannel(
           sessionCapabilities: {
             list: {},
             fork: {},
-            resume: {},
+            ...(advertiseSessionResume ? { resume: {} } : {}),
             close: {},
             delete: {},
             title: {},
