@@ -28,6 +28,7 @@ import {
   clearModelCatalogCache,
   discoverHostModels,
   discoverRuntimeModels,
+  discoverRuntimeModelsWithStatus,
   resolveEffectiveOarModelAndEffort,
   serveAcpOverChannel,
   warmModelCatalogsInBackground,
@@ -1533,5 +1534,173 @@ describe("ACP gateway configOptions & session/set_config_option E2E", () => {
     const second = await discoverHostModels(runtime, dataDir);
     expect(second).toEqual(sample);
     expect(calls).toBe(1);
+  });
+
+  it("distinguishes unsupported vs failed catalog discovery and never caches failures", async () => {
+    const inst = {
+      kind: "available" as const,
+      via: "executable" as const,
+      command: "/usr/bin/true",
+      version: "1.0.0",
+    };
+
+    const noLister = createCatalogTestRuntime({ id: "no-lister", omitListModels: true, recordedOpens: [] });
+    expect(
+      await discoverRuntimeModelsWithStatus({
+        runtime: noLister, installation: inst, agentId: noLister.id, placement: "outside",
+      }),
+    ).toEqual({ models: [], status: "unsupported" });
+
+    const unsupportedRt = createCatalogTestRuntime({
+      id: "unsupported-rt",
+      recordedOpens: [],
+      listModelsResult: { kind: "unsupported", reason: "not supported" },
+    });
+    expect(
+      await discoverRuntimeModelsWithStatus({
+        runtime: unsupportedRt, installation: inst, agentId: unsupportedRt.id, placement: "outside",
+      }),
+    ).toEqual({ models: [], status: "unsupported" });
+
+    let attempt = 0;
+    const flakyRt = createCatalogTestRuntime({
+      id: "flaky-rt",
+      recordedOpens: [],
+      listModelsResult: async () => {
+        attempt += 1;
+        if (attempt === 1) throw new Error("listModels timed out");
+        if (attempt === 2) return { kind: "unauthenticated", detail: "expired" };
+        return { kind: "ok", models: sampleModels };
+      },
+    });
+
+    expect(
+      await discoverRuntimeModelsWithStatus({
+        runtime: flakyRt, installation: inst, agentId: flakyRt.id, placement: "outside",
+      }),
+    ).toEqual({ models: [], status: "failed" });
+    expect(
+      await discoverRuntimeModelsWithStatus({
+        runtime: flakyRt, installation: inst, agentId: flakyRt.id, placement: "outside",
+      }),
+    ).toEqual({ models: [], status: "failed" });
+    expect(
+      await discoverRuntimeModelsWithStatus({
+        runtime: flakyRt, installation: inst, agentId: flakyRt.id, placement: "outside",
+      }),
+    ).toEqual({ models: sampleModels, status: "ok" });
+    expect(attempt).toBe(3);
+  });
+
+  it("fails closed for restricted members on catalog timeout/unauthenticated, allows retry after recovery, and keeps unrestricted/unsupported behavior", async () => {
+    const cwd = createTempDir("acp-catalog-timeout-");
+    const { dbCtx, user } = createTestDbAndUser();
+    const recordedOpens: RecordedSessionOpen[] = [];
+    let mode: "timeout" | "unauthenticated" | "ok" = "timeout";
+    const runtime = createCatalogTestRuntime({
+      id: "pi",
+      recordedOpens,
+      listModelsResult: async () => {
+        if (mode === "timeout") throw new Error("listModels timed out");
+        if (mode === "unauthenticated") return { kind: "unauthenticated", detail: "auth expired" };
+        return { kind: "ok", models: sampleModels };
+      },
+    });
+
+    // 1. Restricted member fails closed on timeout & unauthenticated without opening runtime
+    dbCtx.db.update(userTable).set({ allowedModels: '{"pi":["claude-opus"]}' }).run();
+    const conn1 = await connectAcpClient(runtime, dbCtx, user, cwd);
+    try {
+      await expectInvalidParams(() =>
+        conn1.clientConn.request("session/new", { cwd, mcpServers: [] }),
+      );
+      mode = "unauthenticated";
+      await expectInvalidParams(() =>
+        conn1.clientConn.request("session/new", { cwd, mcpServers: [] }),
+      );
+      expect(recordedOpens).toHaveLength(0);
+
+      // 2. Once listModels recovers, retry succeeds and enforces the whitelist
+      mode = "ok";
+      const created = await conn1.clientConn.request("session/new", { cwd, mcpServers: [] });
+      await conn1.clientConn.request("session/prompt", {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "after recovery" }],
+      });
+      expect(recordedOpens).toHaveLength(1);
+      expect(recordedOpens[0]?.options.model).toBe("claude-opus");
+
+      // 3. Reconnecting when catalog times out again fails closed on session/load and session/fork
+      clearModelCatalogCache();
+      mode = "timeout";
+      const conn2 = await connectAcpClient(runtime, dbCtx, user, cwd);
+      try {
+        await expectInvalidParams(() =>
+          conn2.clientConn.request("session/load", {
+            sessionId: created.sessionId,
+            cwd,
+            mcpServers: [],
+          }),
+        );
+        await expectInvalidParams(() =>
+          conn2.clientConn.request("session/fork", {
+            sessionId: created.sessionId,
+            cwd,
+          }),
+        );
+      } finally {
+        await conn2.close();
+      }
+    } finally {
+      await conn1.close();
+    }
+
+    // 4. Unrestricted member still degrades gracefully to implicit default on timeout,
+    //    but if a whitelist is later added while catalogStatus === "failed", prompt fails closed.
+    clearModelCatalogCache();
+    mode = "timeout";
+    dbCtx.db.update(userTable).set({ allowedModels: "{}" }).run();
+    const conn3 = await connectAcpClient(runtime, dbCtx, user, cwd);
+    try {
+      const created = await conn3.clientConn.request("session/new", { cwd, mcpServers: [] });
+      await conn3.clientConn.request("session/prompt", {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "unrestricted timeout ok" }],
+      });
+      expect(recordedOpens).toHaveLength(2);
+      expect(recordedOpens[1]?.options.model).toBeUndefined();
+
+      dbCtx.db.update(userTable).set({ allowedModels: '{"pi":["claude-opus"]}' }).run();
+      await expectInvalidParams(() =>
+        conn3.clientConn.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "restricted after failed catalog" }],
+        }),
+      );
+      expect(recordedOpens).toHaveLength(2);
+    } finally {
+      await conn3.close();
+    }
+
+    // 5. Runtime returning kind: "unsupported" still permits implicit default for restricted member
+    const unsupportedOpens: RecordedSessionOpen[] = [];
+    const unsupportedRuntime = createCatalogTestRuntime({
+      id: "pi",
+      recordedOpens: unsupportedOpens,
+      listModelsResult: { kind: "unsupported", reason: "no model listing" },
+    });
+    const conn4 = await connectAcpClient(unsupportedRuntime, dbCtx, user, cwd);
+    try {
+      const created = await conn4.clientConn.request("session/new", { cwd, mcpServers: [] });
+      await conn4.clientConn.request("session/prompt", {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "unsupported catalog ok" }],
+      });
+      expect(unsupportedOpens).toHaveLength(1);
+      expect(unsupportedOpens[0]?.options.model).toBeUndefined();
+    } finally {
+      await conn4.close();
+      dbCtx.close();
+    }
   });
 });
