@@ -1,3 +1,4 @@
+import { ShareInvites } from "./host/share-invites.ts";
 import { MemberDevices } from "./host/member-devices.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -55,8 +56,6 @@ import {
 import {
   DshRemoteP2pBridgeManager,
   AgentShareStreamHost,
-  createAgentShareInvite,
-  acceptAgentShareInvite,
   getDshRemoteClientStatus,
   listDshRemoteDevices,
   STREAM_UPGRADE,
@@ -389,7 +388,7 @@ export async function createAgentRemotePlugin(
     credentials: credentialsSvc,
   });
 
-  const memberDevices = new MemberDevices(path.join(path.dirname(settingsFilePath), "member-devices.json"));
+  const memberDevices = new MemberDevices(path.join(path.dirname(settingsFilePath), "member-devices.json"), localMembersManager.subjects);
   const streamHost = new AgentShareStreamHost(ctx, () =>
     localServerManager.getConfig().remoteEnabled && localServerManager.getState().status === "running"
       ? localServerManager.deviceGateway
@@ -539,6 +538,9 @@ export async function createAgentRemotePlugin(
     };
   };
 
+  const invites = new ShareInvites(ctx, streamHost, localMembersManager, p2pBridgeManager,
+    ensureBinary, () => localServerManager.deviceGateway && localServerManager.getState().sshFingerprint);
+
   const rpc: AgentRemoteRpcApi = {
     async getState() {
       await refreshNetworkInterfaces();
@@ -662,8 +664,8 @@ export async function createAgentRemotePlugin(
     },
 
 
-    createAgentShareInvite: () => createAgentShareInvite(ctx),
-    acceptAgentShareInvite: (code) => acceptAgentShareInvite(ctx, code),
+    createAgentShareInvite: input => invites.create(input),
+    acceptAgentShareInvite: code => invites.accept(code),
     async listDshRemoteDevices() {
       return await listDshRemoteDevices(ctx);
     },
@@ -698,8 +700,9 @@ export async function createAgentRemotePlugin(
     },
 
     async deleteSharedMember(userId: string) {
+      const subject = memberDevices.subject(userId.trim());
       await localMembersManager.deleteMember(userId);
-      memberDevices.forget(userId.trim());
+      memberDevices.forget(subject);
       return getSnapshot();
     },
   };

@@ -83,6 +83,7 @@ export const UpdateServerSettingsInputSchema = z.object({
 export type UpdateServerSettingsInput = z.infer<typeof UpdateServerSettingsInputSchema>;
 
 export interface UserDto {
+  external?: { source: string; subject: string | null; expiresAt: number | null };
   id: string;
   username: string | null;
   displayUsername: string | null;

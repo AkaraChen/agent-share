@@ -87,26 +87,30 @@ async function connectSshClient(
   options: SshAuthOptions,
   onHostKey: (fingerprint: string) => boolean,
   getHostKeyError: () => Error | null,
+  claim?: string,
 ): Promise<WsClientDuplex | null> {
   const endpoint = parseRemoteEndpoint(options.host);
+  if (options.bridgeKey && (endpoint.transport !== "tcp" || endpoint.host !== "127.0.0.1" ||
+      !/^[a-f0-9]{64}$/.test(options.bridgeKey))) {
+    throw new Error("Invalid external bridge");
+  }
   let wsStream: WsClientDuplex | null = null;
   if (endpoint.transport === "ws") {
     wsStream = await openWsSshStream(endpoint.url);
   }
 
   const connectConfig = buildSshConnectConfig(
-    options.bridgeKey ? { host: options.host, username: "dsh-device" } : options,
+    options.bridgeKey ? { host: options.host, username: "external" } : options,
     onHostKey,
     wsStream,
   );
 
-  if (options.bridgeKey) {
-    if (
-      endpoint.transport !== "tcp" ||
-      endpoint.host !== "127.0.0.1" ||
-      !/^[a-f0-9]{64}$/.test(options.bridgeKey)
-    ) {
-      throw new Error("Invalid DSH bridge");
+  if (options.bridgeKey && endpoint.transport === "tcp") {
+    if (claim) {
+      // ssh2 normally probes "none" first. Never let a reconnect stand in for
+      // consuming this particular grant.
+      connectConfig.authHandler = ["password"];
+      connectConfig.password = claim;
     }
     const socket = net.connect(endpoint.port, endpoint.host);
     socket.write(Buffer.from(options.bridgeKey, "hex"));
@@ -136,6 +140,38 @@ async function connectSshClient(
       wsStream.destroy();
     }
     throw err;
+  }
+}
+
+function destroySshClient(client: Ssh2Client) {
+  // A closing bridge can reset the socket after SSH has already returned its
+  // result. Only ignore errors during teardown, never during authentication.
+  client.on("error", () => {});
+  client.end();
+  client.destroy();
+}
+
+export async function claimExternalMember(input: {
+  host: string; bridgeKey: string; fingerprint: string; token: string;
+}) {
+  if (!input.bridgeKey || !/^[\w-]{43}$/.test(input.token) || !input.fingerprint) {
+    throw new Error("Invalid claim");
+  }
+  const client = new Ssh2Client();
+  let mismatch = false;
+  try {
+    await connectSshClient(client, {
+      host: input.host, username: "external", bridgeKey: input.bridgeKey,
+    }, fingerprint => {
+      mismatch = fingerprint !== input.fingerprint;
+      return !mismatch;
+    }, () => null, input.token);
+    return "claimed";
+  } catch (error) {
+    if (mismatch) return "mismatch";
+    return (error as { level?: string }).level === "client-authentication" ? "denied" : "unavailable";
+  } finally {
+    destroySshClient(client);
   }
 }
 
@@ -381,12 +417,11 @@ export async function fetchRemoteAgents(
     return {
       host: canonical,
       username: parsed.username || resolvedAuth.username,
-      hostKeyFingerprint: parsed.hostKeyFingerprint || observedFingerprint,
+      hostKeyFingerprint: observedFingerprint,
       agents: parsed.agents,
     };
   } finally {
-    sshClient.end();
-    sshClient.destroy();
+    destroySshClient(sshClient);
     if (wsStream && !wsStream.destroyed) {
       wsStream.destroy();
     }
@@ -580,8 +615,7 @@ export async function openRemoteAcpSession(
         // Ignore
       }
       try {
-        sshClient.end();
-        sshClient.destroy();
+        destroySshClient(sshClient);
       } catch {
         // Ignore
       }
@@ -614,8 +648,7 @@ export async function openRemoteAcpSession(
     for (const sock of activeForwardSockets) {
       sock.destroy();
     }
-    sshClient.end();
-    sshClient.destroy();
+    destroySshClient(sshClient);
     if (wsStream && !wsStream.destroyed) {
       wsStream.destroy();
     }

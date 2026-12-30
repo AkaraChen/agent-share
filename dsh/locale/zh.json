@@ -147,15 +147,15 @@
       "inviteCode": "一次性邀请码",
       "copyCode": "复制邀请码",
       "expires": "有效至",
-      "inviteHelp": "将一次性邀请码私发给好友，请对方在「远程接入」中选择「DS Harness Remote - 使用邀请码」。",
-      "createFailed": "生成失败，请检查 Remote 登录状态后重试。",
+      "inviteHelp": "选择可用的 Agent 和模型。请私发分享码，最先持码领取的设备将获得这些权限。",
+      "createFailed": "未生成分享码，请检查 Remote 登录状态及本机运行时版本。",
       "useInvite": "使用邀请码",
       "friendCode": "邀请码",
       "friendCodePlaceholder": "粘贴好友发来的一次性邀请码",
       "chooseDevice": "选择已有设备",
       "acceptInvite": "接受邀请",
       "acceptFailed": "邀请无效、已过期或分享名额已满，请联系分享者。",
-      "accepted": "已接受邀请，保存后即可接入。",
+      "accepted": "成员权限已领取。保存后将检查可用的 Agent。",
       "ownDevices": "我的设备",
       "sharedDevices": "共享给我的设备",
       "localStreamAuth": "在本机的 DS Harness Remote 插件设置中，打开「第三方插件授权」，允许 dsh-agent-share 的 sshDevice 流。",
@@ -163,8 +163,21 @@
       "probeInstallRemote": "请在本机安装并启用 ds-harness-remote。",
       "probeUpdateRemote": "请在本机更新 ds-harness-remote，以支持插件流。",
       "probeHost": "请确认远端主机在线，已安装并启用 dsh-agent-share，在「本地共享」中开启了 DS Harness Remote，并在 Remote 的「第三方插件授权」中允许了 sshDevice 流。",
-      "streamAuth": "请在所选设备的「本地共享」中开启 DS Harness Remote，再到该设备的 DS Harness Remote 插件设置 → 第三方插件授权，允许 dsh-agent-share 的 sshDevice 流。",
-      "migrate": "请更新两端的 Remote 和 agent-remote，授权 dsh-agent-share 后重新保存以移除旧端口。"
+      "streamAuth": "请在所选设备的「本地共享」中开启 DS Harness Remote，再到该设备的 DS Harness Remote 插件设置 → 第三方插件授权，允许 dsh-agent-share 的 sshDevice 流。 配对后仍需共享成员权限。",
+      "migrate": "请更新两端的 Remote 和 agent-remote，授权 dsh-agent-share 后重新保存以移除旧端口。",
+      "pendingGrant": "待领取",
+      "selectAgent": "请至少选择一个 Agent。若列表为空，请先扫描本机 Agent。",
+      "memberDenied": "设备没有有效的成员权限。请让分享者检查权限，首次连接请使用 Agent Share 分享码。",
+      "inviteErrors": {
+        "INVITE_FORMAT": "请粘贴完整的 Agent Share 分享码。普通 Remote 邀请仅用于配对。",
+        "INVITE_EXPIRED": "分享码已过期，请联系分享者重新生成。",
+        "INVITE_NETWORK": "Remote 邀请兑换失败。请检查登录状态、有效期及邀请码是否已使用。",
+        "INVITE_DENIED": "成员凭证已使用、已撤销或设备已有成员权限。请联系分享者检查，已领取的设备可直接选择连接。",
+        "INVITE_TARGET": "邀请与目标主机或网关指纹不匹配，已停止领取。",
+        "INVITE_RETRY": "已配对，未确认成员权限。请检查主机和插件流后重试，若已领取可直接选择该设备。",
+        "INVITE_BUSY": "正在领取，请稍候。",
+        "INVITE_UPGRADE": "请更新两端的 Agent Share 和 agent-remote 后再试。"
+      }
     }
   },
   "members": {

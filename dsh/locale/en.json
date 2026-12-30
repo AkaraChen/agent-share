@@ -147,15 +147,15 @@
       "inviteCode": "One-time invitation code",
       "copyCode": "Copy code",
       "expires": "Expires",
-      "inviteHelp": "Send this one-time code privately. Your friend can select “DS Harness Remote - Use invitation code” in Remote Access.",
-      "createFailed": "Could not create a code. Check your Remote sign-in and try again.",
+      "inviteHelp": "Choose the Agents and models to share. Send the code privately. The first device to claim it gets these permissions.",
+      "createFailed": "Could not create a code. Check your Remote sign-in and local runtime version.",
       "useInvite": "Use invitation code",
       "friendCode": "Invitation code",
       "friendCodePlaceholder": "Paste the one-time code from your friend",
       "chooseDevice": "Choose existing device",
       "acceptInvite": "Accept invite",
       "acceptFailed": "Check the code, expiry and sharing limit with the owner.",
-      "accepted": "Invitation accepted. Save to connect.",
+      "accepted": "Member access claimed. Save to check available Agents.",
       "ownDevices": "My devices",
       "sharedDevices": "Shared with me",
       "localStreamAuth": "On this device, open DS Harness Remote settings → Third-party plugin access and allow the sshDevice stream for dsh-agent-share.",
@@ -163,8 +163,21 @@
       "probeInstallRemote": "Install and enable ds-harness-remote on this device.",
       "probeUpdateRemote": "Update ds-harness-remote on this device to support plugin streams.",
       "probeHost": "Check that the remote host is online and dsh-agent-share is installed and enabled there. On that host, enable DS Harness Remote under Share Local Agents and allow the sshDevice stream under Third-party plugin access in Remote settings.",
-      "streamAuth": "On the selected device, enable DS Harness Remote under Share Local Agents. Then open DS Harness Remote settings → Third-party plugin access on that device and allow the sshDevice stream for dsh-agent-share.",
-      "migrate": "Update Remote and agent-remote on both devices, authorize dsh-agent-share, then save again to remove the old port."
+      "streamAuth": "On the selected device, enable DS Harness Remote under Share Local Agents. Then open DS Harness Remote settings → Third-party plugin access on that device and allow the sshDevice stream for dsh-agent-share. Pairing also requires member access to use Agents.",
+      "migrate": "Update Remote and agent-remote on both devices, authorize dsh-agent-share, then save again to remove the old port.",
+      "pendingGrant": "Pending",
+      "selectAgent": "Select at least one Agent. Scan local Agents first if the list is empty.",
+      "memberDenied": "No active membership. Ask the owner to check access or use an Agent Share code for the first connection.",
+      "inviteErrors": {
+        "INVITE_FORMAT": "Paste the full Agent Share code. A plain Remote invite only pairs devices.",
+        "INVITE_EXPIRED": "This code expired. Ask the owner for a new one.",
+        "INVITE_NETWORK": "Remote pairing failed. Check sign-in and whether the invite expired or was already used.",
+        "INVITE_DENIED": "The code was used or revoked, or this device already has a membership. Check with the owner or choose the device if already claimed.",
+        "INVITE_TARGET": "The host or gateway fingerprint does not match the invite. Claim stopped.",
+        "INVITE_RETRY": "Paired, but membership is unconfirmed. Check the host and stream access and retry, or select the device if already claimed.",
+        "INVITE_BUSY": "Claim in progress. Please wait.",
+        "INVITE_UPGRADE": "Update Agent Share and agent-remote on both devices."
+      }
     }
   },
   "members": {

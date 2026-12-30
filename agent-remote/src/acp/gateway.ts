@@ -44,11 +44,11 @@ import {
   resolveHostStaticApiKeyForAgent,
   type HostApiKeyResolverFn,
 } from "../credentials/index.ts";
+import { disabledForMember } from "../db/members.ts";
 import { user as userTable, type AppDatabase } from "../db/index.ts";
 import {
   getServerSettingsRaw,
   parseAllowedModels,
-  parseJsonStringArray,
 } from "../db/settings.ts";
 import {
   buildOarSessionOptions,
@@ -413,21 +413,19 @@ export async function validateAcpExecAdmission(options: {
     options.probeAgents ?? (() => probeHostAgents({ runtimes: runtimeList }));
   const resolveHostApiKey = options.resolveHostApiKey ?? resolveHostStaticApiKeyForAgent;
 
-  const [probed, settings] = await Promise.all([
-    probeFn(),
-    Promise.resolve(getServerSettingsRaw(options.db)),
-  ]);
+  const probed = await probeFn();
+  const settings = getServerSettingsRaw(options.db);
 
   // Reload live user state from DB so ban / disabledAgents changes take effect immediately.
   const freshUser = options.db
-    .select({ banned: userTable.banned, disabledAgents: userTable.disabledAgents })
+    .select({ banned: userTable.banned, disabledAgents: userTable.disabledAgents, allowedAgents: userTable.allowedAgents })
     .from(userTable)
     .where(eq(userTable.id, options.user.id))
     .get();
   if (!freshUser || freshUser.banned) {
     throw new Error(`User "${options.user.username}" is banned or no longer exists.`);
   }
-  const effectiveUserDisabled = parseJsonStringArray(freshUser.disabledAgents);
+  const effectiveUserDisabled = disabledForMember(freshUser, probed);
 
   const effective = computeEffectiveAgents(
     probed,
@@ -954,9 +952,12 @@ export async function serveAcpOverChannel(
     const user = options.db.select({
       banned: userTable.banned,
       disabledAgents: userTable.disabledAgents,
+      allowedAgents: userTable.allowedAgents,
+      externalSource: userTable.externalSource,
       allowedModels: userTable.allowedModels,
     }).from(userTable).where(eq(userTable.id, options.user.id)).get();
-    if (!user || user.banned || parseJsonStringArray(user.disabledAgents).includes(agentId)) {
+    if (!user || user.banned || disabledForMember(user, [{ id: agentId }]).includes(agentId) ||
+        (!options.localMode && getServerSettingsRaw(options.db).globalDisabledAgents.includes(agentId))) {
       throw RequestError.invalidParams("Agent access revoked.");
     }
     let allowedByAgent: AllowedModels;
@@ -977,11 +978,11 @@ export async function serveAcpOverChannel(
     if (catalogStatus === "failed") {
       throw RequestError.invalidParams("Unable to verify permitted models right now. Please retry.");
     }
-    if (catalogStatus === "unsupported") return catalog;
+    if (catalogStatus === "unsupported" && !user.externalSource) return catalog;
     const allowed = new Set(ids);
     const models = catalog.filter((model) => allowed.has(model.id));
     if (!models.length) {
-      // Only a runtime that does not expose a catalog ("unsupported") may use the implicit default.
+      // Never use an unverifiable default for restricted external members.
       throw RequestError.invalidParams("No permitted models are available for this agent.");
     }
     return models;

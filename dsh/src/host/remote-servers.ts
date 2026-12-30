@@ -8,7 +8,7 @@ import {
   type RemoteServerInput,
   type RemoteTransportMode,
 } from "../shared/types.ts";
-import { execBinaryJson } from "./local-server.ts";
+import { execBinaryJson, requireExternalAuth } from "./local-server.ts";
 
 export interface RemoteAgentsCliOutput {
   host: string;
@@ -516,14 +516,7 @@ export class RemoteServersManager {
 
       if (card.authMode === "device") {
         try {
-          const capability = await execBinaryJson<{ version: number }>(
-            binaryPath,
-            ["__dsh-device-auth"],
-            { timeoutMs: 15_000 },
-          );
-          if (capability?.version !== 1) {
-            throw new Error("Expected device authentication protocol v1");
-          }
+          await requireExternalAuth(binaryPath);
         } catch (err) {
           const reason = (err instanceof Error ? err.message : String(err)).slice(0, 300);
           const message = `Local agent-remote device authentication check failed (${binaryPath}): ${reason}. Check the configured path or update the binary.`;
@@ -592,6 +585,8 @@ export class RemoteServersManager {
         commit(sanitizeCardForStorage({
           ...card,
           lastError: message,
+          // A definitive authorization failure also removes stale ACP entries.
+          ...(card.authMode === "device" && message.includes("authentication methods failed") ? { agents: [] } : {}),
           fingerprintMismatch: mismatch,
         }));
         await this.onChange?.(this.listCards());

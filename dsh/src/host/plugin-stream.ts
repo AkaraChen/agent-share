@@ -1,6 +1,6 @@
 import type { ConnectedClient, MemberDevices } from "./member-devices.ts";
 import * as net from "node:net";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   PLUGIN_ID, readCtxService, type DshPluginContext, type DshRemoteClientStatus,
   type DshRemoteDeviceInfo, type DshRemoteHostStatus, type RemoteServerCard, type SharedMemberInfo,
@@ -41,7 +41,7 @@ export function getDshRemoteClientStatus(ctx: DshPluginContext): DshRemoteClient
   return {
     available: typeof client?.openPluginStream === "function",
     installed: !!client,
-    ...(typeof client?.acceptAgentShareInvite === "function" ? { canAcceptInvite: true } : {}),
+    ...(client?.openPluginStream && typeof client.acceptAgentShareInvite === "function" ? { canAcceptInvite: true } : {}),
   };
 }
 
@@ -128,7 +128,7 @@ export class AgentShareStreamHost {
     try {
       this.unregister = host.registerPluginStream(this.ctx, SSH_ENDPOINT, async (stream, peer) => {
         const bound = this.gateway();
-        if (!peer || !bound || this.disposed || this.host !== host || stream.signal.aborted) {
+        if (!peer || peer.trim() !== peer || !bound || this.disposed || this.host !== host || stream.signal.aborted) {
           stream.close();
           return;
         }
@@ -138,7 +138,7 @@ export class AgentShareStreamHost {
           if (this.devices) {
             try {
               const client = host.hostStatus?.().connectedClients?.find(c => c.deviceId === peer);
-              if (client) this.devices.remember("dsh-" + digest.toString("hex"), client);
+              if (client) this.devices.remember(digest.toString("hex"), client);
             } catch {
               // Optional Remote status must not interrupt the SSH stream.
             }
@@ -164,17 +164,17 @@ export class AgentShareStreamHost {
     const status = this.unregister && this.host?.hostStatus?.();
     const deviceId = status?.deviceId;
     if (this.devices && status?.connectedClients?.length && members.length) {
-      const known = new Set(members.filter(m => m.isDevice).map(m => m.id));
+      const known = new Set(members.filter(m => m.isDevice).map(m => this.devices!.subject(m.id)));
       for (const client of status.connectedClients) {
         if (!client.deviceId) continue;
-        const id = "dsh-" + createHash("sha256").update(client.deviceId).digest("hex");
+        const id = createHash("sha256").update(client.deviceId).digest("hex");
         if (known.has(id)) this.devices.remember(id, client);
       }
     }
     return {
       installed: !!this.host,
       registered: !!this.unregister,
-      ...(typeof this.host?.createAgentShareInvite === "function" ? { canInvite: true } : {}),
+      ...(typeof this.host?.createAgentShareInvite === "function" && this.gateway() && deviceId ? { canInvite: true } : {}),
       ...(deviceId ? { deviceId } : {}),
     };
   }
@@ -210,6 +210,7 @@ interface ActiveBridgeEntry {
 export class DshRemoteP2pBridgeManager {
   private readonly ctx: DshPluginContext;
   private readonly bridges = new Map<string, ActiveBridgeEntry>();
+  private readonly temporary = new Set<string>();
 
   constructor(ctx: DshPluginContext) {
     this.ctx = ctx;
@@ -237,7 +238,23 @@ export class DshRemoteP2pBridgeManager {
     return this.enqueue(() => this.open(card));
   }
 
-  private async open(card: RemoteServerCard): Promise<string> {
+  // No card or client config exists while claiming. Background card sync
+  // must not tear down the temporary listener during the SSH handshake.
+  async withTemporaryBridge<T>(deviceId: string, use: (host: string, key: string) => Promise<T>) {
+    const id = randomUUID();
+    this.temporary.add(id);
+    try {
+      const host = await this.enqueue(() => this.open({ id, name: deviceId, dshRemoteDeviceId: deviceId }));
+      const key = this.getBridgeKey(id);
+      if (!key) throw new Error("Bridge closed");
+      return await use(host, key);
+    } finally {
+      this.temporary.delete(id);
+      await this.closeBridge(id);
+    }
+  }
+
+  private async open(card: Pick<RemoteServerCard, "id" | "name" | "dshRemoteDeviceId" | "dshRemoteWebPort">): Promise<string> {
     if (this.disposed) throw new Error("P2P bridge disposed");
     if (card.dshRemoteWebPort !== undefined) throw new Error("Migrate the legacy Remote card first");
     const deviceId = card.dshRemoteDeviceId;
@@ -364,7 +381,7 @@ export class DshRemoteP2pBridgeManager {
     }
 
     for (const existingId of Array.from(this.bridges.keys())) {
-      if (!desiredIds.has(existingId)) {
+      if (!desiredIds.has(existingId) && !this.temporary.has(existingId)) {
         await this.close(existingId);
       }
     }

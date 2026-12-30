@@ -183,10 +183,18 @@ export interface SharedAgentModel {
 
 export type AllowedModels = Record<string, string[]>;
 
+export const REMOTE_SOURCE = "ds-harness-remote";
+
+export interface InvitePermissions {
+  allowedAgents: string[];
+  allowedModels: AllowedModels;
+}
+
 export interface SharedMemberInfo {
   id: string;
   username: string;
   isDevice?: boolean;
+  pendingUntil?: number;
   deviceName?: string;
   devicePlatform?: string;
   banned: boolean;
@@ -250,8 +258,8 @@ export interface AgentRemoteRpcApi {
   refreshRemoteServers?(
     options?: RefreshRemoteServersOptions,
   ): Promise<RefreshRemoteServersResult>;
-  createAgentShareInvite(): Promise<{ code: string; expiresAt: number }>;
-  acceptAgentShareInvite(code: string): Promise<{ hostDeviceId: string; hostName: string }>;
+  createAgentShareInvite(input: InvitePermissions): Promise<{ code: string; expiresAt: number }>;
+  acceptAgentShareInvite(code: string): Promise<{ hostDeviceId: string; hostName: string; fingerprint: string }>;
   listDshRemoteDevices(): Promise<DshRemoteDeviceInfo[]>;
   installAcpAdapter(): Promise<PluginStateSnapshot>;
   listLocalAgentModels(agentId: string): Promise<SharedAgentModel[]>;

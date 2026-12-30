@@ -9,7 +9,8 @@ import { createHash } from "node:crypto";
 import { MemberDevices } from "../src/host/member-devices.ts";
 import { mockRemote } from "./stream-fixture.ts";
 
-import { fetchRemoteAgents } from "../../agent-remote/src/client/ssh-client.ts";
+import { claimExternalMember, fetchRemoteAgents } from "../../agent-remote/src/client/ssh-client.ts";
+import { issueExternalGrant } from "../../agent-remote/src/db/members.ts";
 import { openDatabase } from "../../agent-remote/src/db/index.ts";
 import {
   startSshGatewayServer,
@@ -68,7 +69,12 @@ function createEchoLargePayloadRuntime(id = "p2p-test-agent"): GatewayRuntime {
       kind: "available" as const,
       via: "bundled" as const,
     }),
-    session: async () => {
+    listModels: async () => ({ kind: "ok", models: [
+      { id: "forbidden", displayName: "Forbidden", default: true },
+      { id: "test-model", displayName: "Allowed" },
+    ] }),
+    session: async (_install: unknown, opts: { model?: string }) => {
+      expect(opts.model).toBe("test-model");
       const sessionId = `p2p_session_${crypto.randomUUID()}`;
       const rawRecords: unknown[] = [];
       const eventObservers = new Set<(e: unknown) => void>();
@@ -244,11 +250,11 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
     try {
       sshServer = await startSshGatewayServer({
         db: dbCtx.db,
-        deviceKey: key,
+        external: { key, source: "ds-harness-remote" },
         host: "127.0.0.1",
         port: 0,
         dataDir,
-        runtimes: [createEchoLargePayloadRuntime("p2p-test-agent")],
+        runtimes: [createEchoLargePayloadRuntime("p2p-test-agent"), createEchoLargePayloadRuntime("other")],
         // The synthetic runtime needs no host keys. Avoid an on-demand Cargo build during SSH auth.
         resolveHostApiKey: () => null,
       });
@@ -264,13 +270,22 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
       ).rejects.toThrow();
       const remote = mockRemote("dev-lab-gpu");
       const file = path.join(dshHome, "member-devices.json");
-      const labels = new MemberDevices(file);
+      const grant = issueExternalGrant(dbCtx.db, {
+        source: "ds-harness-remote", expiresAt: Date.now() + 60_000,
+        allowedAgents: ["p2p-test-agent"], allowedModels: { "p2p-test-agent": ["test-model"] },
+      });
+      const invite = "agent-share:v1:" + Buffer.from(JSON.stringify({
+        code: "network-only", target: "dev-lab-gpu", fingerprint: grant.fingerprint,
+        token: grant.token, expiresAt: grant.expiresAt,
+      })).toString("base64url");
+      const subjects = new Map([[grant.id, createHash("sha256").update("peer").digest("hex")]]);
+      const labels = new MemberDevices(file, subjects);
       remote.host.hostStatus = () => ({
         deviceId: "dev-lab-gpu",
         connectedClients: [{ deviceId: "peer", name: "Office Mac", platform: "darwin" }],
       });
       provider = new AgentShareStreamHost({ get: () => remote.host }, () => ({
-        port: sshServer!.devicePort!,
+        port: sshServer!.externalPort!,
         key,
       }), labels);
       const acpEntry: CordisEntryLike = {
@@ -315,7 +330,12 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
           },
         },
         get(key: string) {
-          if (key === "dsHarnessRemoteClient") return remote.client;
+          if (key === "dsHarnessRemoteClient") return {
+            ...remote.client, async acceptAgentShareInvite(code: string) {
+              expect(code).toBe("network-only");
+              return { hostDeviceId: "dev-lab-gpu", hostName: "GPU" };
+            },
+          };
           return (ctx as Record<string, unknown>)[key];
         },
       };
@@ -350,6 +370,19 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
         expect(controller.p2pBridgeManager.getBridgeAddress("lab-p2p")).toBeUndefined();
         await expect(controller.rpc.probeRemoteServer("lab-p2p")).rejects.toThrow("Legacy");
         expect(remote.requests).toHaveLength(0);
+
+        // Closing the temporary bridge immediately after rejection must not
+        // produce a second, uncaught socket error or consume the real grant.
+        const denied = await controller.p2pBridgeManager.withTemporaryBridge("dev-lab-gpu",
+          (host, bridgeKey) => claimExternalMember({
+            host, bridgeKey, fingerprint: grant.fingerprint, token: "z".repeat(43),
+          }));
+        expect(denied).toBe("denied");
+        expect(remote.active.size).toBe(0);
+        expect(await controller.rpc.acceptAgentShareInvite(invite)).toMatchObject({
+          fingerprint: grant.fingerprint, hostDeviceId: "dev-lab-gpu",
+        });
+        await expect(controller.rpc.acceptAgentShareInvite(invite)).rejects.toThrow("INVITE_DENIED");
         const migrated = await controller.rpc.saveRemoteServer({
           id: "lab-p2p",
           name: "Lab P2P",
@@ -363,15 +396,15 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
         expect(migrated.settings.remoteServers[0]?.fingerprint).toBe(sshServer.hostKeyFingerprint);
         expect(migrated.settings.remoteServers[0]?.agents.map(a => a.id)).toContain("p2p-test-agent");
         const member = {
-          id: "dsh-" + createHash("sha256").update("peer").digest("hex"),
+          id: grant.id,
           isDevice: true, username: "DSH legacy", banned: false, disabledAgents: [], shareSecret: null,
         };
-        expect(new MemberDevices(file).describe(member)).toMatchObject({
+        expect(new MemberDevices(file, subjects).describe(member)).toMatchObject({
           deviceName: "Office Mac", devicePlatform: "darwin", username: "DSH legacy",
         });
         expect(labels.describe({ ...member, isDevice: false }).deviceName).toBeUndefined();
-        labels.forget(member.id);
-        expect(new MemberDevices(file).describe(member).deviceName).toBeUndefined();
+        labels.forget(labels.subject(member.id));
+        expect(new MemberDevices(file, subjects).describe(member).deviceName).toBeUndefined();
         provider.status([member]);
         expect(labels.describe(member).deviceName).toBe("Office Mac");
         remote.host.hostStatus = () => ({ deviceId: "dev-lab-gpu" });
@@ -382,7 +415,7 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
         const rows = dbCtx.sqlite.query("SELECT role, username FROM user").all();
         expect(rows).toEqual([{ role: "user", username: null }]);
         expect(p2pCard!.fingerprint).toBe(sshServer.hostKeyFingerprint);
-        expect(p2pCard!.agents.map((a) => a.id)).toContain("p2p-test-agent");
+        expect(p2pCard!.agents).toMatchObject([{ id: "p2p-test-agent", allowedModels: ["test-model"] }]);
 
         // Verify 0600 clients/<id>.json exists and plugin-settings.json has ZERO plaintext password
         const clientCfgPath = controller.remoteServersManager.getCardClientConfigPath("lab-p2p");
@@ -472,6 +505,12 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
             cwd: workspaceDir,
             mcpServers: [],
           });
+          expect((created.configOptions as unknown[])[0]).toMatchObject({
+            id: "model", currentValue: "test-model", options: [{ value: "test-model" }],
+          });
+          await expect(rpcCall(4, "session/set_config_option", {
+            sessionId: created.sessionId, configId: "model", value: "forbidden",
+          })).rejects.toThrow("-32602");
           const largePrompt = `P2P_HEAD_${"Z".repeat(310 * 1024)}_P2P_TAIL`;
           const prompted = await rpcCall(3, "session/prompt", {
             sessionId: String(created.sessionId),
@@ -487,6 +526,14 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
           expect(echoed.receivedLength).toBe(largePrompt.length);
           expect(echoed.head).toBe(largePrompt.slice(0, 16));
           expect(echoed.tail).toBe(largePrompt.slice(-16));
+          const prompt = (id: number) => rpcCall(id, "session/prompt", {
+            sessionId: created.sessionId, prompt: [{ type: "text", text: "revoked" }],
+          });
+          dbCtx.sqlite.exec(`UPDATE server_settings SET global_disabled_agents = '["p2p-test-agent"]'`);
+          await expect(prompt(5)).rejects.toThrow();
+          dbCtx.sqlite.exec("UPDATE server_settings SET global_disabled_agents = '[]'");
+          dbCtx.sqlite.exec("UPDATE user SET banned = 1");
+          await expect(prompt(6)).rejects.toThrow();
         } finally {
           rl.close();
           child.stdin!.end();
@@ -503,6 +550,8 @@ describe("Agent Share PluginStream (mock Remote, real SSH)", () => {
         // 6. Disabling P2P card MUST close local TCP bridge and NOT re-open it via materializeAllCardClientConfigs
         dbCtx.sqlite.exec("UPDATE user SET banned = 1");
         await expect(controller.rpc.probeRemoteServer("lab-p2p")).rejects.toThrow();
+        expect(controller.remoteServersManager.getCard("lab-p2p")?.agents).toEqual([]);
+        expect(acpEntry.options.config?.agents).not.toHaveProperty("ar-lab-p2p-p2p-test-agent");
         dbCtx.sqlite.exec("UPDATE user SET banned = 0");
         await controller.rpc.toggleRemoteServer("lab-p2p", false);
         expect(controller.p2pBridgeManager.getBridgeAddress("lab-p2p")).toBeUndefined();
@@ -569,3 +618,126 @@ it("switches SSH and Remote independently without restarting live streams", asyn
     await plugin.dispose();
   }
 }, 30000);
+
+it("binds two differently scoped invitations in reverse order, handles partial failures and races", async () => {
+  const home = createTempDir("share-invites-");
+  const binaryPath = process.env.TEST_AGENT_REMOTE_BIN || createAgentRemoteCliShim(home);
+  const target = "owner";
+  const remote = mockRemote(target);
+  const codes: string[] = [];
+  const redeemed: string[] = [];
+  const host = {
+    ...remote.host,
+    async createAgentShareInvite() {
+      const code = crypto.randomUUID();
+      codes.push(code);
+      return { code, expiresAt: Date.now() + 180_000 };
+    },
+  };
+  const controllers: Awaited<ReturnType<typeof createAgentRemotePlugin>>[] = [];
+  let offline = false;
+  const setup = async (peer: string) => {
+    const transport = remote.clientFor(peer);
+    const client = {
+      ...transport,
+      async acceptAgentShareInvite(code: string) {
+        if (!codes.includes(code)) throw new Error("Remote saw an unexpected code");
+        // Deliberately allow Remote replay to exercise the independent member check.
+        redeemed.push(code);
+        return { hostDeviceId: target, hostName: "Host" };
+      },
+      async openPluginStream(...args: Parameters<typeof transport.openPluginStream>) {
+        if (offline) throw new Error("Unavailable");
+        return transport.openPluginStream(...args);
+      },
+    };
+    const plugin = await createAgentRemotePlugin({
+      get: key => peer === target && key === "dsHarnessRemote" ? host
+        : key === "dsHarnessRemoteClient" ? client : undefined,
+    }, {
+      dshHome: path.join(home, peer), initialConfig: { binaryPath },
+      dshRuntimeVersion: null, detectNetworkInterfacesFn: async () => [],
+    });
+    controllers.push(plugin);
+    return plugin.rpc;
+  };
+  try {
+    const owner = await setup(target);
+    const a = await setup("A");
+    const b = await setup("B");
+    const c = await setup("C");
+    const baseIp = "127.0.0.1";
+    const { sshPort, webPort } = await owner.suggestLocalPorts({ baseIp });
+    await owner.updateLocalServer({ baseIp, sshPort, webPort, remoteEnabled: true });
+    const card = {
+      id: "host", enabled: true, transport: "dsh-remote-p2p" as const,
+      host: "", dshRemoteDeviceId: target, name: "Host",
+    };
+    const ungranted = (await a.saveRemoteServer(card)).settings.remoteServers[0]!;
+    expect(ungranted.lastError).toContain("authentication methods failed");
+    expect(ungranted.agents).toEqual([]);
+    expect((await owner.getState()).sharedMembers).toEqual([]);
+    const issue = (agent: string, model: string) => owner.createAgentShareInvite({
+      allowedAgents: [agent], allowedModels: { [agent]: [model] },
+    });
+    const first = await issue("pi", "small");
+    const second = await owner.createAgentShareInvite({
+      allowedAgents: ["pi", "codex"], allowedModels: { pi: ["large"] },
+    });
+    const payload = JSON.parse(Buffer.from(first.code.split(":")[2]!, "base64url").toString());
+    const change = (patch: object) => "agent-share:v1:" +
+      Buffer.from(JSON.stringify({ ...payload, ...patch })).toString("base64url");
+    expect(Object.keys(payload).sort()).toEqual(["code", "expiresAt", "fingerprint", "target", "token"]);
+    const pending = (await owner.getState()).sharedMembers;
+    expect(pending).toHaveLength(2);
+    expect(pending.every(m => m.pendingUntil && m.shareSecret === null)).toBe(true);
+    await expect(a.acceptAgentShareInvite(codes[0]!)).rejects.toThrow("INVITE_FORMAT");
+    await expect(a.acceptAgentShareInvite(change({ expiresAt: 1 }))).rejects.toThrow("INVITE_EXPIRED");
+    expect(redeemed).toEqual([]);
+    await expect(b.acceptAgentShareInvite(change({ target: "wrong" }))).rejects.toThrow("INVITE_TARGET");
+    await expect(b.acceptAgentShareInvite(change({ fingerprint: "SHA256:" + "A".repeat(43) }))).rejects.toThrow("INVITE_TARGET");
+    expect(remote.active.size).toBe(0);
+    offline = true;
+    await expect(b.acceptAgentShareInvite(second.code)).rejects.toThrow("INVITE_RETRY");
+    offline = false;
+    const pin = await b.acceptAgentShareInvite(second.code);
+    expect(redeemed.filter(code => code === codes[1])).toHaveLength(1);
+    const saved = await b.saveRemoteServer({ ...card, fingerprint: pin.fingerprint });
+    // Pi is bundled. Codex may or may not be installed on a CI host.
+    expect(saved.settings.remoteServers[0]?.agents.find(agent => agent.id === "pi")?.allowedModels)
+      .toEqual(["large"]);
+    await a.acceptAgentShareInvite(first.code);
+    expect((await a.probeRemoteServer("host")).settings.remoteServers[0]?.agents)
+      .toMatchObject([{ id: "pi", allowedModels: ["small"] }]);
+    await expect(c.acceptAgentShareInvite(first.code)).rejects.toThrow("INVITE_DENIED");
+    const race = await issue("pi", "other");
+    const d = await setup("D");
+    const results = await Promise.allSettled([c.acceptAgentShareInvite(race.code), d.acceptAgentShareInvite(race.code)]);
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    const after = await owner.getState();
+    expect(after.sharedMembers.filter(m => !m.pendingUntil)).toHaveLength(3);
+    const member = after.sharedMembers.find(m => m.allowedModels?.pi?.includes("small"))!;
+    await owner.updateSharedMember({ userId: member.id, allowedModels: { pi: ["edited"] } });
+    expect((await a.probeRemoteServer("host")).settings.remoteServers[0]?.agents)
+      .toMatchObject([{ id: "pi", allowedModels: ["edited"] }]);
+    const extra = await issue("codex", "another");
+    await expect(a.acceptAgentShareInvite(extra.code)).rejects.toThrow("INVITE_DENIED");
+    await owner.updateSharedMember({ userId: member.id, enabled: false });
+    await expect(a.acceptAgentShareInvite(extra.code)).rejects.toThrow("INVITE_DENIED");
+    await expect(a.probeRemoteServer("host")).rejects.toThrow();
+    await owner.deleteSharedMember(member.id);
+    await expect(a.probeRemoteServer("host")).rejects.toThrow();
+    await expect(a.acceptAgentShareInvite(first.code)).rejects.toThrow("INVITE_DENIED");
+    for (const controller of controllers) {
+      const snapshot = JSON.stringify(await controller.rpc.getState());
+      expect(snapshot).not.toContain(payload.token);
+      expect(snapshot).not.toContain(codes[0]!);
+      if (fs.existsSync(controller.settingsFilePath)) {
+        expect(fs.readFileSync(controller.settingsFilePath, "utf8")).not.toContain(payload.token);
+      }
+    }
+  } finally {
+    for (const controller of controllers.reverse()) await controller.dispose();
+  }
+  expect(remote.active.size).toBe(0);
+}, 120_000);

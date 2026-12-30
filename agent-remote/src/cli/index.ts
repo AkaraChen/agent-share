@@ -56,7 +56,7 @@ function parseExecutionArgs(args: { tools?: string; placement?: string }): {
   return { tools, placement: parsePlacementArg(args.placement) };
 }
 
-async function readPasswordFromStdin(): Promise<string> {
+async function readSecretFromStdin(): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
     chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer));
@@ -112,8 +112,11 @@ const serveCommand = defineCommand({
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
 
-    const deviceKey = process.env.AGENT_REMOTE_DSH_KEY;
-    delete process.env.AGENT_REMOTE_DSH_KEY;
+    const key = process.env.AGENT_REMOTE_EXTERNAL_KEY;
+    const source = process.env.AGENT_REMOTE_EXTERNAL_SOURCE;
+    const external = key && source ? { key, source } : undefined;
+    delete process.env.AGENT_REMOTE_EXTERNAL_KEY;
+    delete process.env.AGENT_REMOTE_EXTERNAL_SOURCE;
     const webPort = parsePort(args["web-port"], "--web-port");
     const directEnabled = args["ssh-port"] !== "off";
     const sshPort = parsePort(directEnabled ? args["ssh-port"] : process.env.AGENT_REMOTE_DIRECT_PORT ?? "2222", "--ssh-port");
@@ -183,7 +186,7 @@ const serveCommand = defineCommand({
       : undefined;
     const { createBunWsSshBridge, startSshGatewayServer } = await import("../ssh/index.ts");
     const sshServer = await startSshGatewayServer({
-      deviceKey,
+      external,
       directEnabled,
       db: dbCtx.db,
       host: sshHost,
@@ -193,8 +196,8 @@ const serveCommand = defineCommand({
       proxyServerPort: proxyServer.port,
     });
 
-    if (sshServer.devicePort) {
-      console.info(`DSH device listener ${sshServer.devicePort}`);
+    if (sshServer.externalPort) {
+      console.info(`External member listener v1 ${sshServer.externalPort}`);
     }
     const wsBridge = createBunWsSshBridge({
       sshServer,
@@ -205,7 +208,7 @@ const serveCommand = defineCommand({
       hostname: webHost,
       port: webPort,
       fetch(req, server) {
-        if (deviceKey && req.method === "POST" && new URL(req.url).pathname === "/internal/direct-ssh") {
+        if (external && req.method === "POST" && new URL(req.url).pathname === "/internal/direct-ssh") {
           if (!isLoopbackRequest(req) || !matchesControlToken(extractBearerToken(req), process.env.AGENT_REMOTE_CONTROL_TOKEN)) {
             return new Response(null, { status: 403 });
           }
@@ -229,7 +232,7 @@ const serveCommand = defineCommand({
       `[agent-remote] Control plane listening on http://${webServer.hostname}:${webServer.port} (db: ${args.db})`,
     );
     console.info(
-      !directEnabled ? `DSH direct SSH off (${sshServer.hostKeyFingerprint})` :
+      !directEnabled ? `Direct SSH off (${sshServer.hostKeyFingerprint})` :
       `[agent-remote] SSH ACP gateway listening on ${sshServer.host}:${sshServer.port} (fingerprint: ${sshServer.hostKeyFingerprint})`,
     );
 
@@ -324,7 +327,7 @@ const loginCommand = defineCommand({
     );
 
     if (args["password-stdin"]) {
-      password = await readPasswordFromStdin();
+      password = await readSecretFromStdin();
     }
 
     const isInteractive =
@@ -677,7 +680,7 @@ const remoteAgentsCommand = defineCommand({
 
     let password = args.password ?? process.env.AGENT_REMOTE_PASSWORD;
     if (args["password-stdin"]) {
-      password = await readPasswordFromStdin();
+      password = await readSecretFromStdin();
     }
 
     try {
@@ -789,8 +792,22 @@ export const mainCommand = defineCommand({
 
 if (import.meta.main) {
   const internalCmd = process.argv[2];
-  if (internalCmd === "__dsh-device-auth") {
-    process.stdout.write(`${JSON.stringify({ version: 1 })}\n`);
+  if (internalCmd === "__external-auth" || internalCmd === "__dsh-device-auth") {
+    process.stdout.write(`${JSON.stringify({ version: 1, claim: 1 })}\n`);
+    process.exit(0);
+  }
+  if (internalCmd === "__claim-member") {
+    // All inputs (including the ephemeral bridge proof) arrive over a pipe.
+    // Do not surface exceptions or raw SSH diagnostics to the calling plugin.
+    try {
+      ensureNativeAssetsExtracted();
+      await ensureKoffiAddonExtracted();
+      const { claimExternalMember } = await import("../client/ssh-client.ts");
+      const result = await claimExternalMember(JSON.parse(await readSecretFromStdin()));
+      process.stdout.write(JSON.stringify({ result }) + "\n");
+    } catch {
+      process.stdout.write('{"result":"unavailable"}\n');
+    }
     process.exit(0);
   }
   if (internalCmd === "__sandbox-exec") {

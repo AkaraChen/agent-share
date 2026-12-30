@@ -20,6 +20,7 @@ import {
   resolveHostStaticApiKeyForAgent,
   type HostApiKeyResolverFn,
 } from "../credentials/index.ts";
+import { authenticateExternal, disabledForMember, type ExternalIdentity } from "../db/members.ts";
 import { user, userSshKeys, type AppDatabase } from "../db/index.ts";
 import {
   getOrCreateSshHostPrivateKeyPem,
@@ -62,8 +63,8 @@ export interface StartSshGatewayOptions {
   maxConnections?: number;
   /** Maximum time in ms for a client to complete authentication. Default: 20_000. */
   authTimeoutMs?: number;
-  /** Ephemeral local capability, only supplied by the managed DSH gateway. */
-  deviceKey?: string;
+  /** One trusted adapter per private listener. The adapter supplies a stable 32-byte subject. */
+  external?: { key: string; source: string };
   directEnabled?: boolean;
   onSessionCleanup?: () => void;
 }
@@ -73,7 +74,7 @@ export interface SshGatewayServer {
   readonly host: string;
   readonly port: number;
   readonly hostKeyFingerprint: string;
-  readonly devicePort?: number;
+  readonly externalPort?: number;
   setDirectEnabled(enabled: boolean): Promise<void>;
   readonly activeConnectionCount: number;
   injectSocket(stream: Duplex, remoteIp?: string): void;
@@ -185,7 +186,7 @@ export async function startSshGatewayServer(
   };
 
   const directConnections = new Set<Connection>();
-  const makeServer = (device?: string) => new Ssh2Server(
+  const makeServer = (identity?: ExternalIdentity) => new Ssh2Server(
     {
       hostKeys: [hostPrivateKeyPem],
       ident: "SSH-2.0-agent-remote",
@@ -197,7 +198,7 @@ export async function startSshGatewayServer(
       }
 
       activeConnections.add(client);
-      if (!device) directConnections.add(client);
+      if (!identity) directConnections.add(client);
       const remoteIp = info.ip || "unknown";
       const clientSoftware = info.header?.versions?.software ?? "";
       const clientSupportsResumeDshMcp = !/^ssh2js/i.test(clientSoftware);
@@ -271,37 +272,15 @@ export async function startSshGatewayServer(
           const username = ctx.username.trim().toLowerCase();
           const rateKey = `${remoteIp}:${username || "_empty"}`;
 
-          // Only the private, authenticated IPC listener sets device. TCP and WS
-          // always use the ordinary server, regardless of username or source IP.
-          if (device) {
-            if (ctx.method !== "none" || username !== "dsh-device") {
-              ctx.reject();
-              return;
-            }
-            const id = `dsh-${device}`;
-            const now = new Date();
-            options.db
-              .insert(user)
-              .values({
-                id,
-                name: `DSH ${device.slice(0, 12)}`,
-                email: `${id}@device.invalid`,
-                role: "user",
-                createdAt: now,
-                updatedAt: now,
-              })
-              .onConflictDoNothing()
-              .run();
-            const row = options.db.select().from(user).where(eq(user.id, id)).get();
-            if (!row || row.banned || row.role !== "user") {
-              ctx.reject();
-              return;
-            }
+          // Only authenticated IPC supplies identity. SSH usernames have no
+          // bearing on external identities, including older clients' names.
+          if (identity) {
+            if (ctx.method !== "none" && ctx.method !== "password") return ctx.reject();
+            const row = authenticateExternal(options.db, identity, hostKeyFingerprint,
+              ctx.method === "password" ? ctx.password : undefined);
+            if (!row) return ctx.reject();
             authenticatedUser = {
-              id,
-              username,
-              name: row.name,
-              role: "user",
+              id: row.id, username: row.name, name: row.name, role: "user",
               disabledAgents: parseJsonStringArray(row.disabledAgents),
             };
             clearAuthTimeout();
@@ -463,20 +442,6 @@ export async function startSshGatewayServer(
             }
 
             if (execInfo.command.trim() === ACP_AGENTS_EXEC_COMMAND_NAME) {
-              const freshUser = options.db
-                .select({
-                  banned: user.banned,
-                  disabledAgents: user.disabledAgents,
-                  allowedModels: user.allowedModels,
-                })
-                .from(user)
-                .where(eq(user.id, authenticatedUser.id))
-                .get();
-              if (!freshUser || freshUser.banned) {
-                rejectExec();
-                return;
-              }
-
               const channel = acceptExec();
               try {
                 const probeFn =
@@ -484,19 +449,12 @@ export async function startSshGatewayServer(
                   (() => probeHostAgents({ runtimes: options.runtimes }));
                 const resolveHostApiKey =
                   options.resolveHostApiKey ?? ((id: string) => resolveHostStaticApiKeyForAgent(id, { strict: true }));
-                const [probed, settings] = await Promise.all([
-                  probeFn(),
-                  Promise.resolve(getServerSettingsRaw(options.db)),
-                ]);
-                const effectiveDisabled = parseJsonStringArray(
-                  freshUser.disabledAgents,
-                );
-                let allowedByAgent: Record<string, string[]> = {};
-                try {
-                  allowedByAgent = parseAllowedModels(freshUser.allowedModels);
-                } catch {
-                  // Ignore corrupt allowedModels JSON during probe; ACP gateway enforces fail-closed.
-                }
+                const probed = await probeFn();
+                const settings = getServerSettingsRaw(options.db);
+                const freshUser = options.db.select().from(user).where(eq(user.id, authenticatedUser.id)).get();
+                if (!freshUser || freshUser.banned) throw new Error("Member access revoked.");
+                const effectiveDisabled = disabledForMember(freshUser, probed);
+                const allowedByAgent = parseAllowedModels(freshUser.allowedModels);
                 const agents = computeEffectiveAgents(
                   probed,
                   settings,
@@ -639,11 +597,12 @@ export async function startSshGatewayServer(
   };
   await setDirectEnabled(options.directEnabled ?? true);
 
-  let deviceListener: net.Server | undefined;
-  let devicePort: number | undefined;
-  if (options.deviceKey && /^[a-f0-9]{64}$/.test(options.deviceKey)) {
-    const key = Buffer.from(options.deviceKey, "hex");
-    deviceListener = net.createServer((socket) => {
+  let externalListener: net.Server | undefined;
+  let externalPort: number | undefined;
+  const adapter = options.external;
+  if (adapter?.source && /^[a-f0-9]{64}$/.test(adapter.key)) {
+    const key = Buffer.from(adapter.key, "hex");
+    externalListener = net.createServer((socket) => {
       socket.setNoDelay(true);
       socket.on("error", () => socket.destroy());
       socket.setTimeout(5000, () => socket.destroy());
@@ -657,21 +616,21 @@ export async function startSshGatewayServer(
           return;
         }
         socket.setTimeout(0);
-        const isolated = makeServer(header.subarray(32).toString("hex"));
+        const isolated = makeServer({ source: adapter.source, subject: header.subarray(32).toString("hex") });
         (isolated as Ssh2Server & { injectSocket(s: Duplex): void }).injectSocket(socket);
       };
       socket.on("readable", receive);
     });
-    deviceListener.maxConnections = maxConnections;
+    externalListener.maxConnections = maxConnections;
     await new Promise<void>((resolve, reject) => {
-      deviceListener!.once("error", reject);
-      deviceListener!.listen(0, "127.0.0.1", () => resolve());
+      externalListener!.once("error", reject);
+      externalListener!.listen(0, "127.0.0.1", () => resolve());
     });
-    devicePort = (deviceListener.address() as net.AddressInfo).port;
+    externalPort = (externalListener.address() as net.AddressInfo).port;
   }
 
   return {
-    devicePort,
+    externalPort,
     server,
     host: listenHost,
     get port() { return directPort; },
@@ -704,7 +663,7 @@ export async function startSshGatewayServer(
       injectable.injectSocket(stream);
     },
     async close() {
-      deviceListener?.close();
+      externalListener?.close();
       for (const conn of Array.from(activeConnections)) {
         conn.end();
       }

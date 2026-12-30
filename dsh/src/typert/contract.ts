@@ -163,6 +163,7 @@ export const SharedMemberInfoSchema = z.strictObject({
   id: z.string(),
   username: z.string(),
   isDevice: z.boolean().optional(),
+  pendingUntil: z.number().optional(),
   deviceName: z.string().optional(),
   devicePlatform: z.string().optional(),
   banned: z.boolean(),
@@ -352,12 +353,16 @@ export const TYPERT_INVOCATIONS: readonly TypertInvocationDescriptor[] = Object.
     [],
     z.array(DshRemoteDeviceInfoSchema),
   ),
-  defineDirectInvocation("createAgentShareInvite", [], z.strictObject({
+  defineDirectInvocation("createAgentShareInvite", [
+    { name: "input", schema: z.strictObject({
+      allowedAgents: z.array(z.string().min(1)).min(1), allowedModels: AllowedModelsSchema,
+    }) },
+  ], z.strictObject({
     code: z.string().min(1), expiresAt: z.number(),
   })),
   defineDirectInvocation("acceptAgentShareInvite", [
-    { name: "code", schema: z.string().trim().min(1).max(1024) },
-  ], z.strictObject({ hostDeviceId: z.string().min(1), hostName: z.string() })),
+    { name: "code", schema: z.string().trim().min(1).max(4096) },
+  ], z.strictObject({ hostDeviceId: z.string().min(1), hostName: z.string(), fingerprint: z.string().min(1) })),
   defineDirectInvocation("installAcpAdapter", [], PluginStateSnapshotSchema),
   defineDirectInvocation(
     "listLocalAgentModels",

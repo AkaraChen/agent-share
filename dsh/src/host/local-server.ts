@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   DEFAULT_LOCAL_SERVER_CONFIG,
+  REMOTE_SOURCE,
   sharingEnabled,
   type DshCredentialsService,
   type LocalServerConfig,
@@ -123,11 +124,21 @@ export function execBinaryJson<T>(
       });
     });
 
+    child.stdin.on("error", err => finish(() => reject(err)));
     if (options.stdinData !== undefined) {
       child.stdin.write(`${options.stdinData}\n`);
     }
     child.stdin.end();
   });
+}
+
+export async function requireExternalAuth(binary: string) {
+  const support = await execBinaryJson<{ version: number; claim?: number }>(
+    binary, ["__external-auth"], { timeoutMs: 15_000 },
+  );
+  if (support?.version !== 1 || support.claim !== 1) {
+    throw new Error("Expected external member authentication v1");
+  }
 }
 
 export class LocalServerManager {
@@ -390,7 +401,8 @@ export class LocalServerManager {
         AGENT_REMOTE_CONTROL_TOKEN: controlToken,
         AGENT_REMOTE_DIRECT_PORT: String(this.config.sshPort),
         AGENT_REMOTE_ADMIN_PASSWORD: adminPassword,
-        AGENT_REMOTE_DSH_KEY: dshDeviceKey,
+        AGENT_REMOTE_EXTERNAL_KEY: dshDeviceKey,
+        AGENT_REMOTE_EXTERNAL_SOURCE: REMOTE_SOURCE,
       },
     });
     this.child = child;
@@ -417,7 +429,7 @@ export class LocalServerManager {
       }, this.startTimeoutMs);
 
       const handleLine = (line: string) => {
-        const device = /^DSH device listener (\d+)$/.exec(line);
+        const device = /^External member listener v1 (\d+)$/.exec(line);
         if (device && this.child === child) {
           this.deviceGateway = { port: Number(device[1]), key: dshDeviceKey };
         }
@@ -433,7 +445,7 @@ export class LocalServerManager {
           this.updateState({ webUrl: webMatch[1] });
         }
 
-        const disabled = /^DSH direct SSH off \(([^)]+)\)$/.exec(line);
+        const disabled = /^(?:DSH direct|Direct) SSH off \(([^)]+)\)$/.exec(line);
         if (disabled && !this.config.enabled) {
           sshReady = true;
           this.updateState({ sshFingerprint: disabled[1] });

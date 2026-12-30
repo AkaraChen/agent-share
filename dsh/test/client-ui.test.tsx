@@ -448,11 +448,11 @@ function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
       return ok(structuredClone(state));
     },
     async createAgentShareInvite() {
-      return ok({ code: "invite-test", expiresAt: Date.now() + 600000 });
+      return ok({ code: "agent-share:v1:invite-test", expiresAt: Date.now() + 600000 });
     },
     async acceptAgentShareInvite(code: string) {
-      if (code !== "invite-test") throw new Error("Invalid");
-      return ok({ hostDeviceId: "friend", hostName: "Shared GPU" });
+      if (code !== "invite-test") throw new Error("INVITE_EXPIRED");
+      return ok({ hostDeviceId: "friend", hostName: "Shared GPU", fingerprint: "SHA256:verified" });
     },
     async listDshRemoteDevices(): Promise<RemoteResult<DshRemoteDeviceInfo[]>> {
       calls.push("listDshRemoteDevices");
@@ -625,7 +625,7 @@ describe("Shared member model permissions", () => {
   const all = ".ar-model-actions button:first-child";
   const clear = ".ar-model-actions button:last-child";
 
-  async function renderMembers(layout: string, initial?: string[]) {
+  async function renderMembers(layout: string, initial?: string[], remoteEnabled = false) {
     const { AgentRemoteSettingsPage } = await import("../src/client/settings-page.tsx");
     const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
     const { createRoot } = await import("react-dom/client");
@@ -636,7 +636,7 @@ describe("Shared member model permissions", () => {
       ...Array.from({ length: 5 }, (_, i) => ({ id: "model-" + i, name: "Nova " + i })),
     ];
     const state: PluginStateSnapshot = {
-      settings: { localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG, enabled: true }, remoteServers: [] },
+      settings: { localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG, enabled: true, remoteEnabled }, remoteServers: [] },
       binary: {
         state: "ready", binaryPath: "/agent-remote", version: "latest", source: "cache",
         downloadedBytes: 0, totalBytes: null, percent: 100, error: null,
@@ -649,7 +649,7 @@ describe("Shared member model permissions", () => {
         })),
       },
       acpAdapterInstalled: true, acpAdapterRecommendedSpec: "test", syncedEntryIds: [],
-      dshRemoteHost: { installed: false, registered: false }, dshRemoteClient: { available: false },
+      dshRemoteHost: { installed: true, registered: true, canInvite: true }, dshRemoteClient: { available: false },
       networkInterfaces: [], sharedMembers: [],
     };
     if (initial) {
@@ -662,6 +662,10 @@ describe("Shared member model permissions", () => {
       async listLocalAgentModels(agent: string) {
         calls.push(agent);
         return agent === "pi" ? models : agent === "codex" ? models.slice(0, 6) : [];
+      },
+      async createAgentShareInvite(input) {
+        calls.push(JSON.stringify(input));
+        return { code: "agent-share:v1:test", expiresAt: Date.now() + 60_000 };
       },
       async createSharedMember(input) {
         state.sharedMembers.push({ id: "a", banned: false, disabledAgents: [], shareSecret: null, ...input });
@@ -676,6 +680,23 @@ describe("Shared member model permissions", () => {
     await act(async () => root!.render(React.createElement(AgentRemoteSettingsPage, { api, locale: "zh" })));
     return { calls, state };
   }
+
+  it.each(["inline", "tabs"])("submits and locks the Remote member tree (%s)", async layout => {
+    const { calls } = await renderMembers(layout, undefined, true);
+    await click('[data-testid="add-shared-member-btn"]');
+    await click("#ar-member-transport-dsh-remote-p2p");
+    expect(find("#ar-member-username")).toBeNull();
+    await click(row("codex") + " [role=switch]");
+    await click(trigger("pi"));
+    await click(clear);
+    const generate = '[data-testid="member-create-invite"]';
+    expect((find(generate) as HTMLButtonElement).disabled).toBe(true);
+    await click('input[value="sol"]');
+    await click(generate);
+    expect(JSON.parse(calls.at(-1)!)).toEqual({ allowedAgents: ["pi", "other"], allowedModels: { pi: ["sol"] } });
+    expect((find(trigger("pi")) as HTMLButtonElement).disabled).toBe(true);
+    expect(find('[data-testid="member-copy-invite"]')).toBeTruthy();
+  });
 
   it.each(["inline", "tabs"])("opens one row and selects across filtered results (%s)", async layout => {
     const { calls, state } = await renderMembers(layout);
@@ -1510,9 +1531,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(local.querySelector("#ar-member-username")).toBeNull();
       const beforeCopy = copiedClipboard.length;
       await act(async () => local.querySelector<HTMLButtonElement>('[data-testid="member-copy-invite"]')!.click());
-      expect(copiedClipboard.slice(beforeCopy)).toEqual(["invite-test"]);
-      await act(async () => memberDirectTab.click());
-      expect(local.querySelector("#ar-member-username")).toBeTruthy();
+      expect(copiedClipboard.slice(beforeCopy)).toEqual(["agent-share:v1:invite-test"]);
+      expect(memberDirectTab.disabled).toBe(true);
       await act(async () => local.querySelector<HTMLButtonElement>('[data-testid="member-modal-cancel"]')!.click());
       expect(container!.querySelector('[data-testid="dsh-remote-allow-port-btn"]')).toBeNull();
 
@@ -1806,11 +1826,14 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       await act(async () => setInputValue(code, "bad"));
       await act(async () => accept.click());
       expect(container!.querySelector("#ar-friend-code")).toBe(code);
+      expect(container!.textContent).toContain("This code expired");
+      expect(container!.textContent).not.toContain("Member access claimed");
       await act(async () => setInputValue(code, "  invite-test  "));
       await act(async () => accept.click());
       expect(container!.querySelector("#ar-friend-code")).toBeNull();
       const acceptedDevice = container!.querySelector<HTMLSelectElement>("#ar-remote-dsh-device")!;
       expect(acceptedDevice.value).toBe("friend");
+      expect(container!.querySelector('[data-testid="remote-preset-fingerprint"]')?.textContent).toContain("SHA256:verified");
       expect(Array.from(acceptedDevice.querySelectorAll("optgroup"), group => group.label))
         .toEqual(["My devices", "Shared with me"]);
 

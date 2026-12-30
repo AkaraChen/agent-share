@@ -37,7 +37,7 @@ export function mockRemote(deviceId: string) {
       return () => { handler = undefined; revoke(); };
     },
   };
-  const client = {
+  const clientFor = (peer: string) => ({
     async devices() {
       return [{ deviceId, name: "Lab GPU Host", online: true, platform: "linux" }];
     },
@@ -50,9 +50,9 @@ export function mockRemote(deviceId: string) {
       const [local, remote] = pair(signal);
       active.add(local);
       local.signal.addEventListener("abort", () => active.delete(local));
-      void handler(remote, "peer").then(remote.close, remote.close);
+      void handler(remote, peer).then(remote.close, remote.close);
       return local;
     },
-  };
-  return { client, host, requests, active, revoke };
+  });
+  return { client: clientFor("peer"), clientFor, host, requests, active, revoke };
 }

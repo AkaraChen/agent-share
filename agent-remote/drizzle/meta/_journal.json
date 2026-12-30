@@ -50,6 +50,13 @@
       "when": 1798510000000,
       "tag": "0006_member_allowed_models",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798637779899,
+      "tag": "0007_external_members",
+      "breakpoints": true
     }
   ]
 }

@@ -287,8 +287,8 @@ function wrapRemoteNamespace(raw: RawRemoteNamespace): AgentRemoteRpcApi {
       }
       return unwrapRemoteResult(await raw.refreshRemoteServers(options));
     },
-    async createAgentShareInvite() {
-      return unwrapRemoteResult(await raw.createAgentShareInvite());
+    async createAgentShareInvite(input) {
+      return unwrapRemoteResult(await raw.createAgentShareInvite(input));
     },
     async acceptAgentShareInvite(code) {
       return unwrapRemoteResult(await raw.acceptAgentShareInvite(code));
