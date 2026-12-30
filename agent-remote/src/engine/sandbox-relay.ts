@@ -3,6 +3,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import type { ExecutionResult } from "@microsoft/mxc-sdk/v1";
 import { buildSandboxProxyEnv } from "../proxy/index.ts";
+import { isBundledRuntime } from "../runtime/native-assets.ts";
 import { buildSelfCliInvocation } from "../runtime/self-cli.ts";
 import {
   resolveSafeReadonlyExecutablePaths,
@@ -10,6 +11,7 @@ import {
   spawnInSandbox,
   type SpawnedSandboxProcess,
 } from "../sandbox/index.ts";
+import type { SandboxRelaySpecFile } from "./sandbox-relay-runner.ts";
 import type { SandboxExecConfig } from "./sandbox-exec-runner.ts";
 
 export interface HostUnixRelay {
@@ -118,20 +120,15 @@ export interface InsideSandboxRelayBridgeSpec {
 }
 
 /**
- * Writes a tiny self-contained Bun/Node relay script into `sessionTempDir` that:
- * 1. Starts loopback `127.0.0.1` TCP-to-UDS relays inside the sandbox's private
- *    network namespace for the StaticApiKeyProxy (`127.0.0.1:0`) and optional MCP
- *    bridge (bound to `spec.mcpPort ?? 0` so OAR's `mcpServers` URL matches 1:1).
- * 2. Computes `buildSandboxProxyEnv`-equivalent env vars pointing at the local
- *    in-sandbox proxy relay (`http://127.0.0.1:<relayPort>/api/proxy/<ar_sess_...>`),
- *    NEVER exposing any real API key.
- * 3. Spawns the target command with those env vars and inherits stdio.
+ * Writes the JSON relay specification into `sessionTempDir` for the hidden
+ * `agent-remote __sandbox-relay` subcommand (which runs inside the sandbox's
+ * private network namespace without requiring `BUN_BE_BUN=1`).
  */
-export function writeSandboxRelayLauncher(params: {
+export function writeSandboxRelaySpec(params: {
   sessionTempDir: string;
   spec: InsideSandboxRelayBridgeSpec;
 }): string {
-  const launcherPath = path.join(params.sessionTempDir, "sandbox-relay-launcher.mjs");
+  const specPath = path.join(params.sessionTempDir, "sandbox-relay-spec.json");
 
   const PLACEHOLDER = "__SANDBOX_PROXY_BASE__";
   const envTemplate = buildSandboxProxyEnv({
@@ -141,10 +138,7 @@ export function writeSandboxRelayLauncher(params: {
     sessionToken: params.spec.proxySessionToken,
   });
 
-  const script = `import net from "node:net";
-import { spawn } from "node:child_process";
-
-const spec = ${JSON.stringify({
+  const payload: SandboxRelaySpecFile = {
     proxySocketPath: params.spec.proxySocketPath,
     mcpSocketPath: params.spec.mcpSocketPath ?? null,
     mcpPort: params.spec.mcpPort ?? 0,
@@ -152,91 +146,43 @@ const spec = ${JSON.stringify({
     mcpToken: params.spec.mcpToken ?? null,
     envTemplate,
     placeholder: PLACEHOLDER,
-  })};
+  };
 
-function startTcpToUnixRelay(socketPath, listenPort = 0) {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer((client) => {
-      const upstream = net.connect(socketPath);
-      client.pipe(upstream);
-      upstream.pipe(client);
-      const closeBoth = () => {
-        if (!client.destroyed) client.destroy();
-        if (!upstream.destroyed) upstream.destroy();
-      };
-      client.once("error", closeBoth);
-      client.once("close", closeBoth);
-      upstream.once("error", closeBoth);
-      upstream.once("close", closeBoth);
-    });
-    server.once("error", reject);
-    server.listen(listenPort, "127.0.0.1", () => {
-      const addr = server.address();
-      resolve({ server, port: addr.port });
-    });
-  });
-}
-
-const targetArgs = process.argv.slice(2);
-if (targetArgs.length === 0) {
-  process.stderr.write("sandbox-relay-launcher: missing target command\\n");
-  process.exit(2);
-}
-
-const proxyRelay = await startTcpToUnixRelay(spec.proxySocketPath, 0);
-const proxyBaseUrl = \`http://127.0.0.1:\${proxyRelay.port}\`;
-const childEnv = { ...process.env };
-for (const [k, v] of Object.entries(spec.envTemplate)) {
-  childEnv[k] = v.replaceAll(spec.placeholder, proxyBaseUrl);
-}
-
-let mcpRelay = null;
-if (spec.mcpSocketPath) {
-  mcpRelay = await startTcpToUnixRelay(spec.mcpSocketPath, spec.mcpPort);
-  childEnv.AGENT_REMOTE_MCP_URL = \`http://127.0.0.1:\${mcpRelay.port}\${spec.mcpPath}\`;
-  if (spec.mcpToken) {
-    childEnv.AGENT_REMOTE_MCP_TOKEN = spec.mcpToken;
-  }
-}
-
-const child = spawn(targetArgs[0], targetArgs.slice(1), {
-  stdio: "inherit",
-  env: childEnv,
-});
-
-const forwardSignal = (sig) => {
-  try {
-    child.kill(sig);
-  } catch {
-    // Ignore
-  }
-};
-process.on("SIGINT", () => forwardSignal("SIGINT"));
-process.on("SIGTERM", () => forwardSignal("SIGTERM"));
-
-child.once("error", (err) => {
-  process.stderr.write(\`sandbox-relay-launcher error: \${err.message}\\n\`);
-  proxyRelay.server.close();
-  mcpRelay?.server.close();
-  process.exit(1);
-});
-
-child.once("exit", (code, signal) => {
-  proxyRelay.server.close();
-  mcpRelay?.server.close();
-  if (signal) {
-    process.exit(128);
-  }
-  process.exit(code ?? 0);
-});
-`;
-
-  fs.writeFileSync(launcherPath, script, { mode: 0o700 });
-  return launcherPath;
+  fs.writeFileSync(specPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+  return specPath;
 }
 
 function shellQuote(arg: string): string {
   return `'${arg.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Builds the in-sandbox command invocation for `__sandbox-relay`:
+ * - In compiled single-file binaries (`isBundledRuntime()`): runs `process.execPath __sandbox-relay ...`
+ *   with zero `BUN_BE_BUN=1` dependency (compatible with Bun 1.5+ `--trim`).
+ * - In dev/test runs: runs `process.execPath <sandbox-relay-runner.ts> ...` directly and mounts only
+ *   that single zero-dependency runner file read-only inside the sandbox.
+ */
+export function buildSandboxRelayInvocation(
+  specPath: string,
+  targetArgv: readonly string[],
+): { command: string; args: string[]; extraReadonlyPaths: string[] } {
+  const relayArgs = ["--spec", specPath, "--", ...targetArgv];
+  const extraReadonlyPaths = [...resolveSafeReadonlyExecutablePaths(process.execPath)];
+  if (isBundledRuntime()) {
+    return {
+      command: process.execPath,
+      args: ["__sandbox-relay", ...relayArgs],
+      extraReadonlyPaths,
+    };
+  }
+  const runnerPath = path.resolve(import.meta.dir, "./sandbox-relay-runner.ts");
+  extraReadonlyPaths.push(runnerPath);
+  return {
+    command: process.execPath,
+    args: [runnerPath, ...relayArgs],
+    extraReadonlyPaths,
+  };
 }
 
 /**
@@ -254,17 +200,17 @@ export async function spawnCommandInsideSandboxWithRelays(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<SpawnedSandboxProcess> {
-  const launcherPath = writeSandboxRelayLauncher({
+  const relaySpecPath = writeSandboxRelaySpec({
     sessionTempDir: options.sessionTempDir,
     spec: options.spec,
   });
 
-  const runtimeBin = process.execPath;
-  const fullArgv = [runtimeBin, launcherPath, ...options.targetArgv];
+  const relayInvocation = buildSandboxRelayInvocation(relaySpecPath, options.targetArgv);
+  const fullArgv = [relayInvocation.command, ...relayInvocation.args];
   const command = fullArgv.map(shellQuote).join(" ");
 
   const extraReadonlyPaths = new Set<string>([
-    ...resolveSafeReadonlyExecutablePaths(runtimeBin),
+    ...relayInvocation.extraReadonlyPaths,
     ...(options.extraReadonlyPaths ?? []),
   ]);
   for (const arg of options.targetArgv) {
@@ -279,7 +225,7 @@ export async function spawnCommandInsideSandboxWithRelays(options: {
     workingDirectory: options.workspaceRoot,
     sessionTempDir: options.sessionTempDir,
     networkMode: "none",
-    extraEnv: { BUN_BE_BUN: "1", ...options.extraEnv },
+    extraEnv: options.extraEnv,
     extraReadonlyPaths: Array.from(extraReadonlyPaths),
     extraDeniedPaths: options.extraDeniedPaths,
     signal: options.signal,
@@ -303,17 +249,17 @@ export async function runCommandInsideSandboxWithRelays(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<ExecutionResult> {
-  const launcherPath = writeSandboxRelayLauncher({
+  const relaySpecPath = writeSandboxRelaySpec({
     sessionTempDir: options.sessionTempDir,
     spec: options.spec,
   });
 
-  const runtimeBin = process.execPath;
-  const fullArgv = [runtimeBin, launcherPath, ...options.targetArgv];
+  const relayInvocation = buildSandboxRelayInvocation(relaySpecPath, options.targetArgv);
+  const fullArgv = [relayInvocation.command, ...relayInvocation.args];
   const command = fullArgv.map(shellQuote).join(" ");
 
   const extraReadonlyPaths = new Set<string>([
-    ...resolveSafeReadonlyExecutablePaths(runtimeBin),
+    ...relayInvocation.extraReadonlyPaths,
     ...(options.extraReadonlyPaths ?? []),
   ]);
   for (const arg of options.targetArgv) {
@@ -328,7 +274,7 @@ export async function runCommandInsideSandboxWithRelays(options: {
     workingDirectory: options.workspaceRoot,
     sessionTempDir: options.sessionTempDir,
     networkMode: "none",
-    extraEnv: { BUN_BE_BUN: "1", ...options.extraEnv },
+    extraEnv: options.extraEnv,
     extraReadonlyPaths: Array.from(extraReadonlyPaths),
     extraDeniedPaths: options.extraDeniedPaths,
     signal: options.signal,
@@ -354,7 +300,7 @@ export function createSandboxedExecutableWrapper(options: {
   extraReadonlyPaths?: readonly string[];
   extraDeniedPaths?: readonly string[];
 }): string {
-  const launcherPath = writeSandboxRelayLauncher({
+  const relaySpecPath = writeSandboxRelaySpec({
     sessionTempDir: options.sessionTempDir,
     spec: options.spec,
   });
@@ -365,7 +311,7 @@ export function createSandboxedExecutableWrapper(options: {
     workingDirectory: path.resolve(options.workspaceRoot),
     sessionTempDir: path.resolve(options.sessionTempDir),
     networkMode: "none",
-    launcherPath,
+    relaySpecPath,
     realCommand: options.realCommand,
     ...(options.extraReadonlyPaths && options.extraReadonlyPaths.length > 0
       ? { extraReadonlyPaths: [...options.extraReadonlyPaths] }

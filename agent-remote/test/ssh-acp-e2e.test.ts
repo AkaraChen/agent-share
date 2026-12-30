@@ -38,7 +38,7 @@ import { openDatabase, user, userSshKeys, type DatabaseContext } from "../src/db
 import {
   runCommandInsideSandboxWithRelays,
   startHostUnixRelay,
-  writeSandboxRelayLauncher,
+  writeSandboxRelaySpec,
 } from "../src/engine/sandbox-relay.ts";
 import {
   createSessionProxyTokenStore,
@@ -2312,7 +2312,7 @@ exec "${process.execPath}" "${agentScriptPath}" "$@"
     expect(fs.existsSync(markerFile)).toBe(false);
   });
 
-  it("compiled dist/agent-remote __sandbox-exec runs sandbox-relay-launcher.mjs via BUN_BE_BUN=1 in empty /tmp", async () => {
+  it("compiled dist/agent-remote __sandbox-exec runs __sandbox-relay without BUN_BE_BUN in empty /tmp", async () => {
     const caps = probeSandboxCapabilities();
     if (!caps.canEnforceNoneNetwork) {
       return;
@@ -2344,7 +2344,7 @@ exec "${process.execPath}" "${agentScriptPath}" "$@"
     });
 
     try {
-      const launcherPath = writeSandboxRelayLauncher({
+      const relaySpecPath = writeSandboxRelaySpec({
         sessionTempDir: sessTmp,
         spec: {
           proxySocketPath,
@@ -2372,7 +2372,7 @@ echo "BASE=$OPENAI_BASE_URL"
           workingDirectory: ws,
           sessionTempDir: sessTmp,
           networkMode: "none",
-          launcherPath,
+          relaySpecPath,
           realCommand: targetScript,
         }),
         { mode: 0o600 },
@@ -2388,6 +2388,7 @@ echo "BASE=$OPENAI_BASE_URL"
       const stderr = proc.stderr.toString("utf8");
       expect(proc.exitCode).toBe(0);
       expect(stderr).not.toContain("Unknown command");
+      expect(stderr).not.toContain("BUN_BE_BUN");
       expect(stdout).toContain("TOKEN=ar_sess_compiled_test_token");
       expect(stdout).toContain("BASE=http://127.0.0.1:");
     } finally {
