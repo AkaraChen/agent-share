@@ -527,7 +527,7 @@ function createAcpSubagentProvider(
           const { agent } = connection;
           await agent.request("initialize", {
             protocolVersion: PROTOCOL_VERSION,
-            clientInfo: { name: "dsh-agent-share", version: "0.2.3" },
+            clientInfo: { name: "dsh-agent-share", version: "0.3.0-dev.0" },
             clientCapabilities: {},
           });
           const { sessionId } = await agent.request("session/new", { cwd, mcpServers: [] });

@@ -18,11 +18,12 @@ it("validates the managed readiness event and never trusts a child-provided URL"
   expect(createReadyReader({ ...config, enabled: false })(JSON.stringify(remote))).toEqual(remote);
 });
 
-it("retains startup support for early binaries that ignore --ready-json", () => {
+it("ignores human-readable logs even when all expected ports and the fingerprint are present", () => {
   const read = createReadyReader(config);
   const ssh = "[agent-remote] SSH ACP gateway listening on 127.0.0.1:2222 (fingerprint: " + fingerprint + ")";
   expect(read(ssh)).toBeUndefined();
   expect(read("External member listener v1 42137")).toBeUndefined();
   expect(read("[agent-remote] Control plane listening on http://127.0.0.1:3000 (db: test)")).toBeUndefined();
-  expect(read(ssh)).toEqual(ready);
+  expect(read(ssh)).toBeUndefined();
+  expect(read(JSON.stringify(ready))).toEqual(ready);
 });

@@ -57,6 +57,6 @@ Agent Share 同步的是静态启动命令。主会话在 ACP 初始化后才注
 
 查看 ACP 适配器（`@zaimokuza/dsh-acp-adapter`）和 Agent 运行时（`agent-remote`）的状态。点击复制图标可复制适配器的完整包名，如有推荐版本会一并复制。安装后重载 DSH。
 
-通过 `binaryPath` 或 `AGENT_REMOTE_BIN` 指定本机运行时时，请使用 0.2.3 或更高版本。版本过旧或无法识别时，插件保留配置，暂停注册本机与远端 Agent。替换原路径下的运行时后，点击 **重试**。
+开发分支需配套使用同一提交构建的运行时（`0.3.0-dev.0`）。在该版本发布前，请将 `binaryPath` 或 `AGENT_REMOTE_BIN` 指向本机的 `agent-remote/dist/agent-remote`。维护版 `0.2.3` 缺少新版启动接口。版本过旧或无法识别时，插件保留配置，暂停注册本机与远端 Agent。替换原路径下的运行时后，点击 **重试**。
 
 > 共享 Agent 的操作遵循当前会话权限。代码片段和命令输出可能传给共享端及模型服务。

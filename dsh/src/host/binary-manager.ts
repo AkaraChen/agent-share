@@ -134,7 +134,7 @@ function downloadBase(base: string, version: string): string {
 
 // First runtime supporting the borrower workspace used by managed ACP entries.
 // The release pin can advance without raising this compatibility floor.
-const MIN_RUNTIME_VERSION = "0.2.3";
+const MIN_RUNTIME_VERSION = "0.3.0-dev.0";
 const minimumVersion = parseSemver(MIN_RUNTIME_VERSION)!;
 
 function assertCompatible(version: string, source: string): void {

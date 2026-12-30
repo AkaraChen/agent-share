@@ -692,7 +692,7 @@ it("detects a same-version gateway missing its external listener and keeps IP us
   const dshHome = createTempDir("share-old-gateway-");
   const remote = mockRemote("owner");
   const runtime = process.env.TEST_AGENT_REMOTE_BIN || createAgentRemoteCliShim(dshHome);
-  // Simulate pre-grant 0.2.3. Keep the actual version, SSH and admin endpoints
+  // Simulate a build without the private grant listener. Keep the actual version, SSH and admin endpoints
   // but no private listener and no live direct-SSH toggle.
   const binaryPath = path.join(dshHome, "old-gateway");
   fs.writeFileSync(binaryPath, `#!/bin/sh\nunset AGENT_REMOTE_EXTERNAL_KEY\nexec "${runtime}" "$@"\n`, { mode: 0o700 });
