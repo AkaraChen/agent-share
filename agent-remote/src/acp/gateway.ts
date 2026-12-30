@@ -271,10 +271,15 @@ function extractPromptBlocks(
   return { text: parts.join("\n"), images };
 }
 
-function materializePromptImages(
-  managed: ActiveManagedSession,
+interface DecodedPromptImage {
+  bytes: Buffer;
+  mediaType: string;
+  ext: string;
+}
+
+function decodePromptImages(
   images: readonly ExtractedPromptImage[],
-): Array<{ path: string; mediaType: string }> {
+): DecodedPromptImage[] {
   if (images.length === 0) return [];
   if (images.length > MAX_PROMPT_IMAGES) {
     throw RequestError.invalidParams(
@@ -282,7 +287,7 @@ function materializePromptImages(
     );
   }
 
-  const decoded: Array<{ bytes: Buffer; mediaType: string; ext: string }> = [];
+  const decoded: DecodedPromptImage[] = [];
   let totalBytes = 0;
   for (const img of images) {
     const compact = img.data.replace(/\s+/g, "");
@@ -316,6 +321,15 @@ function materializePromptImages(
     }
     decoded.push({ bytes, mediaType: img.mediaType, ext: img.ext });
   }
+
+  return decoded;
+}
+
+function writePromptImages(
+  managed: ActiveManagedSession,
+  decoded: readonly DecodedPromptImage[],
+): Array<{ path: string; mediaType: string }> {
+  if (decoded.length === 0) return [];
 
   if (!managed.sessionTempDir) {
     managed.sessionTempDir = fs.mkdtempSync(
@@ -1629,7 +1643,7 @@ export async function serveAcpOverChannel(
 
   const supportsNativeFork = !installedCaps.refusedSessionOptions?.fork;
   const supportsImagePrompt =
-    options.execCommand.placement === "outside" && Boolean(installedCaps.images);
+    options.execCommand.placement === "outside" && installedCaps.images !== false;
 
   const acpApp = createAcpAgentApp({ name: "agent-remote" })
     .onRequest("initialize", async ({ params }) => {
@@ -2073,25 +2087,7 @@ export async function serveAcpOverChannel(
         : forkHistory(getAcpSessionEvents(options.db, row.id, row.pendingForkSeq));
       if (row.pendingForkSeq !== null && !history) throw RequestError.invalidParams("Fork history is unavailable.");
 
-      const promptImages = materializePromptImages(managed, rawPromptImages);
-      const historyText =
-        promptText ||
-        (promptImages.length === 1 ? "[Image]" : `[${promptImages.length} images]`);
-
-      // Persist user message chunk in acpSessionEvents (not re-sent as agent output,
-      // only stored for session/load history replay).
-      const userSeq = managed.nextSeq++;
-      appendAcpSessionEvent(options.db, {
-        sessionId: managed.sessionId,
-        seq: userSeq,
-        update: {
-          sessionUpdate: "user_message_chunk",
-          content: {
-            type: "text",
-            text: historyText,
-          },
-        },
-      });
+      const decodedImages = decodePromptImages(rawPromptImages);
 
       const turnAbort = new AbortController();
       managed.activeTurnAbort = turnAbort;
@@ -2104,6 +2100,32 @@ export async function serveAcpOverChannel(
         // A slow runtime open may overlap an admin revocation.
         refreshMemberConfig(managed, client);
         if (managed.oarDirty) throw RequestError.invalidParams("Model access changed. Retry the prompt.");
+        if (decodedImages.length > 0 && !liveOarSession.capabilities.images) {
+          throw RequestError.invalidParams(
+            `Agent "${options.execCommand.agentId}" does not support image prompts in placement "${options.execCommand.placement}".`,
+          );
+        }
+
+        const promptImages = writePromptImages(managed, decodedImages);
+        const historyText =
+          promptText ||
+          (promptImages.length === 1 ? "[Image]" : `[${promptImages.length} images]`);
+
+        // Persist user message chunk in acpSessionEvents (not re-sent as agent output,
+        // only stored for session/load history replay).
+        const userSeq = managed.nextSeq++;
+        appendAcpSessionEvent(options.db, {
+          sessionId: managed.sessionId,
+          seq: userSeq,
+          update: {
+            sessionUpdate: "user_message_chunk",
+            content: {
+              type: "text",
+              text: historyText,
+            },
+          },
+        });
+
         const promptInput = history
           ? withForkHistory(history, promptText || historyText)
           : promptText;
@@ -2113,6 +2135,19 @@ export async function serveAcpOverChannel(
         });
 
         await managed.pendingUpdates;
+        if (
+          promptImages.length > 0 &&
+          run.kind === "rejected" &&
+          run.code === "unsupported"
+        ) {
+          for (const item of promptImages) {
+            fs.rmSync(item.path, { force: true });
+          }
+          throw RequestError.invalidParams(
+            run.reason ||
+              `Agent "${options.execCommand.agentId}" does not support image prompts in placement "${options.execCommand.placement}".`,
+          );
+        }
         managed.hasCompletedTurn = true;
 
         const existingRow = getUserAcpSession(options.db, {
