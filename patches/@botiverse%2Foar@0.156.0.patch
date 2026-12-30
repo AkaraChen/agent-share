@@ -176,3 +176,69 @@ diff --git a/dist/runtimes/pi/rpc/open.js b/dist/runtimes/pi/rpc/open.js
      userConfiguration: "Pi RPC does not support userConfiguration exclusion; use the in-process SDK for host-only sessions",
      modelRequests: "Pi runs RPC command-line extensions before user extensions that can replace the provider request",
      launchArgs: "OAR owns Pi's RPC startup arguments; arbitrary CLI flags are not supported",
+diff --git a/dist/observe/approvals.js b/dist/observe/approvals.js
+index d65f650..e5261ec 100644
+--- a/dist/observe/approvals.js
++++ b/dist/observe/approvals.js
+@@ -120,6 +120,21 @@ function codexApproval(type, record) {
+  */
+ export function approvalOf(type, body) {
+     const record = asRecord(body);
++    if (type === "mcpServer/elicitation/request") {
++        const meta = asRecord(record?._meta);
++        const server = text(record?.serverName);
++        const tool = text(meta?.tool_name);
++        const schema = asRecord(record?.requestedSchema);
++        const properties = asRecord(schema?.properties);
++        if (!server || !/^dshteam_[a-f0-9]{16}$/.test(server) || !tool ||
++            record.mode !== "form" || meta.codex_approval_kind !== "mcp_tool_call" ||
++            schema?.type !== "object" || !properties || Object.keys(properties).length !== 0 ||
++            (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.length !== 0))) {
++            return null;
++        }
++        const toolName = "mcp__" + server + "__" + tool;
++        return { action: { title: toolName, toolName, input: meta.tool_params }, options: [] };
++    }
+     if (type === "can_use_tool") {
+         return record === null ? null : claudeApproval(record);
+     }
+diff --git a/dist/runtimes/codex/runtime-requests.js b/dist/runtimes/codex/runtime-requests.js
+index 7995562..e193827 100644
+--- a/dist/runtimes/codex/runtime-requests.js
++++ b/dist/runtimes/codex/runtime-requests.js
+@@ -1,3 +1,4 @@
++import { approvalOf } from "../../observe/approvals.js";
+ import { userQuestionOf } from "../../shared/user-question-prompt.js";
+ import { CODEX_APPROVAL_METHODS, codexApprovalResult } from "./approvals.js";
+ import { CODEX_QUESTION_METHOD, codexQuestionReply } from "./user-questions.js";
+@@ -26,16 +27,27 @@ const stringField = (value) => (typeof value === "string" && value.trim() !== ""
+ /** Record a request codex sent, verbatim, then answer it and record the answer; a question or approval the host answers stays open instead. */
+ export function codexServerRequests(kernel, client, questions, secrets, approvals) {
+     return (id, method, params) => {
+-        if (approvals !== undefined && CODEX_APPROVAL_METHODS.has(method)) {
++        // Only empty DSH tool confirmations can be answered by a binary host decision.
++        const dshApproval = method === "mcpServer/elicitation/request" && approvalOf(method, params) !== null;
++        if (approvals !== undefined && (CODEX_APPROVAL_METHODS.has(method) || dshApproval)) {
+             const threadId = stringField(params.threadId);
+             const turnId = stringField(params.turnId);
+-            kernel.request("toApp", { kind: "native", type: method, native: params }, {
++            const request = kernel.request("toApp", { kind: "native", type: method, native: params }, {
+                 id,
+                 ...(threadId !== undefined && threadId !== kernel.sessionId ? { sessionId: threadId } : {}),
+                 ...(turnId === undefined ? {} : { spanId: turnId }),
+             });
++            // The host observes the redacted record. Never hold a request it cannot recognize.
++            if (dshApproval && approvalOf(request.body.type, request.body.native) === null) {
++                const reply = codexRequestReply(method);
++                client.respond(id, reply);
++                kernel.respond(id, { kind: "answered", native: reply });
++                return;
++            }
+             approvals.hold(id, params, (decision) => {
+-                const result = codexApprovalResult(method, params, decision);
++                const result = dshApproval
++                    ? (decision.kind === "allow_once" ? { action: "accept", content: {} } : { action: "decline" })
++                    : codexApprovalResult(method, params, decision);
+                 if (result === null) {
+                     return null;
+                 }
