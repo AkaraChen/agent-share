@@ -20,6 +20,8 @@
 
 ## 安装
 
+从 v0.2.4 起，自动下载支持 Apple 芯片 Mac（arm64 版 DSH）、Linux x64 / arm64 和 Windows x64。Intel Mac 用户可继续使用 [v0.2.3](https://github.com/AkaraChen/agent-share/releases/tag/v0.2.3)。
+
 在 DSH 的 **插件管理** 中搜索并安装 `dsh-agent-share`，或者用命令行：
 
 ```sh

@@ -1,6 +1,25 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { mapPlatformAssetName, parseSha256Sums } from "../src/host/binary-manager.ts";
+
+// Official npm builds pin the digest of each executable, independent of its CDN transport.
+function releaseHashes(): Record<string, string> {
+  const file = process.env.AGENT_REMOTE_CHECKSUMS_FILE;
+  if (!file) return {};
+  const sums = parseSha256Sums(fs.readFileSync(file, "utf8"));
+  const hashes: Record<string, string> = {};
+  for (const [platform, arch] of [
+    ["linux", "x64"], ["linux", "arm64"], ["darwin", "arm64"], ["win32", "x64"],
+  ] as const) {
+    const asset = mapPlatformAssetName(platform, arch);
+    const digest = sums.get(asset);
+    if (!digest) throw new Error(`Missing release checksum for ${asset}`);
+    hashes[asset] = digest;
+  }
+  return hashes;
+}
+
 const PKG_DIR = path.resolve(import.meta.dirname, "..");
 const DIST_DIR = path.join(PKG_DIR, "dist");
 const PLUGIN_ID = "dsh-agent-share";
@@ -18,6 +37,7 @@ async function main(): Promise<void> {
     ],
     outdir: DIST_DIR,
     target: "node",
+    define: { __AGENT_REMOTE_HASHES__: JSON.stringify(releaseHashes()) },
     format: "esm",
     splitting: false,
     minify: true,

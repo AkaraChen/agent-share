@@ -16,6 +16,9 @@ agent-remote/web/dist/
 agent-remote/native/agent-credentials-napi/target/
 agent-remote/native/agent-credentials-napi/*.node
 agent-remote/native/agent-credentials-napi/*.napi
+agent-remote/native/sandbox-relay/target/
+agent-remote/native/sandbox-relay/sandbox-relay
+agent-remote/native/sandbox-relay/sandbox-relay.exe
 
 /*.tgz
 dsh/*.tgz

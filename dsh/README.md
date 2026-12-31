@@ -29,6 +29,8 @@
 
 ## 组件管理
 
+从 v0.2.4 起，自动下载支持 Apple 芯片 Mac（arm64 版 DSH）、Linux x64 / arm64 和 Windows x64。插件优先从 Cloudflare 获取压缩包，网络不可用时回退到同版本 GitHub Release。官方 npm 包内置四个平台的可执行文件 SHA-256。校验不通过时会停止安装。
+
 查看 ACP 适配器（`@zaimokuza/dsh-acp-adapter`）和 Agent 运行时（`agent-remote`）的状态。点击复制图标可复制适配器的完整包名，如有推荐版本会一并复制。安装后重载 DSH。
 
 > 共享 Agent 的操作遵循当前会话权限。代码片段和命令输出可能传给共享端及模型服务。

@@ -1,4 +1,7 @@
-import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +12,14 @@ import {
   type BinaryStatus,
 } from "../shared/types.ts";
 
+declare const __AGENT_REMOTE_HASHES__: Record<string, string> | undefined;
+const bundledHashes = typeof __AGENT_REMOTE_HASHES__ === "undefined" ? {} : __AGENT_REMOTE_HASHES__;
+const CDN = "https://agent-share-cdn.akr.moe/agent-remote";
+const execFileAsync = promisify(execFile);
+
+// Only transport failures permit another source. Integrity and local errors are fatal.
+class Unavailable extends Error {}
+
 export interface BinaryManagerOptions {
   dshHome?: string;
   binaryPath?: string;
@@ -18,6 +29,7 @@ export interface BinaryManagerOptions {
   arch?: string;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
+  releaseHashes?: Readonly<Record<string, string>>;
   onStatusChange?: (status: BinaryStatus) => void;
 }
 
@@ -46,7 +58,9 @@ export function mapPlatformAssetName(
     return "agent-remote-darwin-arm64";
   }
   if (platform === "darwin" && arch === "x64") {
-    return "agent-remote-darwin-x64";
+    throw new Error(
+      "Agent Share for macOS requires Apple silicon and an arm64 DSH process. Intel Macs are unsupported.",
+    );
   }
   if (platform === "win32" && arch === "x64") {
     return "agent-remote-windows-x64.exe";
@@ -64,6 +78,25 @@ export function getCachedBinaryPath(
   const safeVersion = version.trim().replace(/[^a-zA-Z0-9._-]+/g, "_") || DEFAULT_BINARY_VERSION;
   const filename = platform === "win32" ? "agent-remote.exe" : "agent-remote";
   return path.join(dshHome, "cache", "agent-remote", safeVersion, filename);
+}
+
+export function hasAnyCachedBinary(
+  dshHome: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const cacheRoot = path.join(dshHome, "cache", "agent-remote");
+  const filename = platform === "win32" ? "agent-remote.exe" : "agent-remote";
+  try {
+    for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (isUsableBinaryFile(path.join(cacheRoot, entry.name, filename))) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 export function parseSha256Sums(content: string): Map<string, string> {
@@ -95,16 +128,6 @@ function joinUrl(baseUrl: string, asset: string): string {
   return `${baseUrl.replace(/\/+$/, "")}/${asset.replace(/^\/+/, "")}`;
 }
 
-function supportsZstdDecompress(): boolean {
-  return typeof (zlib as unknown as { createZstdDecompress?: unknown }).createZstdDecompress === "function";
-}
-
-function createZstdStream(): zlib.ZstdDecompress {
-  const fn = (zlib as unknown as { createZstdDecompress: () => zlib.ZstdDecompress })
-    .createZstdDecompress;
-  return fn();
-}
-
 export class BinaryManager {
   private dshHome: string;
   private customBinaryPath: string | undefined;
@@ -114,6 +137,7 @@ export class BinaryManager {
   private arch: string;
   private env: NodeJS.ProcessEnv;
   private fetchImpl: typeof fetch;
+  private readonly releaseHashes: Readonly<Record<string, string>>;
   private onStatusChange?: (status: BinaryStatus) => void;
 
   private status: BinaryStatus;
@@ -128,6 +152,7 @@ export class BinaryManager {
     this.platform = options.platform ?? process.platform;
     this.arch = options.arch ?? process.arch;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.releaseHashes = options.releaseHashes ?? bundledHashes;
     this.onStatusChange = options.onStatusChange;
 
     this.status = {
@@ -319,267 +344,139 @@ export class BinaryManager {
         return cachePath;
       }
 
-      // 4. Download from GitHub Release and verify SHA256SUMS (Fail-Closed).
-      // Prefer `.zst` compressed asset when available and supported, with transparent
-      // fallback to the uncompressed binary for older releases.
-      const assetName = mapPlatformAssetName(this.platform, this.arch);
-      const zstAssetName = `${assetName}.zst`;
-      const sumsUrl = joinUrl(this.releaseBaseUrl, "SHA256SUMS");
-
-      this.updateStatus({
-        state: "downloading",
-        downloadedBytes: 0,
-        totalBytes: null,
-        percent: 0,
-        error: null,
-      });
-
-      const sumsRes = await this.fetchImpl(sumsUrl);
-      if (!sumsRes.ok) {
-        throw new Error(
-          `Failed to download SHA256SUMS from ${sumsUrl} (HTTP ${sumsRes.status})`,
-        );
-      }
-      const sumsText = await sumsRes.text();
-      const checksums = parseSha256Sums(sumsText);
-      const expectedRawHash = checksums.get(assetName);
-      const expectedZstHash = checksums.get(zstAssetName);
-      if (!expectedRawHash && !expectedZstHash) {
-        throw new Error(`SHA256SUMS does not contain an entry for "${assetName}"`);
-      }
-
-      let useZstd = Boolean(expectedZstHash && supportsZstdDecompress());
-      let downloadAssetName = useZstd ? zstAssetName : assetName;
-      let expectedDownloadHash = (useZstd ? expectedZstHash : expectedRawHash)!;
-      let binaryUrl = joinUrl(this.releaseBaseUrl, downloadAssetName);
-
-      let binRes = await this.fetchImpl(binaryUrl);
-      if (!binRes.ok && useZstd && expectedRawHash && binRes.status === 404) {
-        // Fallback to raw binary if `.zst` asset is missing on mirror/release
-        useZstd = false;
-        downloadAssetName = assetName;
-        expectedDownloadHash = expectedRawHash;
-        binaryUrl = joinUrl(this.releaseBaseUrl, downloadAssetName);
-        binRes = await this.fetchImpl(binaryUrl);
-      }
-      if (!binRes.ok) {
-        throw new Error(
-          `Failed to download ${downloadAssetName} from ${binaryUrl} (HTTP ${binRes.status})`,
-        );
-      }
-
-      const contentLengthHeader = binRes.headers.get("content-length");
-      const parsedTotal = contentLengthHeader ? Number(contentLengthHeader) : NaN;
-      const totalBytes = Number.isFinite(parsedTotal) && parsedTotal > 0 ? parsedTotal : null;
-
-      const cacheDir = path.dirname(cachePath);
-      fs.mkdirSync(cacheDir, { recursive: true, mode: 0o755 });
-      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
-
-      const downloadHasher = createHash("sha256");
-      const rawHasher = useZstd && expectedRawHash ? createHash("sha256") : null;
-      let downloadedBytes = 0;
-
-      let activeDecompressor: zlib.ZstdDecompress | null = null;
-      let activeOutStream: fs.WriteStream | null = null;
-
-      try {
-        if (useZstd) {
-          const decompressor = createZstdStream();
-          const outStream = fs.createWriteStream(tmpPath, { mode: 0o600 });
-          activeDecompressor = decompressor;
-          activeOutStream = outStream;
-
-          let streamFailure: Error | null = null;
-          const streamDone = new Promise<void>((resolve, reject) => {
-            const onError = (err: Error) => {
-              if (!streamFailure) streamFailure = err;
-              decompressor.destroy();
-              outStream.destroy();
-              reject(err);
-            };
-            decompressor.once("error", onError);
-            outStream.once("error", onError);
-            outStream.once("finish", () => resolve());
-          });
-          // Prevent unhandled rejection if the read loop fails before `await streamDone`.
-          streamDone.catch(() => {});
-
-          decompressor.on("data", (chunk: Buffer) => {
-            rawHasher?.update(chunk);
-            if (!outStream.write(chunk)) {
-              decompressor.pause();
-              outStream.once("drain", () => decompressor.resume());
-            }
-          });
-          decompressor.once("end", () => {
-            outStream.end();
-          });
-
-          const writeChunk = async (chunk: Uint8Array): Promise<void> => {
-            if (streamFailure) {
-              throw streamFailure;
-            }
-            downloadHasher.update(chunk);
-            downloadedBytes += chunk.byteLength;
-            const percent =
-              totalBytes !== null
-                ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
-                : null;
-            this.updateStatus({
-              state: "downloading",
-              downloadedBytes,
-              totalBytes,
-              percent,
+      const asset = mapPlatformAssetName(this.platform, this.arch);
+      const version = this.version === "latest" ? DEFAULT_BINARY_VERSION : this.version.replace(/^v/, "");
+      const official = this.releaseBaseUrl.replace(/\/+$/, "") === DEFAULT_RELEASE_BASE_URL;
+      const pin = official && version === DEFAULT_BINARY_VERSION ? this.releaseHashes[asset] : undefined;
+      const github = DEFAULT_RELEASE_BASE_URL.replace(/latest\/download$/, `download/v${encodeURIComponent(version)}`);
+      const zstd = typeof zlib.createZstdDecompress === "function";
+      const sources = [
+        ...(pin && zstd ? [{ url: `${CDN}/v${version}`, compressedOnly: true }] : []),
+        { url: official ? github : this.releaseBaseUrl, compressedOnly: false },
+      ];
+      for (const { url, compressedOnly } of sources) {
+        this.updateStatus({ state: "downloading", downloadedBytes: 0, totalBytes: null, percent: 0 });
+        try {
+          const sums = await this.request(joinUrl(url, "SHA256SUMS"), async (res) => {
+            const text = await res.text().catch((cause) => {
+              throw new Unavailable("Interrupted SHA256SUMS download", { cause });
             });
-            if (!decompressor.write(chunk)) {
-              await new Promise<void>((resolve, reject) => {
-                const onDrain = () => {
-                  decompressor.off("error", onErr);
-                  resolve();
-                };
-                const onErr = (e: Error) => {
-                  decompressor.off("drain", onDrain);
-                  reject(e);
-                };
-                decompressor.once("drain", onDrain);
-                decompressor.once("error", onErr);
-              });
-            }
-          };
-
-          if (binRes.body) {
-            const reader = binRes.body.getReader();
+            return parseSha256Sums(text);
+          });
+          const rawHash = sums.get(asset);
+          if (!rawHash) throw new Error(`SHA256SUMS does not contain an entry for "${asset}"`);
+          if (pin && pin !== rawHash) throw new Error(`SHA-256 checksum mismatch with plugin for ${asset}`);
+          const zstdHash = sums.get(`${asset}.zst`);
+          if (zstd && zstdHash) {
             try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value && value.byteLength > 0) {
-                  await writeChunk(value);
-                }
-              }
-            } finally {
-              reader.releaseLock();
-            }
-          } else {
-            const buf = new Uint8Array(await binRes.arrayBuffer());
-            if (buf.byteLength > 0) {
-              await writeChunk(buf);
+              return await this.download(url, asset, cachePath, rawHash, version, zstdHash);
+            } catch (error) {
+              if (!(error instanceof Unavailable)) throw error;
             }
           }
+          if (!compressedOnly) return await this.download(url, asset, cachePath, rawHash, version);
+        } catch (error) {
+          if (!compressedOnly || !(error instanceof Unavailable)) throw error;
+        }
+      }
+      throw new Unavailable(`No available download for ${asset}`);
+    } catch (err) {
+      this.updateStatus({ state: "error", error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
+  }
 
-          decompressor.end();
-          await streamDone;
-          activeDecompressor = null;
-          activeOutStream = null;
-        } else {
-          const fd = fs.openSync(tmpPath, "w", 0o600);
+  private async request<T>(url: string, consume: (response: Response, progress: () => void) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
+    try {
+      let response: Response;
+      try {
+        response = await this.fetchImpl(url, { signal: controller.signal });
+      } catch (cause) {
+        throw new Unavailable(`Failed to download ${url}`, { cause });
+      }
+      if (!response.ok || !response.body) {
+        throw new Unavailable(`Failed to download ${url} (HTTP ${response.status})`);
+      }
+      return await consume(response, () => timeout.refresh());
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+    }
+  }
+
+  private async download(
+    base: string, asset: string, cachePath: string, rawHash: string, version: string, zstdHash?: string,
+  ): Promise<string> {
+    const name = zstdHash ? `${asset}.zst` : asset;
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true, mode: 0o755 });
+    const tmpPath = `${cachePath}.${randomUUID()}.tmp${this.platform === "win32" ? ".exe" : ""}`;
+    try {
+      await this.request(joinUrl(base, name), async (res, progress) => {
+        const length = Number(res.headers.get("content-length"));
+        const totalBytes = Number.isFinite(length) && length > 0 ? length : null;
+        const hash = createHash("sha256");
+        const compressed = zstdHash ? createHash("sha256") : null;
+        let downloadedBytes = 0;
+        const report = (chunk: Uint8Array) => {
+          progress();
+          compressed?.update(chunk);
+          downloadedBytes += chunk.byteLength;
+          const percent = totalBytes ? Math.min(100, Math.round(downloadedBytes / totalBytes * 100)) : null;
+          this.updateStatus({ state: "downloading", downloadedBytes, totalBytes, percent });
+        };
+        async function* read() {
+          const reader = res.body!.getReader();
           try {
-            if (binRes.body) {
-              const reader = binRes.body.getReader();
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value && value.byteLength > 0) {
-                  fs.writeSync(fd, value);
-                  downloadHasher.update(value);
-                  downloadedBytes += value.byteLength;
-                  const percent =
-                    totalBytes !== null
-                      ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
-                      : null;
-                  this.updateStatus({
-                    state: "downloading",
-                    downloadedBytes,
-                    totalBytes,
-                    percent,
-                  });
-                }
-              }
-            } else {
-              const buf = new Uint8Array(await binRes.arrayBuffer());
-              fs.writeSync(fd, buf);
-              downloadHasher.update(buf);
-              downloadedBytes = buf.byteLength;
-              this.updateStatus({
-                state: "downloading",
-                downloadedBytes,
-                totalBytes: totalBytes ?? downloadedBytes,
-                percent: 100,
+            while (true) {
+              const { done, value } = await reader.read().catch((cause) => {
+                throw new Unavailable(`Interrupted download of ${name}`, { cause });
               });
+              if (done) break;
+              report(value);
+              yield value;
             }
           } finally {
-            fs.closeSync(fd);
+            reader.releaseLock();
           }
         }
-
-        this.updateStatus({
-          state: "verifying",
-          downloadedBytes,
-          totalBytes: totalBytes ?? downloadedBytes,
-          percent: 100,
-        });
-
-        const actualDownloadHash = downloadHasher.digest("hex").toLowerCase();
-        if (actualDownloadHash !== expectedDownloadHash) {
-          throw new Error(
-            `SHA-256 checksum mismatch for ${downloadAssetName}: expected ${expectedDownloadHash}, got ${actualDownloadHash}`,
-          );
-        }
-        if (rawHasher && expectedRawHash) {
-          const actualRawHash = rawHasher.digest("hex").toLowerCase();
-          if (actualRawHash !== expectedRawHash) {
-            throw new Error(
-              `SHA-256 checksum mismatch for decompressed ${assetName}: expected ${expectedRawHash}, got ${actualRawHash}`,
-            );
+        async function* verify(source: AsyncIterable<Uint8Array>) {
+          for await (const chunk of source) {
+            hash.update(chunk);
+            yield chunk;
           }
         }
-
-        if (this.platform !== "win32") {
-          fs.chmodSync(tmpPath, 0o755);
-        }
-        fs.renameSync(tmpPath, cachePath);
-
-        this.updateStatus({
-          state: "ready",
-          binaryPath: cachePath,
-          source: "download",
-          downloadedBytes,
-          totalBytes: totalBytes ?? downloadedBytes,
-          percent: 100,
-          error: null,
-        });
-        return cachePath;
-      } catch (err) {
-        if (activeDecompressor && !activeDecompressor.destroyed) {
-          activeDecompressor.destroy();
-        }
-        if (activeOutStream) {
-          const streamToClose = activeOutStream;
-          activeOutStream = null;
-          if (!streamToClose.closed) {
-            await new Promise<void>((resolve) => {
-              streamToClose.once("close", () => resolve());
-              streamToClose.destroy();
-            });
-          }
-        }
+        const file = fs.createWriteStream(tmpPath, { flags: "wx", mode: 0o600 });
+        // An early read failure may arrive before the async open completes.
+        // Wait for the handle before cleanup or rename, particularly on Windows.
+        const closed = new Promise<void>((resolve) => file.once("close", resolve));
         try {
-          if (fs.existsSync(tmpPath)) {
-            fs.unlinkSync(tmpPath);
-          }
-        } catch {
-          // Best-effort cleanup of temp file
+          if (zstdHash) await pipeline(read(), zlib.createZstdDecompress(), verify, file);
+          else await pipeline(read(), verify, file);
+        } finally {
+          file.destroy();
+          await closed;
         }
-        throw err;
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.updateStatus({
-        state: "error",
-        error: message,
+        this.updateStatus({ state: "verifying", downloadedBytes, totalBytes: totalBytes ?? downloadedBytes, percent: 100 });
+        if (compressed && compressed.digest("hex") !== zstdHash) {
+          throw new Error(`SHA-256 checksum mismatch for ${name}`);
+        }
+        if (hash.digest("hex") !== rawHash) {
+          throw new Error(`SHA-256 checksum mismatch for ${asset}`);
+        }
       });
-      throw err;
+      if (this.platform !== "win32") fs.chmodSync(tmpPath, 0o755);
+      const { stdout } = await execFileAsync(tmpPath, ["--version"], { timeout: 10_000, windowsHide: true });
+      if (stdout.trim().replace(/^v/, "") !== version) {
+        throw new Error(`Downloaded agent-remote does not match requested version ${version}`);
+      }
+      fs.renameSync(tmpPath, cachePath);
+      this.updateStatus({ state: "ready", binaryPath: cachePath, source: "download", error: null });
+      return cachePath;
+    } catch (error) {
+      fs.rmSync(tmpPath, { force: true });
+      throw error;
     }
   }
 }

@@ -38,7 +38,7 @@ import { openDatabase, user, userSshKeys, type DatabaseContext } from "../src/db
 import {
   runCommandInsideSandboxWithRelays,
   startHostUnixRelay,
-  writeSandboxRelayLauncher,
+  writeSandboxRelaySpec,
 } from "../src/engine/sandbox-relay.ts";
 import {
   createSessionProxyTokenStore,
@@ -2253,7 +2253,7 @@ exec "${process.execPath}" "${agentScriptPath}" "$@"
     expect(fs.existsSync(markerFile)).toBe(false);
   });
 
-  it("compiled dist/agent-remote __sandbox-exec runs sandbox-relay-launcher.mjs via BUN_BE_BUN=1 in empty /tmp", async () => {
+  it("compiled dist/agent-remote __sandbox-exec runs native Rust sandbox-relay in empty /tmp", async () => {
     const caps = probeSandboxCapabilities();
     if (!caps.canEnforceNoneNetwork) {
       return;
@@ -2285,7 +2285,7 @@ exec "${process.execPath}" "${agentScriptPath}" "$@"
     });
 
     try {
-      const launcherPath = writeSandboxRelayLauncher({
+      const relaySpecPath = writeSandboxRelaySpec({
         sessionTempDir: sessTmp,
         spec: {
           proxySocketPath,
@@ -2313,7 +2313,7 @@ echo "BASE=$OPENAI_BASE_URL"
           workingDirectory: ws,
           sessionTempDir: sessTmp,
           networkMode: "none",
-          launcherPath,
+          relaySpecPath,
           realCommand: targetScript,
         }),
         { mode: 0o600 },

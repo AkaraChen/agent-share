@@ -20,6 +20,8 @@ Works with Claude Code, Codex, Antigravity, Grok Build, Kimi Code, Qwen Code, Pi
 
 ## Install
 
+From v0.2.4, automatic downloads support macOS on Apple silicon (arm64 DSH), Linux x64 and arm64, and Windows x64. Intel Mac users can stay on [v0.2.3](https://github.com/AkaraChen/agent-share/releases/tag/v0.2.3).
+
 Search for `dsh-agent-share` in the DSH **Plugin Manager**, or install it from the command line:
 
 ```sh

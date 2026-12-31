@@ -29,10 +29,6 @@ jobs:
             os: macos-15
             artifact_name: agent-remote-darwin-arm64
             binary_path: agent-remote/dist/agent-remote
-          - target: darwin-x64
-            os: macos-15-intel
-            artifact_name: agent-remote-darwin-x64
-            binary_path: agent-remote/dist/agent-remote
           - target: windows-x64
             os: windows-latest
             artifact_name: agent-remote-windows-x64.exe
@@ -57,7 +53,6 @@ jobs:
         run: bun run compile
 
       - name: Smoke test the standalone binary
-        if: matrix.target == 'linux-x64' || matrix.target == 'windows-x64'
         timeout-minutes: 3
         run: node agent-remote/scripts/smoke-binary.mjs "${{ matrix.binary_path }}"
 
@@ -110,6 +105,20 @@ jobs:
           files: |
             release-assets/agent-remote-*
             release-assets/SHA256SUMS
+
+  publish-plugin:
+    name: Start npm publication after raw binaries are available
+    needs: release
+    if: github.repository == 'AkaraChen/agent-share' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      # Preserve the workflow identity registered for npm trusted publishing.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run dsh-agent-share.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f publish_npm=true
 
   compress:
     name: Compress & Append .zst Assets

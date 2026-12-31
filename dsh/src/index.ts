@@ -24,6 +24,7 @@ import {
 } from "./host/acp-version.ts";
 import {
   BinaryManager,
+  hasAnyCachedBinary,
   getCachedBinaryPath,
   mapPlatformAssetName,
   parseSha256Sums,
@@ -938,6 +939,7 @@ export async function createAgentRemotePlugin(
 
     const needsBinary =
       sharingEnabled(settings.localServer) ||
+      ((settings.sandboxFeatureEnabled || settings.localServer.exposeLocalRuntime) && hasAnyCachedBinary(dshHome)) ||
       settings.remoteServers.some((c: RemoteServerCard) => c.enabled);
 
     if (needsBinary) {

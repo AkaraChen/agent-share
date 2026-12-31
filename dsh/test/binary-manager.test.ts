@@ -9,7 +9,7 @@ import {
   getCachedBinaryPath,
   mapPlatformAssetName,
 } from "../src/host/binary-manager.ts";
-import type { BinaryStatus } from "../src/shared/types.ts";
+import { DEFAULT_BINARY_VERSION, type BinaryStatus } from "../src/shared/types.ts";
 
 const tempDirs: string[] = [];
 
@@ -27,10 +27,36 @@ afterEach(() => {
 });
 
 describe("BinaryManager", () => {
+  it("maps the four supported release targets to their binary names", () => {
+    expect(mapPlatformAssetName("darwin", "arm64")).toBe("agent-remote-darwin-arm64");
+    expect(mapPlatformAssetName("linux", "arm64")).toBe("agent-remote-linux-arm64");
+    expect(mapPlatformAssetName("linux", "x64")).toBe("agent-remote-linux-x64");
+    expect(mapPlatformAssetName("win32", "x64")).toBe("agent-remote-windows-x64.exe");
+  });
+
+  it("explains the macOS ARM64 requirement before requesting any release asset", async () => {
+    let requests = 0;
+    const manager = new BinaryManager({
+      dshHome: createTempDir("dsh-intel-mac-"),
+      platform: "darwin",
+      arch: "x64",
+      env: {},
+      fetchImpl: (async (_url: string) => {
+        requests++;
+        return new Response(null, { status: 404 });
+      }) as typeof fetch,
+    });
+
+    await expect(manager.ensureBinary()).rejects.toThrow(/Apple silicon.*arm64/);
+    expect(manager.getStatus().state).toBe("error");
+    expect(manager.getStatus().error).toContain("Intel Macs");
+    expect(requests).toBe(0);
+  });
+
   it("downloads from mock GitHub Release, verifies SHA256SUMS, caches, and shares concurrent downloads", async () => {
     const dshHome = createTempDir("dsh-bin-ok-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
-    const payload = Buffer.from("#!/bin/sh\necho ok\n", "utf8");
+    const payload = Buffer.from("#!/bin/sh\necho 0.1.0\n", "utf8");
     const expectedSha = createHash("sha256").update(payload).digest("hex");
     const sumsBody = `${expectedSha}  ${assetName}\n`;
 
@@ -178,7 +204,7 @@ describe("BinaryManager", () => {
     const dshHome = createTempDir("dsh-bin-zst-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
     const zstAssetName = `${assetName}.zst`;
-    const rawPayload = Buffer.from(`#!/bin/sh\necho zstd-ok-${"x".repeat(4096)}\n`, "utf8");
+    const rawPayload = Buffer.from(`#!/bin/sh\necho 0.2.2 #${"x".repeat(4096)}\n`, "utf8");
     const zstPayload = Buffer.from(Bun.zstdCompressSync(rawPayload));
     const rawSha = createHash("sha256").update(rawPayload).digest("hex");
     const zstSha = createHash("sha256").update(zstPayload).digest("hex");
@@ -243,7 +269,7 @@ describe("BinaryManager", () => {
     const dshHome = createTempDir("dsh-bin-zst-fallback-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
     const zstAssetName = `${assetName}.zst`;
-    const rawPayload = Buffer.from("#!/bin/sh\necho fallback-ok\n", "utf8");
+    const rawPayload = Buffer.from("#!/bin/sh\necho 0.2.2\n", "utf8");
     const rawSha = createHash("sha256").update(rawPayload).digest("hex");
     const dummyZstSha = "a".repeat(64);
     const sumsBody = `${rawSha}  ${assetName}\n${dummyZstSha}  ${zstAssetName}\n`;
@@ -343,4 +369,77 @@ describe("BinaryManager", () => {
       server.stop(true);
     }
   });
+});
+
+describe("official runtime downloads", () => {
+  const name = "agent-remote-linux-x64";
+  const version = DEFAULT_BINARY_VERSION;
+  const github = `https://github.com/AkaraChen/agent-share/releases/download/v${version}/`;
+  const cdn = `https://agent-share-cdn.akr.moe/agent-remote/v${version}/`;
+  const hash = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
+
+  function fixture(failure: "none" | "404" | "interrupt" | "both" | "manifest" | "integrity" | "version") {
+    const dir = createTempDir("dsh-pinned-");
+    const payload = Buffer.from(`#!/bin/sh\necho ${failure === "version" ? "0.1.0" : version}\n`);
+    const compressed = zlib.zstdCompressSync(payload);
+    const digest = hash(payload);
+    const calls: string[] = [];
+    const manager = new BinaryManager({
+      dshHome: dir, platform: "linux", arch: "x64", env: {},
+      releaseHashes: { [name]: digest },
+      fetchImpl: (async (input: string) => {
+        calls.push(input);
+        const mirror = input.startsWith(cdn);
+        if (!mirror && !input.startsWith(github)) throw new Error("Unpinned URL");
+        if (mirror && failure === "404") return new Response(null, { status: 404 });
+        if (input.endsWith("/SHA256SUMS")) {
+          const raw = failure === "manifest" ? "0".repeat(64) : digest;
+          const transport = failure === "integrity" ? "1".repeat(64) : hash(compressed);
+          return new Response(`${raw}  ${name}\n${transport}  ${name}.zst\n`);
+        }
+        if (input.endsWith(".zst")) {
+          if (failure === "both") return new Response(null, { status: 503 });
+          if (mirror && failure === "interrupt") {
+            let first = true;
+            return new Response(new ReadableStream({
+              pull(controller) {
+                if (first) controller.enqueue(compressed.subarray(0, 3));
+                else controller.error(new Error("network disconnected"));
+                first = false;
+              },
+            }));
+          }
+          return new Response(compressed);
+        }
+        return new Response(payload);
+      }) as typeof fetch,
+    });
+    return { manager, dir, calls, payload };
+  }
+
+  for (const failure of ["none", "404", "interrupt", "both"] as const) {
+    it(`uses the pinned CDN, then same-tag GitHub zstd/raw on transport failure (${failure})`, async () => {
+      const { manager, calls, payload } = fixture(failure);
+      const file = await manager.ensureBinary();
+      expect(fs.readFileSync(file)).toEqual(payload);
+      expect(await manager.ensureBinary()).toBe(file);
+      expect(manager.getStatus().source).toBe("cache");
+      const expected = [cdn + "SHA256SUMS"];
+      if (failure !== "404") expected.push(cdn + name + ".zst");
+      if (failure !== "none") expected.push(github + "SHA256SUMS", github + name + ".zst");
+      if (failure === "both") expected.push(github + name);
+      expect(calls).toEqual(expected);
+      expect(fs.readdirSync(path.dirname(file))).toEqual(["agent-remote"]);
+    });
+  }
+
+  for (const failure of ["manifest", "integrity", "version"] as const) {
+    it(`rejects invalid ${failure} without trying another source or installing`, async () => {
+      const { manager, dir, calls } = fixture(failure);
+      await expect(manager.ensureBinary()).rejects.toThrow(failure === "version" ? /version/ : /checksum mismatch/);
+      expect(calls.every(url => url.startsWith(cdn))).toBe(true);
+      const cacheDir = path.dirname(getCachedBinaryPath(dir, version, "linux"));
+      expect(fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir) : []).toEqual([]);
+    });
+  }
 });

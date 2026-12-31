@@ -4,6 +4,7 @@ import {
   ensureKoffiAddonExtracted,
   ensureNativeAssetsExtracted,
 } from "../runtime/native-assets.ts";
+import { buildSandboxRelayInvocation } from "./sandbox-relay.ts";
 import {
   buildSandboxContainerRequest,
   resolveSafeReadonlyExecutablePaths,
@@ -20,9 +21,9 @@ export interface SandboxExecConfig {
   extraReadonlyPaths?: string[];
   extraDeniedPaths?: string[];
   timeoutMs?: number;
-  /** Either a raw shell command string, or `launcherPath` + `realCommand` (combined with CLI trailing args). */
+  /** Either a raw shell command string, or `relaySpecPath` + `realCommand` (combined with CLI trailing args). */
   command?: string;
-  launcherPath?: string;
+  relaySpecPath?: string;
   realCommand?: string;
 }
 
@@ -64,27 +65,27 @@ export async function runHiddenSandboxExec(argv: readonly string[]): Promise<num
   const config = JSON.parse(rawConfig) as SandboxExecConfig;
 
   let command: string;
-  let extraEnv = config.extraEnv;
+  const extraEnv = config.extraEnv;
   const extraReadonly = new Set<string>(config.extraReadonlyPaths ?? []);
 
   if (config.command) {
     command = config.command;
-  } else if (config.launcherPath && config.realCommand) {
-    const runtimeBin = process.execPath;
-    for (const roPath of resolveSafeReadonlyExecutablePaths(runtimeBin)) {
+  } else if (config.relaySpecPath && config.realCommand) {
+    const relayInvocation = buildSandboxRelayInvocation(config.relaySpecPath, [
+      config.realCommand,
+      ...trailingArgs,
+    ]);
+    for (const roPath of relayInvocation.extraReadonlyPaths) {
       extraReadonly.add(roPath);
     }
     for (const roPath of resolveSafeReadonlyExecutablePaths(config.realCommand)) {
       extraReadonly.add(roPath);
     }
-    // In compiled single-file binaries, `process.execPath` is `agent-remote` itself;
-    // `BUN_BE_BUN=1` makes it execute `launcherPath` as a Bun JS runtime instead of citty CLI.
-    extraEnv = { BUN_BE_BUN: "1", ...config.extraEnv };
-    const fullArgv = [runtimeBin, config.launcherPath, config.realCommand, ...trailingArgs];
+    const fullArgv = [relayInvocation.command, ...relayInvocation.args];
     command = fullArgv.map(shellQuote).join(" ");
   } else {
     process.stderr.write(
-      "[agent-remote __sandbox-exec] Config must specify either `command` or `launcherPath`+`realCommand`\n",
+      "[agent-remote __sandbox-exec] Config must specify either `command` or `relaySpecPath`+`realCommand`\n",
     );
     return 2;
   }

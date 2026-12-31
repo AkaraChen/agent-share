@@ -1,3 +1,4 @@
+import { DEFAULT_BINARY_VERSION } from "../src/shared/types.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -67,7 +68,7 @@ describe("Stage 19 Path 1: Sandbox default off, no silent download on init(), as
       (inv: DshCommandInvocation) => Promise<DshCommandResult> | DshCommandResult
     >();
 
-    const fakeBinContent = Buffer.from("#!/bin/sh\necho '{\"agents\":[],\"sandbox\":{\"canEnforceNoneNetwork\":true}}'\n");
+    const fakeBinContent = Buffer.from("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo " + DEFAULT_BINARY_VERSION + "; exit 0; fi\necho '{\"agents\":[],\"sandbox\":{\"canEnforceNoneNetwork\":true}}'\n");
     const fakeBinHash = createHash("sha256").update(fakeBinContent).digest("hex");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
 
