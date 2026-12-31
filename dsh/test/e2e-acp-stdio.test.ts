@@ -3,7 +3,13 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
+import { once } from "node:events";
+import { Readable, Writable } from "node:stream";
+import {
+  client, ndJsonStream, PROTOCOL_VERSION,
+  type AgentCapabilities, type ClientConnection, type SessionNotification,
+  type NewSessionRequest, type ForkSessionResponse, type ForkSessionRequest,
+} from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
   ACP_ADAPTER_NAMESPACE,
@@ -73,7 +79,9 @@ const activeEffort = readFlag("--effort") ?? null;
 
 const readline = await import("node:readline");
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const sessionId = "fake-claude-session-1";
+const resumed = args.find(arg => arg.startsWith("--resume="))?.slice("--resume=".length);
+const sessionId = args.find(arg => arg.startsWith("--session-id="))?.slice("--session-id=".length)
+  ?? resumed ?? crypto.randomUUID();
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -138,6 +146,13 @@ for await (const line of rl) {
       });
       continue;
     }
+    if (subtype === "get_status") {
+      send({ type: "control_response", response: {
+        subtype: "success", request_id: msg.request_id,
+        response: { sections: [{ rows: [{ label: "Session ID", value: sessionId }] }] },
+      } });
+      continue;
+    }
     if (subtype === "get_settings") {
       send({
         type: "control_response",
@@ -162,7 +177,7 @@ for await (const line of rl) {
         response: {},
       },
     });
-    ensureInit();
+    // The turn begins on user input, never during the resume handshake.
     continue;
   }
 
@@ -181,12 +196,15 @@ for await (const line of rl) {
     const suffix = promptText.startsWith("echo-config:")
       ? "[model=" + activeModel + ",effort=" + (activeEffort ?? "none") + "]"
       : "";
-    const reply = promptText.startsWith("inspect:")
-      ? JSON.stringify({
-          canReadHost: await Bun.file(promptText.slice(8)).exists(),
-          sessionKey: process.env.ANTHROPIC_API_KEY?.startsWith("ar_sess_") ?? false,
-        })
-      : "dsh-acp-ok:" + promptText + suffix;
+    let reply = "dsh-acp-ok:" + promptText + suffix;
+    if (promptText.startsWith("identity:")) {
+      reply = JSON.stringify({ sessionId, resumed, fork: args.includes("--fork-session") });
+    } else if (promptText.startsWith("inspect:")) {
+      reply = JSON.stringify({
+        canReadHost: await Bun.file(promptText.slice(8)).exists(),
+        sessionKey: process.env.ANTHROPIC_API_KEY?.startsWith("ar_sess_") ?? false,
+      });
+    }
     send({
       type: "assistant",
       session_id: sessionId,
@@ -215,101 +233,80 @@ for await (const line of rl) {
   return scriptPath;
 }
 
-interface JsonRpcMessage {
-  jsonrpc: "2.0";
-  id?: number | string;
-  method?: string;
-  params?: Record<string, unknown>;
-  result?: Record<string, unknown>;
-  error?: { code: number; message: string; data?: unknown };
+interface EntrySession {
+  agent: ClientConnection["agent"];
+  updates: SessionNotification[];
+  capabilities: AgentCapabilities;
 }
 
-class StdioAcpClient {
-  private nextId = 1;
-  private pending = new Map<
-    number,
-    { resolve: (res: Record<string, unknown>) => void; reject: (err: Error) => void }
-  >();
-  public readonly updates: Array<Record<string, unknown>> = [];
-  public readonly stderrLines: string[] = [];
-
-  constructor(private readonly child: ReturnType<typeof spawn>) {
-    const rl = readline.createInterface({
-      input: child.stdout!,
-      crlfDelay: Infinity,
+async function withEntry<T>(
+  entry: AcpAdapterAgentEntry,
+  extraPathDir: string | undefined,
+  run: (session: EntrySession) => Promise<T>,
+): Promise<T> {
+  const child = spawn(entry.command, entry.args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      // Pass the raw, persisted entry without any env placeholder expansion.
+      ...entry.env,
+      ...(extraPathDir
+        ? { PATH: `${extraPathDir}${path.delimiter}${process.env.PATH ?? ""}` }
+        : {}),
+    },
+  });
+  const errors: string[] = [];
+  child.stderr.on("data", chunk => errors.push(chunk.toString()));
+  const exited = once(child, "exit");
+  const updates: SessionNotification[] = [];
+  const { agent } = client({ name: "dsh-agent-share" })
+    .onNotification("session/update", ({ params }) => { updates.push(params); })
+    .onRequest("session/request_permission", async () => ({
+      outcome: { outcome: "selected" as const, optionId: "allow_once" },
+    }))
+    .connect(ndJsonStream(
+      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>,
+    ));
+  try {
+    const init = await agent.request("initialize", {
+      protocolVersion: PROTOCOL_VERSION,
+      clientInfo: { name: "@zaimokuza/dsh-acp-adapter", version: "0.4.0-rc.2.6" },
+      clientCapabilities: {},
     });
-    rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let msg: JsonRpcMessage;
-      try {
-        msg = JSON.parse(trimmed) as JsonRpcMessage;
-      } catch {
-        return;
-      }
-
-      if (msg.method && msg.id !== undefined) {
-        if (msg.method === "session/request_permission") {
-          this.sendRaw({
-            jsonrpc: "2.0",
-            id: msg.id,
-            result: { outcome: { outcome: "selected", optionId: "allow_once" } },
-          });
-        }
-        return;
-      }
-
-      if (msg.method === "session/update" && msg.params) {
-        this.updates.push(msg.params);
-        return;
-      }
-
-      if (msg.id !== undefined && typeof msg.id === "number") {
-        const waiter = this.pending.get(msg.id);
-        if (waiter) {
-          this.pending.delete(msg.id);
-          if (msg.error) {
-            waiter.reject(new Error(`RPC error ${msg.error.code}: ${msg.error.message}`));
-          } else {
-            waiter.resolve(msg.result ?? {});
-          }
-        }
-      }
-    });
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      this.stderrLines.push(chunk.toString("utf8"));
-    });
+    expect(init.protocolVersion).toBe(PROTOCOL_VERSION);
+    return await run({ agent, updates, capabilities: init.agentCapabilities ?? {} });
+  } catch (error) {
+    if (errors.length) console.error(errors.join(""));
+    throw error;
+  } finally {
+    child.stdin.end();
+    child.kill("SIGTERM");
+    const timer = setTimeout(() => child.kill("SIGKILL"), 3000);
+    try {
+      await exited;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+}
 
-  private sendRaw(obj: JsonRpcMessage): void {
-    this.child.stdin!.write(`${JSON.stringify(obj)}\n`);
-  }
+function messages(updates: SessionNotification[], id: string, role: "user" | "agent") {
+  return updates.flatMap(({ sessionId, update }) =>
+    sessionId === id &&
+    (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "user_message_chunk") &&
+    update.sessionUpdate === `${role}_message_chunk` && update.content.type === "text"
+      ? [update.content.text] : [],
+  ).join("");
+}
 
-  request(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(
-          new Error(
-            `ACP request "${method}" timed out. stderr:\n${this.stderrLines.join("")}`,
-          ),
-        );
-      }, 20_000);
-      this.pending.set(id, {
-        resolve: (res) => {
-          clearTimeout(timer);
-          resolve(res);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      this.sendRaw({ jsonrpc: "2.0", id, method, params });
-    });
-  }
+async function prompt(session: EntrySession, sessionId: string, text: string) {
+  const start = session.updates.length;
+  const result = await session.agent.request("session/prompt", {
+    sessionId, prompt: [{ type: "text", text }],
+  });
+  expect(result.stopReason).toBe("end_turn");
+  return messages(session.updates.slice(start), sessionId, "agent");
 }
 
 async function runRawEntryAcpRoundTrip(
@@ -318,108 +315,71 @@ async function runRawEntryAcpRoundTrip(
   promptText: string,
   extraPathDir?: string,
   configUpdates?: ReadonlyArray<{ configId: string; value: string }>,
-): Promise<{
-  text: string;
-  initialConfigOptions?: Array<Record<string, unknown>>;
-  finalConfigOptions?: Array<Record<string, unknown>>;
-}> {
-  const child = spawn(entry.command, entry.args, {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      // Pass RAW entry.env with ZERO placeholder expansion (exactly like @zaimokuza/dsh-acp-adapter!)
-      ...entry.env,
-      ...(extraPathDir
-        ? { PATH: `${extraPathDir}${path.delimiter}${process.env.PATH ?? ""}` }
-        : {}),
-    },
-  });
-
-  const client = new StdioAcpClient(child);
-  try {
-    const initRes = await client.request("initialize", {
-      protocolVersion: 1,
-      clientInfo: { name: "@zaimokuza/dsh-acp-adapter", version: "0.1.0" },
-      clientCapabilities: {},
+) {
+  return withEntry(entry, extraPathDir, async (session) => {
+    const { sessionId, configOptions } = await session.agent.request("session/new", {
+      cwd: workspaceDir, mcpServers: [],
     });
-    expect(initRes.protocolVersion).toBe(1);
-
-    const newSessionRes = await client.request("session/new", {
-      cwd: workspaceDir,
-      mcpServers: [],
-    });
-    const sessionId = String(newSessionRes.sessionId ?? "");
     expect(sessionId.length).toBeGreaterThan(0);
-
-    const initialConfigOptions = Array.isArray(newSessionRes.configOptions)
-      ? (newSessionRes.configOptions as Array<Record<string, unknown>>)
-      : undefined;
-
-    let finalConfigOptions = initialConfigOptions;
-    if (configUpdates) {
-      for (const update of configUpdates) {
-        const setRes = await client.request("session/set_config_option", {
-          sessionId,
-          configId: update.configId,
-          value: update.value,
-        });
-        finalConfigOptions = Array.isArray(setRes.configOptions)
-          ? (setRes.configOptions as Array<Record<string, unknown>>)
-          : undefined;
-      }
+    let finalConfigOptions = configOptions;
+    for (const update of configUpdates ?? []) {
+      const result = await session.agent.request("session/set_config_option", { sessionId, ...update });
+      finalConfigOptions = result.configOptions;
     }
-
-    const promptRes = await client.request("session/prompt", {
-      sessionId,
-      prompt: [{ type: "text", text: promptText }],
-    });
-    expect(promptRes.stopReason).toBe("end_turn");
-
-    const textChunks = client.updates
-      .map(
-        (u) =>
-          u.update as
-            | { sessionUpdate?: string; content?: { type?: string; text?: string } }
-            | undefined,
-      )
-      .filter(
-        (u) =>
-          u?.sessionUpdate === "agent_message_chunk" &&
-          u?.content?.type === "text" &&
-          typeof u?.content?.text === "string",
-      )
-      .map((u) => u!.content!.text!);
-
     return {
-      text: textChunks.join(""),
-      initialConfigOptions,
+      text: await prompt(session, sessionId, promptText),
+      initialConfigOptions: configOptions,
       finalConfigOptions,
     };
-  } finally {
-    child.stdin?.end();
-    child.kill("SIGTERM");
-    await new Promise<void>((resolve) => {
-      const t = setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve();
-      }, 3000);
-      child.once("exit", () => {
-        clearTimeout(t);
-        resolve();
-      });
-    });
-  }
+  });
+}
+
+// Each block below starts a new compiled process and waits for it to exit.
+// Verify the native id too: replay followed by a fresh agent is not a continuation.
+async function verifyRestart(entry: AcpAdapterAgentEntry, cwd: string, binDir?: string) {
+  const workspace: NewSessionRequest = { cwd, mcpServers: [] };
+  const { sessionId, nativeId } = await withEntry(entry, binDir, async session => {
+    expect(session.capabilities.loadSession).toBe(true);
+    expect(session.capabilities.sessionCapabilities?.resume).toBeDefined();
+    const { sessionId } = await session.agent.request("session/new", workspace);
+    const first = JSON.parse(await prompt(session, sessionId, "identity:first"));
+    expect(first.sessionId).toBeTruthy();
+    expect(first.resumed).toBeUndefined();
+    return { sessionId, nativeId: first.sessionId };
+  });
+  const target = { ...workspace, sessionId };
+  await withEntry(entry, binDir, async session => {
+    await session.agent.request("session/load", target);
+    const list = await session.agent.request("session/list", { cwd });
+    expect(list.sessions.map(s => s.sessionId)).toContain(sessionId);
+    expect(messages(session.updates, sessionId, "user")).toBe("identity:first");
+    expect(JSON.parse(messages(session.updates, sessionId, "agent")).sessionId).toBe(nativeId);
+    const second = JSON.parse(await prompt(session, sessionId, "identity:second"));
+    expect(second).toEqual({ sessionId: nativeId, resumed: nativeId, fork: false });
+  });
+  await withEntry(entry, binDir, async session => {
+    await session.agent.request("session/resume", target);
+    expect(messages(session.updates, sessionId, "user")).toBe("");
+    expect(messages(session.updates, sessionId, "agent")).toBe("");
+    const fork = await session.agent.request<ForkSessionResponse, ForkSessionRequest>("session/fork", target);
+    expect(fork.sessionId).not.toBe(sessionId);
+    const branch = JSON.parse(await prompt(session, fork.sessionId, "identity:fork"));
+    expect(branch.sessionId).not.toBe(nativeId);
+    expect(branch).toMatchObject({ resumed: nativeId, fork: true });
+  });
 }
 
 // The compiled runtime reads credentials at startup. Keep every gateway,
 // local entry and subagent independent of the developer's Claude settings.
-const envKeys = ["HOME", "PATH", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY"] as const;
+const envKeys = ["HOME", "PATH", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "AGENT_REMOTE_DATA_DIR"] as const;
 let savedEnv: NodeJS.ProcessEnv;
 beforeEach(() => {
   savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
   process.env.HOME = createTempDir("ar-stdio-home-");
   delete process.env.ANTHROPIC_API_KEY;
   delete process.env.CLAUDE_API_KEY;
+  delete process.env.AGENT_REMOTE_DATA_DIR;
+  process.env.PATH = [path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter);
 });
 
 afterEach(() => {
@@ -434,7 +394,47 @@ afterEach(() => {
 });
 
 describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
-  it("consumes synced local { command, args, env } directly over stdio ACP v1 AND executes real SubagentProvider.start()", async () => {
+  it("checks restore capabilities and isolates concurrent local cold starts", async () => {
+    const dataDir = createTempDir("acp-local-cold-");
+    const bin = createTempDir("acp-local-cli-");
+    createFakeClaudeBin(bin);
+    const entry = {
+      name: "Claude", command: COMPILED_BIN,
+      args: ["local", "--agent", "claude", "--tools", "borrower"], env: {},
+    };
+    await withEntry(entry, bin, async ({ capabilities }) => {
+      expect(capabilities.loadSession).toBe(false);
+      expect(capabilities.sessionCapabilities?.resume).toBeUndefined();
+    });
+
+    const byArg = { ...entry, args: [...entry.args, "--data-dir", dataDir] };
+    const byEnv = { ...entry, env: { AGENT_REMOTE_DATA_DIR: dataDir } };
+    const cwd = createTempDir("acp-local-cwd-");
+    const ids = await Promise.all([byArg, byEnv, byArg].map(item =>
+      withEntry(item, bin, async ({ agent, capabilities }) => {
+        expect(capabilities.loadSession).toBe(true);
+        const result = await agent.request("session/new", { cwd, mcpServers: [] });
+        return result.sessionId;
+      }),
+    ));
+    const db = path.join(dataDir, "local-acp", "local.db");
+    expect(fs.statSync(db).mode & 0o777).toBe(0o600);
+    expect(fs.existsSync(path.join(dataDir, "server.db"))).toBe(false);
+    await withEntry(byEnv, bin, async ({ agent }) => {
+      const { sessions } = await agent.request("session/list", { cwd });
+      expect(sessions.map(s => s.sessionId).sort()).toEqual([...ids].sort());
+    });
+    const isolated = { ...entry, args: [...entry.args, "--data-dir", createTempDir("acp-other-")] };
+    await withEntry(isolated, bin, async ({ agent }) => {
+      const { sessions } = await agent.request("session/list", { cwd });
+      expect(sessions).toHaveLength(0);
+      await expect(agent.request("session/load", {
+        sessionId: ids[0]!, cwd, mcpServers: [],
+      })).rejects.toMatchObject({ code: -32002 });
+    });
+  }, 60_000);
+
+  it("restores and forks the synced local entry after restart and executes SubagentProvider.start()", async () => {
     expect(fs.existsSync(COMPILED_BIN)).toBe(true);
 
     const dshHome = createTempDir("dsh-acp-stdio-home-");
@@ -586,6 +586,8 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
         "reasoning_effort",
       ]);
 
+      await verifyRestart(entry, workspaceDir, fakeBinDir);
+
       // 2. Real SubagentProvider.start() end-to-end with ContentBlock[] prompt & output
       const provider = subagentProviders.get("ar-local-claude")!;
       expect(provider).toBeDefined();
@@ -602,9 +604,9 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
     } finally {
       await plugin.dispose();
     }
-  }, 30_000);
+  }, 60_000);
 
-  it("consumes synced remote password-mode { command, args, env } directly (ZERO resolveEntryEnv) over real SSH to compiled agent-remote serve", async () => {
+  it("restores and forks the raw synced remote entry across real SSH reconnects", async () => {
     expect(fs.existsSync(COMPILED_BIN)).toBe(true);
 
     const serverHome = createTempDir("dsh-remote-acp-srv-");
@@ -748,11 +750,12 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
       expect(remoteRoundTrip.text).toContain(
         "dsh-acp-ok:echo-config:hello-remote-ssh[model=opus,effort=max]",
       );
+      await verifyRestart(entry, workspaceDir);
     } finally {
       await plugin.dispose();
       await remoteServer.dispose();
     }
-  }, 40_000);
+  }, 60_000);
 });
 
 // The fixture only reports whether it can see a host file and a proxy token.
