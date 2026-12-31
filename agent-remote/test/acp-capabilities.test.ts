@@ -29,10 +29,9 @@ import {
   type AuthenticatedSshUser,
 } from "../src/acp/index.ts";
 import {
-  openDatabase,
   user as userTable,
-  type DatabaseContext,
 } from "../src/db/index.ts";
+import { createAcpTestContext, type AcpTestContext } from "./acp-test-context.ts";
 
 const tempDirs: string[] = [];
 
@@ -49,8 +48,8 @@ afterEach(() => {
   }
 });
 
-function createTestDbAndUser(): { dbCtx: DatabaseContext; user: AuthenticatedSshUser } {
-  const dbCtx = openDatabase(":memory:");
+function createTestDbAndUser(): { dbCtx: AcpTestContext; user: AuthenticatedSshUser } {
+  const dbCtx = createAcpTestContext();
   const now = new Date();
   const testUser: AuthenticatedSshUser = {
     id: "user-acp-caps-test",
@@ -285,7 +284,7 @@ function createCapabilitiesMockRuntime(hooks: MockRuntimeHooks): Runtime {
 
 async function connectClient(options: {
   runtime: Runtime;
-  dbCtx: DatabaseContext;
+  dbCtx: AcpTestContext;
   user: AuthenticatedSshUser;
   dataDir: string;
   localMode?: { allowHome?: boolean };
@@ -318,6 +317,7 @@ async function connectClient(options: {
   const gateway = await serveAcpOverChannel({
     channel: { readable: c2s, writable: s2c },
     db: options.dbCtx.db,
+    sessionManager: options.dbCtx.sessionManager,
     user: options.user,
     execCommand: {
       agentId: options.runtime.id,

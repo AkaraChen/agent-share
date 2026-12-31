@@ -38,10 +38,9 @@ import {
 } from "../src/acp/index.ts";
 import {
   acpSessionEvents,
-  openDatabase,
   user as userTable,
-  type DatabaseContext,
 } from "../src/db/index.ts";
+import { createAcpTestContext, type AcpTestContext } from "./acp-test-context.ts";
 import {
   formatIsoDuration,
   translateAccountUsageToQuotaPools,
@@ -64,8 +63,8 @@ afterEach(() => {
   }
 });
 
-function createTestDbAndUser(): { dbCtx: DatabaseContext; user: AuthenticatedSshUser } {
-  const dbCtx = openDatabase(":memory:");
+function createTestDbAndUser(): { dbCtx: AcpTestContext; user: AuthenticatedSshUser } {
+  const dbCtx = createAcpTestContext();
   const now = new Date();
   const testUser: AuthenticatedSshUser = {
     id: "user-usage-quota-test",
@@ -336,7 +335,7 @@ function createUsageQuotaMockRuntime(params?: {
 
 async function connectAcpClient(
   runtime: Runtime,
-  dbCtx: DatabaseContext,
+  dbCtx: AcpTestContext,
   user: AuthenticatedSshUser,
   dataDir: string,
 ) {
@@ -344,6 +343,7 @@ async function connectAcpClient(
   const gateway = await serveAcpOverChannel({
     channel: serverChannel,
     db: dbCtx.db,
+    sessionManager: dbCtx.sessionManager,
     user,
     execCommand: {
       agentId: runtime.id,

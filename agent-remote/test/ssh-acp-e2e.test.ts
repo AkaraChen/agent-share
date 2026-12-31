@@ -1378,6 +1378,79 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
     }
   });
 
+  it("keeps the active SSH owner during approval and rebinds workspace tools on idle resume", async () => {
+    const approval = Promise.withResolvers<void>();
+    const reject = Promise.withResolvers<void>();
+    const disconnected = Promise.withResolvers<void>();
+    const fixture = await setupServerFixture({ onSessionCleanup: () => disconnected.resolve() });
+    const connections: Array<() => Promise<void>> = [];
+    async function connect(label: string) {
+      const cwd = createTempDir("acp-handoff-");
+      fs.writeFileSync(path.join(cwd, "name.txt"), label);
+      const remote = await openRemoteAcpSession({
+        host: `127.0.0.1:${fixture.sshServer.port}`,
+        username: "alice",
+        privateKey: fixture.alicePrivateKey,
+        agentId: "test-agent",
+        placement: "outside",
+        tools: "client",
+        cwd,
+        configPath: path.join(fixture.rootDir, label + ".json"),
+      });
+      const messages: string[] = [];
+      const conn = createAcpClientApp({ name: label })
+        .onNotification("session/update", ({ params: { update } }) => {
+          if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+            messages.push(update.content.text);
+          }
+        })
+        .onRequest("session/request_permission", async (): Promise<RequestPermissionResponse> => {
+          approval.resolve();
+          await reject.promise;
+          return { outcome: { outcome: "selected", optionId: "reject_once" } };
+        })
+        .connect(ndJsonStream(
+          Writable.toWeb(remote.channel) as unknown as WritableStream<Uint8Array>,
+          Readable.toWeb(remote.channel) as unknown as ReadableStream<Uint8Array>,
+        ));
+      connections.push(async () => { conn.close(); await remote.close(); });
+      await conn.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION });
+      return { cwd, agent: conn.agent, messages };
+    }
+
+    try {
+      const a = await connect("workspace-a");
+      const b = await connect("workspace-b");
+      const { sessionId } = await a.agent.request("session/new", { cwd: a.cwd, mcpServers: [] });
+      const turn = a.agent.request("session/prompt", {
+        sessionId, prompt: [{ type: "text", text: "WRITE:name.txt:denied" }],
+      });
+      await approval.promise;
+      const resume = () => b.agent.request("session/resume", { sessionId, cwd: b.cwd, mcpServers: [] });
+      const busy = await resume().catch((err: unknown) => err);
+      reject.resolve();
+      expect((await turn).stopReason).toBe("end_turn");
+      expect(busy).toMatchObject({ code: -32602 });
+      expect(fs.readFileSync(path.join(a.cwd, "name.txt"), "utf8")).toBe("workspace-a");
+
+      await resume();
+      await a.agent.request("session/close", { sessionId });
+      await connections.shift()!();
+      await disconnected.promise;
+      const read = await b.agent.request("session/prompt", {
+        sessionId, prompt: [{ type: "text", text: "READ:name.txt" }],
+      });
+      expect(read.stopReason).toBe("end_turn");
+      expect(b.messages.join("")).toContain("workspace-b");
+      expect(b.messages.join("")).not.toContain("workspace-a");
+      expect(fs.existsSync(path.join(fixture.dataDir, "client-stubs", fixture.aliceId, sessionId))).toBe(true);
+    } finally {
+      reject.resolve();
+      await Promise.allSettled(connections.map((close) => close()));
+      await fixture.close();
+    }
+  });
+
   it.each(["native", "text", "late"])("persists fork history and enforces isolation (%s)", async (forkMode) => {
     const textFork = forkMode !== "native";
     const inputs: string[] = [];

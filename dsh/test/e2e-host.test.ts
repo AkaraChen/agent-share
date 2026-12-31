@@ -418,8 +418,14 @@ describe("dsh-plugin host E2E with real DSH contracts & compiled agent-remote bi
       expect(acpConfig.defaultAgent).toBe("user-custom-agent");
       expect(acpConfig.agents["user-custom-agent"]).toBeDefined();
 
-      const localEntryKeys = Object.keys(plugin.acpSync.getEntries());
-      expect(localEntryKeys.length).toBe(snap.localServer.agents.length);
+      const entries = plugin.acpSync.getEntries();
+      const localEntryKeys = Object.keys(entries);
+      // The host may discover DSH itself for sharing. Registering it locally would recurse.
+      const expectedIds = snap.localServer.agents
+        .filter((agent) => agent.installed !== false && agent.id !== "dsh")
+        .map((agent) => agent.id);
+      expect(localEntryKeys).not.toContain("ar-local-dsh");
+      expect(Object.values(entries).map((entry) => entry.args[2]).sort()).toEqual(expectedIds.sort());
       expect(Object.keys(acpConfig.agents).sort()).toEqual(["user-custom-agent", ...localEntryKeys].sort());
       for (const key of localEntryKeys) {
         expect(ACP_AGENT_ID_PATTERN.test(key)).toBe(true);

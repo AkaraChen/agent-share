@@ -97,6 +97,7 @@ import {
   type ModelCatalogDiscoveryStatus,
 } from "./model-catalog.ts";
 import { forkHistory, withForkHistory } from "./fork-history.ts";
+import type { AcpSessionManager, SessionLease } from "./session-manager.ts";
 import {
   appendAcpSessionEvent,
   copyAcpSessionEvents,
@@ -129,6 +130,8 @@ export type AcpChannelTransport =
 export interface AcpGatewayOptions {
   channel: AcpChannelTransport;
   db: AppDatabase;
+  /** All channels of the same server must share the same session manager. */
+  sessionManager: AcpSessionManager;
   user: AuthenticatedSshUser;
   execCommand: ParsedAcpExecCommand;
   dataDir: string;
@@ -163,6 +166,7 @@ export interface AcpGatewayOptions {
 
 interface ActiveManagedSession {
   readonly sessionId: string;
+  readonly lease: SessionLease;
   readonly cwd: string;
   selectedTools: "client" | "sandbox";
   workspaceRoot: string;
@@ -190,7 +194,6 @@ interface ActiveManagedSession {
   selectedEffort?: string;
   hasCompletedTurn: boolean;
   latestTurnTokens: TokenTotals | null;
-  nextSeq: number;
   allowedAlwaysTools: Set<string>;
   activeTurnAbort: AbortController | null;
   pendingUpdates: Promise<void>;
@@ -484,6 +487,8 @@ export async function serveAcpOverChannel(
   });
 
   const managedSessions = new Map<string, ActiveManagedSession>();
+  const connectionLeases = new Map<string, SessionLease>();
+  const { sessionManager } = options;
   let connectionClosed = false;
   let isDshClient = false;
   let clientSupportsTerminal = false;
@@ -619,7 +624,20 @@ export async function serveAcpOverChannel(
     return issueSessionProxyToken(input);
   };
 
-  const disposeManagedSession = async (managed: ActiveManagedSession): Promise<void> => {
+  const openSession = async <T>(
+    sessionId: string,
+    prepare: (lease: SessionLease) => Promise<T>,
+  ): Promise<T> => {
+    if (connectionClosed) throw RequestError.invalidParams("Connection closed.");
+    return sessionManager.claim(
+      sessionId,
+      `Session "${sessionId}" is currently busy on another connection.`,
+      prepare,
+      connectionLeases,
+    );
+  };
+
+  const stopManagedSession = async (managed: ActiveManagedSession): Promise<void> => {
     if (managed.disposed) return;
     managed.disposed = true;
     managedSessions.delete(managed.sessionId);
@@ -641,7 +659,9 @@ export async function serveAcpOverChannel(
         // Best-effort OAR disposal
       }
     }
+  };
 
+  const disposeSessionResources = async (managed: ActiveManagedSession): Promise<void> => {
     if (managed.clientMcpBridge) {
       await managed.clientMcpBridge.close().catch(() => {});
       managed.clientMcpBridge = undefined;
@@ -674,29 +694,35 @@ export async function serveAcpOverChannel(
     }
   };
 
+  let disposeAllPromise: Promise<void> | null = null;
   const disposeAll = async (): Promise<void> => {
-    if (connectionClosed) return;
+    if (disposeAllPromise) return disposeAllPromise;
     connectionClosed = true;
-    const all = Array.from(managedSessions.values());
-    await Promise.all(all.map((m) => disposeManagedSession(m)));
-    options.onCleanupComplete?.();
+    disposeAllPromise = (async () => {
+      await Promise.allSettled(Array.from(connectionLeases.values(), (lease) => lease.evict()));
+      options.onCleanupComplete?.();
+    })();
+    return disposeAllPromise;
   };
 
+  let warnedAboutHistory = false;
   const persistAndSendUpdate = (
     managed: ActiveManagedSession,
     client: AgentContext,
     update: SessionUpdate,
   ): void => {
-    if (managed.disposed || connectionClosed) return;
-    const seq = managed.nextSeq++;
+    if (managed.disposed || connectionClosed || !managed.lease.isCurrent()) return;
     try {
       appendAcpSessionEvent(options.db, {
         sessionId: managed.sessionId,
-        seq,
         update,
       });
     } catch {
-      // Avoid crashing stream on transient DB write error
+      // Keep streaming, but do not silently lose history or log message content.
+      if (!warnedAboutHistory) {
+        warnedAboutHistory = true;
+        console.warn("[agent-remote] Failed to save an ACP event. Session history may be incomplete.");
+      }
     }
     managed.pendingUpdates = managed.pendingUpdates
       .then(() =>
@@ -1118,12 +1144,20 @@ export async function serveAcpOverChannel(
       ? (oldNativeId ?? managed.pendingResumeNativeSessionId)
       : managed.pendingResumeNativeSessionId;
 
+    managed.lease.assertCurrent("Session closed.");
+
     const nextOarSession = await openOarSessionWithFallbacks({
       managed,
       model: effective.model,
       effort: effective.effort,
       resumeNativeSessionId,
     });
+
+    if (!managed.lease.isCurrent() || connectionClosed) {
+      await nextOarSession.abort().catch(() => {});
+      await nextOarSession.dispose().catch(() => {});
+      throw RequestError.invalidParams("Session closed during runtime initialization.");
+    }
 
     managed.oarSession = nextOarSession;
     // A concurrent load may already have applied a new permission set.
@@ -1479,6 +1513,7 @@ export async function serveAcpOverChannel(
 
   const prepareManagedSession = async (params: {
     sessionId: string;
+    lease: SessionLease;
     sessionCwd: string;
     selectedTools: "client" | "sandbox";
     client: AgentContext;
@@ -1488,7 +1523,6 @@ export async function serveAcpOverChannel(
     selectedModel?: string;
     selectedEffort?: string;
     hasCompletedTurn: boolean;
-    initialNextSeq: number;
   }): Promise<ActiveManagedSession> => {
     const allowedAlwaysTools = new Set<string>();
     const authorizeToolCall = buildToolAuthorizer(
@@ -1597,6 +1631,7 @@ export async function serveAcpOverChannel(
 
       const managed: ActiveManagedSession = {
         sessionId: params.sessionId,
+        lease: params.lease,
         cwd: params.sessionCwd,
         selectedTools: params.selectedTools,
         workspaceRoot,
@@ -1624,13 +1659,20 @@ export async function serveAcpOverChannel(
         selectedEffort: params.selectedEffort,
         hasCompletedTurn: params.hasCompletedTurn,
         latestTurnTokens: null,
-        nextSeq: params.initialNextSeq,
         allowedAlwaysTools,
         activeTurnAbort: null,
         pendingUpdates: Promise.resolve(),
         disposed: false,
       };
 
+      if (connectionClosed || !params.lease.isCurrent()) {
+        throw RequestError.invalidParams("Connection closed.");
+      }
+
+      params.lease.setHooks({
+        stop: () => stopManagedSession(managed),
+        dispose: () => disposeSessionResources(managed),
+      });
       managedSessions.set(params.sessionId, managed);
       return managed;
     } catch (err) {
@@ -1707,6 +1749,7 @@ export async function serveAcpOverChannel(
         sessionCwd,
         initialTools,
       );
+      if (connectionClosed) throw RequestError.invalidParams("Connection closed.");
       const builtConfig = buildSessionConfigOptions({
         usableModels: memberModels(catalog, catalogStatus),
         toolsConfig: buildToolsConfig(initialTools),
@@ -1723,30 +1766,33 @@ export async function serveAcpOverChannel(
         toolsLocation: initialTools,
       });
 
-      try {
-        const managed = await prepareManagedSession({
-          sessionId,
-          sessionCwd,
-          selectedTools: initialTools,
-          client,
-          catalog,
-          catalogStatus,
-          selectedModel: builtConfig.selectedModel,
-          selectedEffort: builtConfig.selectedEffort,
-          hasCompletedTurn: false,
-          initialNextSeq: 0,
-        });
-        syncDshServers(managed, params.mcpServers);
-        notifyAvailableCommands(managed, client);
+      return openSession(sessionId, async (lease) => {
+        try {
+          const managed = await prepareManagedSession({
+            sessionId,
+            lease,
+            sessionCwd,
+            selectedTools: initialTools,
+            client,
+            catalog,
+            catalogStatus,
+            selectedModel: builtConfig.selectedModel,
+            selectedEffort: builtConfig.selectedEffort,
+            hasCompletedTurn: false,
+          });
+          lease.assertCurrent();
+          syncDshServers(managed, params.mcpServers);
+          notifyAvailableCommands(managed, client);
 
-        return {
-          sessionId,
-          ...(builtConfig.configOptions ? { configOptions: builtConfig.configOptions } : {}),
-        };
-      } catch (err) {
-        updateAcpSession(options.db, sessionId, { status: "error" });
-        throw err;
-      }
+          return {
+            sessionId,
+            ...(builtConfig.configOptions ? { configOptions: builtConfig.configOptions } : {}),
+          };
+        } catch (error) {
+          if (lease.isCurrent()) updateAcpSession(options.db, sessionId, { status: "error" });
+          throw error;
+        }
+      });
     })
     .onRequest("session/fork", async ({ params, client }) => {
       // DSH can also request a historical Codex message via metadata.
@@ -1761,102 +1807,143 @@ export async function serveAcpOverChannel(
       });
       if (!source) throw RequestError.resourceNotFound(params.sessionId);
       requireDshWorkspace(source.toolsLocation);
-      const nativeId = source.nativeSessionId;
-      const nativeFork = supportsNativeFork && source.pendingForkSeq === null;
-      if ((nativeFork && !nativeId) || managedSessions.get(source.id)?.activeTurnAbort) {
-        throw RequestError.invalidParams("Fork requires an idle session with saved native context.");
-      }
-      const sessionCwd = params.cwd || source.cwd;
-      const selectedTools = source.toolsLocation === "client" || source.toolsLocation === "sandbox"
-        ? source.toolsLocation : options.execCommand.tools;
-      if (options.localMode && selectedTools === "client") {
-        validateLocalClientCwd(sessionCwd, selectedTools);
-      }
-      const initialNextSeq = getNextSessionEventSeq(options.db, source.id);
-      const { models: catalog, status: catalogStatus } = await discoverModelsForCwd(
-        sessionCwd,
-        selectedTools,
-      );
-      const config = buildSessionConfigOptions({
-        usableModels: memberModels(catalog, catalogStatus),
-        preferredModel: source.model,
-        preferredEffort: source.effort,
-        toolsConfig: buildToolsConfig(selectedTools),
-      });
-      const sessionId = crypto.randomUUID();
-      const managed = await prepareManagedSession({
-        sessionId, sessionCwd, selectedTools, client, catalog, catalogStatus,
-        selectedModel: config.selectedModel, selectedEffort: config.selectedEffort,
-        hasCompletedTurn: true, initialNextSeq,
-      });
-      syncDshServers(managed, params.mcpServers);
-      try {
-        let child: OarSession | undefined;
-        if (nativeFork && nativeId) {
-          // Never retry a failed fork as a resume: it would bind the parent to the child.
-          const effective = resolveEffectiveOarModelAndEffort({
-            usableModels: catalog, selectedModel: config.selectedModel, selectedEffort: config.selectedEffort,
+
+      return await sessionManager.withIdleSession(
+        source.id,
+        "fork",
+        "Fork requires an idle session with saved native context.",
+        async () => {
+          const freshSource = getUserAcpSession(options.db, {
+            sessionId: source.id,
+            userId: options.user.id,
+            agentId: options.execCommand.agentId,
           });
-          try {
-            child = await admission.runtime.session(managed.effectiveInstallation, {
-              ...buildOarSessionOptions({
-                cwd: managed.workspaceRoot, runtime: admission.runtime,
-                installation: managed.effectiveInstallation, mcpEndpoint: managed.mcpEndpoint,
-                dshRoutes: [...(managed.clientMcpBridge?.dshRoutes.values() ?? [])],
-                tokenFileDir: managed.sessionTempDir, env: managed.extraEnv,
-                model: effective.model, effort: effective.effort, resumeNativeSessionId: nativeId,
-                enableUserQuestions: clientSupportsFormElicitation,
-              }),
-              fork: {},
+          if (!freshSource) throw RequestError.resourceNotFound(params.sessionId);
+          requireDshWorkspace(freshSource.toolsLocation);
+          const nativeId = freshSource.nativeSessionId;
+          const nativeFork = supportsNativeFork && freshSource.pendingForkSeq === null;
+          if (nativeFork && !nativeId) {
+            throw RequestError.invalidParams("Fork requires an idle session with saved native context.");
+          }
+          const sessionCwd = params.cwd || freshSource.cwd;
+          const selectedTools =
+            freshSource.toolsLocation === "client" || freshSource.toolsLocation === "sandbox"
+              ? freshSource.toolsLocation
+              : options.execCommand.tools;
+          if (options.localMode && selectedTools === "client") {
+            validateLocalClientCwd(sessionCwd, selectedTools);
+          }
+          const initialNextSeq = getNextSessionEventSeq(options.db, freshSource.id);
+          const { models: catalog, status: catalogStatus } = await discoverModelsForCwd(
+            sessionCwd,
+            selectedTools,
+          );
+          const config = buildSessionConfigOptions({
+            usableModels: memberModels(catalog, catalogStatus),
+            preferredModel: freshSource.model,
+            preferredEffort: freshSource.effort,
+            toolsConfig: buildToolsConfig(selectedTools),
+          });
+          const sessionId = crypto.randomUUID();
+          return openSession(sessionId, async (lease) => {
+            const managed = await prepareManagedSession({
+              sessionId,
+              lease,
+              sessionCwd,
+              selectedTools,
+              client,
+              catalog,
+              catalogStatus,
+              selectedModel: config.selectedModel,
+              selectedEffort: config.selectedEffort,
+              hasCompletedTurn: true,
             });
-          } catch (error) {
-            // Some ACP agents advertise capabilities only after the subprocess starts.
-            if (!(error instanceof UnsupportedOptionError && error.option === "fork")) throw error;
-          }
-        }
-        if (managed.disposed || connectionClosed) {
-          await child?.dispose();
-          throw RequestError.invalidParams("Connection closed during fork.");
-        }
-        if (child) {
-          if (!child.id || child.id === nativeId) {
-            await child.dispose();
-            throw RequestError.invalidParams("Runtime did not create an independent session.");
-          }
-          managed.oarSession = child;
-          managed.oarDirty = false;
-          attachOarSessionListeners(managed, child, client);
-        } else {
-          // Text forks open lazily like session/new. The stored cutoff survives
-          // reconnects and excludes the child's own prompts on retries.
-          if (!forkHistory(getAcpSessionEvents(options.db, source.id))) {
-            throw RequestError.invalidParams("A text fork requires a saved assistant response.");
-          }
-          managed.hasCompletedTurn = false;
-        }
-        options.db.transaction((tx) => {
-          if (getNextSessionEventSeq(tx, source.id) !== initialNextSeq) {
-            throw RequestError.invalidParams("Source changed during fork.");
-          }
-          createAcpSession(tx, {
-            id: sessionId, userId: source.userId, agentId: source.agentId,
-            cwd: sessionCwd, placement: options.execCommand.placement,
-            model: config.selectedModel, effort: config.selectedEffort, toolsLocation: selectedTools,
-            nativeSessionId: child?.id, pendingForkSeq: child ? null : initialNextSeq,
-            title: child ? source.title : "[文本分叉] " + (source.title ?? "").replace(/^\[文本分叉\] /, ""),
+            lease.assertCurrent();
+            syncDshServers(managed, params.mcpServers);
+            let child: OarSession | undefined;
+            if (nativeFork && nativeId) {
+              // Never retry a failed fork as a resume: it would bind the parent to the child.
+              const effective = resolveEffectiveOarModelAndEffort({
+                usableModels: catalog,
+                selectedModel: config.selectedModel,
+                selectedEffort: config.selectedEffort,
+              });
+              try {
+                child = await admission.runtime.session(managed.effectiveInstallation, {
+                  ...buildOarSessionOptions({
+                    cwd: managed.workspaceRoot,
+                    runtime: admission.runtime,
+                    installation: managed.effectiveInstallation,
+                    mcpEndpoint: managed.mcpEndpoint,
+                    dshRoutes: [...(managed.clientMcpBridge?.dshRoutes.values() ?? [])],
+                    tokenFileDir: managed.sessionTempDir,
+                    env: managed.extraEnv,
+                    model: effective.model,
+                    effort: effective.effort,
+                    resumeNativeSessionId: nativeId,
+                    enableUserQuestions: clientSupportsFormElicitation,
+                  }),
+                  fork: {},
+                });
+              } catch (error) {
+                // Some ACP agents advertise capabilities only after the subprocess starts.
+                if (!(error instanceof UnsupportedOptionError && error.option === "fork")) throw error;
+              }
+            }
+            if (managed.disposed || connectionClosed || !lease.isCurrent()) {
+              await child?.dispose();
+              throw RequestError.invalidParams("Connection closed during fork.");
+            }
+            if (child) {
+              if (!child.id || child.id === nativeId) {
+                await child.dispose();
+                throw RequestError.invalidParams("Runtime did not create an independent session.");
+              }
+              managed.oarSession = child;
+              managed.oarDirty = false;
+              attachOarSessionListeners(managed, child, client);
+            } else {
+              // Text forks open lazily like session/new. The stored cutoff survives
+              // reconnects and excludes the child's own prompts on retries.
+              if (!forkHistory(getAcpSessionEvents(options.db, freshSource.id))) {
+                throw RequestError.invalidParams("A text fork requires a saved assistant response.");
+              }
+              managed.hasCompletedTurn = false;
+            }
+            options.db.transaction((tx) => {
+              if (getNextSessionEventSeq(tx, freshSource.id) !== initialNextSeq) {
+                throw RequestError.invalidParams("Source changed during fork.");
+              }
+              createAcpSession(tx, {
+                id: sessionId,
+                userId: freshSource.userId,
+                agentId: freshSource.agentId,
+                cwd: sessionCwd,
+                placement: options.execCommand.placement,
+                model: config.selectedModel,
+                effort: config.selectedEffort,
+                toolsLocation: selectedTools,
+                nativeSessionId: child?.id,
+                pendingForkSeq: child ? null : initialNextSeq,
+                title: child
+                  ? freshSource.title
+                  : "[文本分叉] " + (freshSource.title ?? "").replace(/^\[文本分叉\] /, ""),
+              });
+              copyAcpSessionEvents(tx, freshSource.id, sessionId, { excludeUsageUpdates: !child });
+            });
+            notifyAvailableCommands(managed, client);
+            return {
+              sessionId,
+              configOptions: config.configOptions,
+              _meta: { "agent-share/forkMode": child ? "native" : "text" },
+            };
           });
-          copyAcpSessionEvents(tx, source.id, sessionId, { excludeUsageUpdates: !child });
-        });
-        notifyAvailableCommands(managed, client);
-        return { sessionId, configOptions: config.configOptions, _meta: { "agent-share/forkMode": child ? "native" : "text" } };
-      } catch (error) {
-        await disposeManagedSession(managed);
-        throw error;
-      }
+        },
+      );
     })
     .onRequest("session/set_config_option", async ({ params, client }) => {
       const managed = managedSessions.get(params.sessionId);
-      if (!managed || managed.disposed) {
+      if (!managed || managed.disposed || !managed.lease.isCurrent()) {
         throw RequestError.invalidParams(
           `Unknown or inactive session "${params.sessionId}".`,
         );
@@ -1867,195 +1954,214 @@ export async function serveAcpOverChannel(
         );
       }
 
-      const currentBuilt = refreshMemberConfig(managed);
-      const targetOption = currentBuilt.configOptions?.find(
-        (opt) => opt.id === params.configId,
-      );
-      if (!targetOption || targetOption.type !== "select") {
-        throw RequestError.invalidParams(
-          `Unknown configId "${params.configId}".`,
+      return await managed.lease.runBusy(async () => {
+        const currentBuilt = refreshMemberConfig(managed);
+        const targetOption = currentBuilt.configOptions?.find(
+          (opt) => opt.id === params.configId,
         );
-      }
-      if (
-        typeof params.value !== "string" ||
-        !isValidSelectOptionValue(targetOption.options, params.value)
-      ) {
-        throw RequestError.invalidParams(
-          `Invalid value "${String(params.value)}" for configId "${params.configId}".`,
-        );
-      }
-
-      if (params.configId === WORKSPACE_TOOLS_CONFIG_ID) {
-        const nextTools = params.value as "client" | "sandbox";
-        if (nextTools !== managed.selectedTools) {
-          // Validate local workspace cwd BEFORE tearing down the active tools backend.
-          if (nextTools === "client" && options.localMode) {
-            validateLocalClientCwd(managed.cwd, "client");
-          }
-
-          // Cleanly dispose any existing OAR session and never reuse nativeSessionId
-          // across workspace boundary switches.
-          if (managed.oarSession) {
-            managed.unsubscribeEvents();
-            managed.unsubscribeRawEvents();
-            managed.unsubscribeEvents = () => {};
-            managed.unsubscribeRawEvents = () => {};
-            const oldOar = managed.oarSession;
-            managed.oarSession = null;
-            await oldOar.abort().catch(() => {});
-            await oldOar.dispose().catch(() => {});
-          }
-          managed.pendingResumeNativeSessionId = undefined;
-          managed.oarDirty = true;
-
-          // Cleanly tear down previous tools MCP server/bridge and inside MCP relay.
-          if (managed.clientMcpBridge) {
-            managed.clientMcpBridge.abortInFlight();
-            await managed.clientMcpBridge.close().catch(() => {});
-            managed.clientMcpBridge = undefined;
-          }
-          if (managed.sandboxMcpServer) {
-            await managed.sandboxMcpServer.close().catch(() => {});
-            managed.sandboxMcpServer = undefined;
-          }
-          if (managed.mcpRelay) {
-            await managed.mcpRelay.close().catch(() => {});
-            managed.mcpRelay = undefined;
-          }
-
-          if (!managed.sessionTempDir) {
-            managed.sessionTempDir = fs.mkdtempSync(
-              path.join(os.tmpdir(), "agent-remote-sess-"),
-            );
-            if (process.platform !== "win32") {
-              fs.chmodSync(managed.sessionTempDir, 0o700);
-            }
-          }
-
-          const nextBackend = await startToolsBackend({
-            sessionId: managed.sessionId,
-            sessionCwd: managed.cwd,
-            tools: nextTools,
-            sessionTempDir: managed.sessionTempDir,
-            authorizeToolCall: managed.authorizeToolCall,
-            executeBash: buildTerminalBashExecutor(
-              managed.sessionId,
-              managed.cwd,
-              client,
-            ),
-            existingClientStubDir: managed.clientStubDir,
-          });
-
-          let nextEffectiveInstallation: AvailableInstallation = admission.installation;
-          let nextExtraEnv: Record<string, string | null> | undefined;
-          let nextMcpRelay: HostUnixRelay | undefined;
-
-          if (options.execCommand.placement === "inside") {
-            if (
-              !managed.sessionTempDir ||
-              !managed.proxySocketPath ||
-              !managed.proxyToken ||
-              !managed.proxyProvider
-            ) {
-              throw new Error("Missing inside sandbox relay context for workspace switch.");
-            }
-            const insideCfg = await configureInsideToolsRelay({
-              sessionTempDir: managed.sessionTempDir,
-              workspaceRoot: nextBackend.workspaceRoot,
-              proxySocketPath: managed.proxySocketPath,
-              proxyToken: managed.proxyToken,
-              proxyProvider: managed.proxyProvider,
-              mcpPortForRelay: nextBackend.mcpPortForRelay,
-              mcpEndpoint: nextBackend.mcpEndpoint,
-            });
-            nextMcpRelay = insideCfg.mcpRelay;
-            nextEffectiveInstallation = insideCfg.effectiveInstallation;
-            nextExtraEnv = insideCfg.extraEnv;
-          }
-
-          managed.selectedTools = nextTools;
-          managed.workspaceRoot = nextBackend.workspaceRoot;
-          managed.clientStubDir = nextBackend.clientStubDir;
-          managed.clientMcpBridge = nextBackend.clientMcpBridge;
-          managed.sandboxMcpServer = nextBackend.sandboxMcpServer;
-          managed.mcpEndpoint = nextBackend.mcpEndpoint;
-          managed.mcpRelay = nextMcpRelay;
-          managed.effectiveInstallation = nextEffectiveInstallation;
-          managed.extraEnv = nextExtraEnv;
-          managed.oarDirty = true;
-
-          updateAcpSession(options.db, managed.sessionId, {
-            toolsLocation: nextTools,
-            nativeSessionId: null,
-          });
+        if (!targetOption || targetOption.type !== "select") {
+          throw RequestError.invalidParams(
+            `Unknown configId "${params.configId}".`,
+          );
+        }
+        if (
+          typeof params.value !== "string" ||
+          !isValidSelectOptionValue(targetOption.options, params.value)
+        ) {
+          throw RequestError.invalidParams(
+            `Invalid value "${String(params.value)}" for configId "${params.configId}".`,
+          );
         }
 
+        if (params.configId === WORKSPACE_TOOLS_CONFIG_ID) {
+          const nextTools = params.value as "client" | "sandbox";
+          if (nextTools !== managed.selectedTools) {
+            // Validate local workspace cwd BEFORE tearing down the active tools backend.
+            if (nextTools === "client" && options.localMode) {
+              validateLocalClientCwd(managed.cwd, "client");
+            }
+
+            // Cleanly dispose any existing OAR session and never reuse nativeSessionId
+            // across workspace boundary switches.
+            if (managed.oarSession) {
+              managed.unsubscribeEvents();
+              managed.unsubscribeRawEvents();
+              managed.unsubscribeEvents = () => {};
+              managed.unsubscribeRawEvents = () => {};
+              const oldOar = managed.oarSession;
+              managed.oarSession = null;
+              await oldOar.abort().catch(() => {});
+              await oldOar.dispose().catch(() => {});
+            }
+            managed.lease.assertCurrent("Session closed.");
+            managed.pendingResumeNativeSessionId = undefined;
+            managed.oarDirty = true;
+
+            // Cleanly tear down previous tools MCP server/bridge and inside MCP relay.
+            if (managed.clientMcpBridge) {
+              managed.clientMcpBridge.abortInFlight();
+              await managed.clientMcpBridge.close().catch(() => {});
+              managed.clientMcpBridge = undefined;
+            }
+            if (managed.sandboxMcpServer) {
+              await managed.sandboxMcpServer.close().catch(() => {});
+              managed.sandboxMcpServer = undefined;
+            }
+            if (managed.mcpRelay) {
+              await managed.mcpRelay.close().catch(() => {});
+              managed.mcpRelay = undefined;
+            }
+            managed.lease.assertCurrent("Session closed.");
+
+            if (!managed.sessionTempDir) {
+              managed.sessionTempDir = fs.mkdtempSync(
+                path.join(os.tmpdir(), "agent-remote-sess-"),
+              );
+              if (process.platform !== "win32") {
+                fs.chmodSync(managed.sessionTempDir, 0o700);
+              }
+            }
+
+            const nextBackend = await startToolsBackend({
+              sessionId: managed.sessionId,
+              sessionCwd: managed.cwd,
+              tools: nextTools,
+              sessionTempDir: managed.sessionTempDir,
+              authorizeToolCall: managed.authorizeToolCall,
+              executeBash: buildTerminalBashExecutor(
+                managed.sessionId,
+                managed.cwd,
+                client,
+              ),
+              existingClientStubDir: managed.clientStubDir,
+            });
+
+            let nextEffectiveInstallation: AvailableInstallation = admission.installation;
+            let nextExtraEnv: Record<string, string | null> | undefined;
+            let nextMcpRelay: HostUnixRelay | undefined;
+
+            try {
+              if (!managed.lease.isCurrent() || connectionClosed) {
+                throw RequestError.invalidParams("Session closed.");
+              }
+              if (options.execCommand.placement === "inside") {
+                if (
+                  !managed.sessionTempDir ||
+                  !managed.proxySocketPath ||
+                  !managed.proxyToken ||
+                  !managed.proxyProvider
+                ) {
+                  throw new Error("Missing inside sandbox relay context for workspace switch.");
+                }
+                const insideCfg = await configureInsideToolsRelay({
+                  sessionTempDir: managed.sessionTempDir,
+                  workspaceRoot: nextBackend.workspaceRoot,
+                  proxySocketPath: managed.proxySocketPath,
+                  proxyToken: managed.proxyToken,
+                  proxyProvider: managed.proxyProvider,
+                  mcpPortForRelay: nextBackend.mcpPortForRelay,
+                  mcpEndpoint: nextBackend.mcpEndpoint,
+                });
+                nextMcpRelay = insideCfg.mcpRelay;
+                nextEffectiveInstallation = insideCfg.effectiveInstallation;
+                nextExtraEnv = insideCfg.extraEnv;
+              }
+              if (!managed.lease.isCurrent() || connectionClosed) {
+                throw RequestError.invalidParams("Session closed.");
+              }
+            } catch (err) {
+              await nextBackend.clientMcpBridge?.close().catch(() => {});
+              await nextBackend.sandboxMcpServer?.close().catch(() => {});
+              await nextMcpRelay?.close().catch(() => {});
+              throw err;
+            }
+
+            managed.selectedTools = nextTools;
+            managed.workspaceRoot = nextBackend.workspaceRoot;
+            managed.clientStubDir = nextBackend.clientStubDir;
+            managed.clientMcpBridge = nextBackend.clientMcpBridge;
+            managed.sandboxMcpServer = nextBackend.sandboxMcpServer;
+            managed.mcpEndpoint = nextBackend.mcpEndpoint;
+            managed.mcpRelay = nextMcpRelay;
+            managed.effectiveInstallation = nextEffectiveInstallation;
+            managed.extraEnv = nextExtraEnv;
+            managed.oarDirty = true;
+
+            updateAcpSession(options.db, managed.sessionId, {
+              toolsLocation: nextTools,
+              nativeSessionId: null,
+            });
+          }
+
+          const updatedBuilt = refreshMemberConfig(managed);
+          return {
+            configOptions: updatedBuilt.configOptions ?? [],
+          };
+        }
+
+        const nextModel =
+          params.configId === MODEL_CONFIG_ID ? params.value : managed.selectedModel;
+        const nextEffort =
+          params.configId === REASONING_EFFORT_CONFIG_ID
+            ? params.value
+            : managed.selectedEffort;
+
+        const prevEffective = resolveEffectiveOarModelAndEffort({
+          usableModels: managed.catalog,
+          selectedModel: managed.selectedModel,
+          selectedEffort: managed.selectedEffort,
+        });
+        const nextEffective = resolveEffectiveOarModelAndEffort({
+          usableModels: managed.catalog,
+          selectedModel: nextModel,
+          selectedEffort: nextEffort,
+        });
+
+        managed.selectedModel = nextModel;
+        managed.selectedEffort = nextEffort;
+
+        if (managed.oarSession === null) {
+          managed.oarDirty = true;
+        } else if (
+          prevEffective.model !== nextEffective.model ||
+          prevEffective.effort !== nextEffective.effort
+        ) {
+          if (!managed.oarDirty && typeof managed.oarSession.configure === "function") {
+            // A failed or pending switch must never leave the old model reusable.
+            const configuring = managed.oarSession;
+            managed.oarDirty = true;
+            const outcome = await managed.oarSession.configure({
+              ...(nextEffective.model !== undefined ? { model: nextEffective.model } : {}),
+              effort: nextEffective.effort ?? null,
+            });
+            managed.lease.assertCurrent("Session closed.");
+            if (managed.oarSession === configuring && managed.selectedModel === nextModel) {
+              managed.oarDirty = outcome.kind !== "accepted";
+            }
+          } else {
+            // Defer subprocess reopen until next session/prompt so consecutive
+            // model + reasoning_effort changes coalesce into a single reopen.
+            managed.oarDirty = true;
+          }
+        }
+
+        managed.lease.assertCurrent("Session closed.");
+        updateAcpSession(options.db, managed.sessionId, {
+          model: nextModel ?? null,
+          effort: nextEffort ?? null,
+          ...(managed.oarSession ? { nativeSessionId: managed.oarSession.id } : {}),
+        });
+
         const updatedBuilt = refreshMemberConfig(managed);
+
         return {
           configOptions: updatedBuilt.configOptions ?? [],
         };
-      }
-
-      const nextModel =
-        params.configId === MODEL_CONFIG_ID ? params.value : managed.selectedModel;
-      const nextEffort =
-        params.configId === REASONING_EFFORT_CONFIG_ID
-          ? params.value
-          : managed.selectedEffort;
-
-      const prevEffective = resolveEffectiveOarModelAndEffort({
-        usableModels: managed.catalog,
-        selectedModel: managed.selectedModel,
-        selectedEffort: managed.selectedEffort,
-      });
-      const nextEffective = resolveEffectiveOarModelAndEffort({
-        usableModels: managed.catalog,
-        selectedModel: nextModel,
-        selectedEffort: nextEffort,
-      });
-
-      managed.selectedModel = nextModel;
-      managed.selectedEffort = nextEffort;
-
-      if (managed.oarSession === null) {
-        managed.oarDirty = true;
-      } else if (
-        prevEffective.model !== nextEffective.model ||
-        prevEffective.effort !== nextEffective.effort
-      ) {
-        if (!managed.oarDirty && typeof managed.oarSession.configure === "function") {
-          // A failed or pending switch must never leave the old model reusable.
-          const configuring = managed.oarSession;
-          managed.oarDirty = true;
-          const outcome = await managed.oarSession.configure({
-            ...(nextEffective.model !== undefined ? { model: nextEffective.model } : {}),
-            effort: nextEffective.effort ?? null,
-          });
-          if (managed.oarSession === configuring && managed.selectedModel === nextModel) {
-            managed.oarDirty = outcome.kind !== "accepted";
-          }
-        } else {
-          // Defer subprocess reopen until next session/prompt so consecutive
-          // model + reasoning_effort changes coalesce into a single reopen.
-          managed.oarDirty = true;
-        }
-      }
-
-      updateAcpSession(options.db, managed.sessionId, {
-        model: nextModel ?? null,
-        effort: nextEffort ?? null,
-        ...(managed.oarSession ? { nativeSessionId: managed.oarSession.id } : {}),
-      });
-
-      const updatedBuilt = refreshMemberConfig(managed);
-
-      return {
-        configOptions: updatedBuilt.configOptions ?? [],
-      };
+      }, `Session "${params.sessionId}" is currently busy.`);
     })
     .onRequest("session/prompt", async ({ params, signal, client }) => {
       const managed = managedSessions.get(params.sessionId);
-      if (!managed || managed.disposed) {
+      if (!managed || managed.disposed || !managed.lease.isCurrent()) {
         const row = getUserAcpSession(options.db, {
           sessionId: params.sessionId,
           userId: options.user.id,
@@ -2070,171 +2176,179 @@ export async function serveAcpOverChannel(
       }
 
       if (managed.activeTurnAbort) throw RequestError.invalidParams("Session already has an active turn.");
-      refreshMemberConfig(managed, client);
-      const { text: promptText, images: rawPromptImages } = extractPromptBlocks(
-        params.prompt,
-        {
-          supportsImages: supportsImagePrompt,
-          agentId: options.execCommand.agentId,
-          placement: options.execCommand.placement,
-        },
-      );
-      if (!promptText && rawPromptImages.length === 0) {
-        throw RequestError.invalidParams("Prompt must contain at least one text or image block.");
-      }
 
-      const row = getUserAcpSession(options.db, {
-        sessionId: managed.sessionId, userId: options.user.id, agentId: options.execCommand.agentId,
-      });
-      if (!row) throw RequestError.resourceNotFound(managed.sessionId);
-      const history = row.pendingForkSeq === null ? undefined
-        : forkHistory(getAcpSessionEvents(options.db, row.id, row.pendingForkSeq));
-      if (row.pendingForkSeq !== null && !history) throw RequestError.invalidParams("Fork history is unavailable.");
-
-      const decodedImages = decodePromptImages(rawPromptImages);
-
-      const turnAbort = new AbortController();
-      managed.activeTurnAbort = turnAbort;
-      const onReqAbort = () => turnAbort.abort();
-      signal.addEventListener("abort", onReqAbort, { once: true });
-
-      try {
-        managed.latestTurnTokens = null;
-        const liveOarSession = await ensureLiveOarSession(managed, client);
-        // A slow runtime open may overlap an admin revocation.
+      return await managed.lease.runBusy(async () => {
+        if (signal.aborted) return { stopReason: "cancelled" as const };
         refreshMemberConfig(managed, client);
-        if (managed.oarDirty) throw RequestError.invalidParams("Model access changed. Retry the prompt.");
-        if (decodedImages.length > 0 && !liveOarSession.capabilities.images) {
-          throw RequestError.invalidParams(
-            `Agent "${options.execCommand.agentId}" does not support image prompts in placement "${options.execCommand.placement}".`,
-          );
-        }
-
-        const promptImages = writePromptImages(managed, decodedImages);
-        const historyText =
-          promptText ||
-          (promptImages.length === 1 ? "[Image]" : `[${promptImages.length} images]`);
-
-        // Persist user message chunk in acpSessionEvents (not re-sent as agent output,
-        // only stored for session/load history replay).
-        const userSeq = managed.nextSeq++;
-        appendAcpSessionEvent(options.db, {
-          sessionId: managed.sessionId,
-          seq: userSeq,
-          update: {
-            sessionUpdate: "user_message_chunk",
-            content: {
-              type: "text",
-              text: historyText,
-            },
+        const { text: promptText, images: rawPromptImages } = extractPromptBlocks(
+          params.prompt,
+          {
+            supportsImages: supportsImagePrompt,
+            agentId: options.execCommand.agentId,
+            placement: options.execCommand.placement,
           },
-        });
+        );
+        if (!promptText && rawPromptImages.length === 0) {
+          throw RequestError.invalidParams("Prompt must contain at least one text or image block.");
+        }
 
-        const promptInput = history
-          ? withForkHistory(history, promptText || historyText)
-          : promptText;
-        const run = await promptAndWait(liveOarSession, promptInput, {
-          signal: turnAbort.signal,
-          ...(promptImages.length > 0 ? { images: promptImages } : {}),
+        const row = getUserAcpSession(options.db, {
+          sessionId: managed.sessionId, userId: options.user.id, agentId: options.execCommand.agentId,
         });
+        if (!row) throw RequestError.resourceNotFound(managed.sessionId);
+        const history = row.pendingForkSeq === null ? undefined
+          : forkHistory(getAcpSessionEvents(options.db, row.id, row.pendingForkSeq));
+        if (row.pendingForkSeq !== null && !history) throw RequestError.invalidParams("Fork history is unavailable.");
 
-        await managed.pendingUpdates;
-        if (
-          promptImages.length > 0 &&
-          run.kind === "rejected" &&
-          run.code === "unsupported"
-        ) {
-          for (const item of promptImages) {
-            fs.rmSync(item.path, { force: true });
-          }
-          throw RequestError.invalidParams(
-            run.reason ||
+        const decodedImages = decodePromptImages(rawPromptImages);
+
+        const turnAbort = new AbortController();
+        managed.activeTurnAbort = turnAbort;
+        const onReqAbort = () => turnAbort.abort();
+        signal.addEventListener("abort", onReqAbort, { once: true });
+
+        try {
+          managed.latestTurnTokens = null;
+          const liveOarSession = await ensureLiveOarSession(managed, client);
+          managed.lease.assertCurrent("Session closed.");
+          // promptAndWait submits input before observing abort. A cancel during
+          // startup must not write history, materialize images, or send the turn.
+          if (turnAbort.signal.aborted) return { stopReason: "cancelled" as const };
+          // A slow runtime open may overlap an admin revocation.
+          refreshMemberConfig(managed, client);
+          if (managed.oarDirty) throw RequestError.invalidParams("Model access changed. Retry the prompt.");
+          if (decodedImages.length > 0 && !liveOarSession.capabilities.images) {
+            throw RequestError.invalidParams(
               `Agent "${options.execCommand.agentId}" does not support image prompts in placement "${options.execCommand.placement}".`,
-          );
-        }
-        managed.hasCompletedTurn = true;
+            );
+          }
 
-        const existingRow = getUserAcpSession(options.db, {
-          sessionId: managed.sessionId,
-          userId: options.user.id,
-          agentId: options.execCommand.agentId,
-        });
-        const autoTitle = !existingRow?.title ? deriveSessionTitle(historyText) : undefined;
-        updateAcpSession(options.db, managed.sessionId, {
-          nativeSessionId: liveOarSession.id,
-          ...(history && run.kind === "ended" && run.outcome.kind === "completed" ? { pendingForkSeq: null } : {}),
-          ...(autoTitle ? { title: autoTitle } : {}),
-        });
-        if (autoTitle) {
-          await client
-            .notify("session/update", {
-              sessionId: managed.sessionId,
-              update: {
-                sessionUpdate: "session_info_update",
-                title: autoTitle,
-                updatedAt: new Date().toISOString(),
+          const promptImages = writePromptImages(managed, decodedImages);
+          const historyText =
+            promptText ||
+            (promptImages.length === 1 ? "[Image]" : `[${promptImages.length} images]`);
+
+          // Persist user message chunk in acpSessionEvents (not re-sent as agent output,
+          // only stored for session/load history replay).
+          managed.lease.assertCurrent("Session closed.");
+          appendAcpSessionEvent(options.db, {
+            sessionId: managed.sessionId,
+            update: {
+              sessionUpdate: "user_message_chunk",
+              content: {
+                type: "text",
+                text: historyText,
               },
-            })
-            .catch(() => {});
-        }
+            },
+          });
 
-        if (
-          run.kind === "ended" &&
-          run.outcome.kind === "failed" &&
-          run.outcome.failure === "quota"
-        ) {
-          if (typeof admission.runtime.accountUsage === "function") {
-            cachedQuotaPools = null;
+          const promptInput = history
+            ? withForkHistory(history, promptText || historyText)
+            : promptText;
+          const run = await promptAndWait(liveOarSession, promptInput, {
+            signal: turnAbort.signal,
+            ...(promptImages.length > 0 ? { images: promptImages } : {}),
+          });
+
+          await managed.pendingUpdates;
+          if (
+            promptImages.length > 0 &&
+            run.kind === "rejected" &&
+            run.code === "unsupported"
+          ) {
+            for (const item of promptImages) {
+              fs.rmSync(item.path, { force: true });
+            }
+            throw RequestError.invalidParams(
+              run.reason ||
+                `Agent "${options.execCommand.agentId}" does not support image prompts in placement "${options.execCommand.placement}".`,
+            );
+          }
+          managed.lease.assertCurrent("Session closed.");
+          managed.hasCompletedTurn = true;
+
+          const existingRow = getUserAcpSession(options.db, {
+            sessionId: managed.sessionId,
+            userId: options.user.id,
+            agentId: options.execCommand.agentId,
+          });
+          const autoTitle = !existingRow?.title ? deriveSessionTitle(historyText) : undefined;
+          updateAcpSession(options.db, managed.sessionId, {
+            nativeSessionId: liveOarSession.id,
+            ...(history && run.kind === "ended" && run.outcome.kind === "completed" ? { pendingForkSeq: null } : {}),
+            ...(autoTitle ? { title: autoTitle } : {}),
+          });
+          if (autoTitle) {
             await client
-              .notify("quota/status_update", { pools: await readQuotaPools(true) })
+              .notify("session/update", {
+                sessionId: managed.sessionId,
+                update: {
+                  sessionUpdate: "session_info_update",
+                  title: autoTitle,
+                  updatedAt: new Date().toISOString(),
+                },
+              })
               .catch(() => {});
           }
-          throw new RequestError(
-            -32003,
-            run.outcome.reason || "Quota exceeded",
-            {
-              poolId: options.execCommand.agentId,
-              ...(run.outcome.resetsAt ? { resetsAt: run.outcome.resetsAt } : {}),
-              ...(run.outcome.rateLimitType
-                ? { rateLimitType: run.outcome.rateLimitType }
-                : {}),
-            },
-          );
-        }
 
-        let stopReason: StopReason = "end_turn";
-        if (run.kind === "interrupted") {
-          stopReason = "cancelled";
-        } else if (run.kind === "rejected") {
-          stopReason = "refusal";
-        } else if (run.kind === "ended") {
-          if (run.outcome.kind === "aborted") {
-            stopReason = "cancelled";
-          } else if (run.outcome.kind === "failed") {
-            stopReason = "refusal";
-          }
-        }
-
-        let rawTokens: TokenTotals | null = managed.latestTurnTokens;
-        if (!rawTokens && typeof liveOarSession.usage === "function") {
-          try {
-            const usageRes = await liveOarSession.usage();
-            if (usageRes.value.total) {
-              rawTokens = usageRes.value.total;
+          if (
+            run.kind === "ended" &&
+            run.outcome.kind === "failed" &&
+            run.outcome.failure === "quota"
+          ) {
+            if (typeof admission.runtime.accountUsage === "function") {
+              cachedQuotaPools = null;
+              await client
+                .notify("quota/status_update", { pools: await readQuotaPools(true) })
+                .catch(() => {});
             }
-          } catch {
-            // Best-effort usage read; never fail a completed turn.
+            throw new RequestError(
+              -32003,
+              run.outcome.reason || "Quota exceeded",
+              {
+                poolId: options.execCommand.agentId,
+                ...(run.outcome.resetsAt ? { resetsAt: run.outcome.resetsAt } : {}),
+                ...(run.outcome.rateLimitType
+                  ? { rateLimitType: run.outcome.rateLimitType }
+                  : {}),
+              },
+            );
+          }
+
+          let stopReason: StopReason = "end_turn";
+          if (run.kind === "interrupted") {
+            stopReason = "cancelled";
+          } else if (run.kind === "rejected") {
+            stopReason = "refusal";
+          } else if (run.kind === "ended") {
+            if (run.outcome.kind === "aborted") {
+              stopReason = "cancelled";
+            } else if (run.outcome.kind === "failed") {
+              stopReason = "refusal";
+            }
+          }
+
+          let rawTokens: TokenTotals | null = managed.latestTurnTokens;
+          if (!rawTokens && typeof liveOarSession.usage === "function") {
+            try {
+              const usageRes = await liveOarSession.usage();
+              if (usageRes.value.total) {
+                rawTokens = usageRes.value.total;
+              }
+            } catch {
+              // Best-effort usage read; never fail a completed turn.
+            }
+          }
+          const usage = rawTokens ? translateOarTokenTotalsToAcpUsage(rawTokens) : undefined;
+
+          return { stopReason, ...(usage ? { usage } : {}) };
+        } finally {
+          signal.removeEventListener("abort", onReqAbort);
+          if (managed.activeTurnAbort === turnAbort) {
+            managed.activeTurnAbort = null;
           }
         }
-        const usage = rawTokens ? translateOarTokenTotalsToAcpUsage(rawTokens) : undefined;
-
-        return { stopReason, ...(usage ? { usage } : {}) };
-      } finally {
-        signal.removeEventListener("abort", onReqAbort);
-        if (managed.activeTurnAbort === turnAbort) {
-          managed.activeTurnAbort = null;
-        }
-      }
+      }, `Session "${params.sessionId}" is currently busy.`);
     })
     .onNotification("session/cancel", async ({ params }) => {
       const managed = managedSessions.get(params.sessionId);
@@ -2260,33 +2374,13 @@ export async function serveAcpOverChannel(
       if (!row) {
         throw RequestError.resourceNotFound(params.sessionId);
       }
-
       requireDshWorkspace(row.toolsLocation);
-      const historyUpdates = getAcpSessionEvents(options.db, row.id);
-      let lastUsageUpdateIdx = -1;
-      for (let i = historyUpdates.length - 1; i >= 0; i--) {
-        if (historyUpdates[i]?.sessionUpdate === "usage_update") {
-          lastUsageUpdateIdx = i;
-          break;
-        }
-      }
-      for (let i = 0; i < historyUpdates.length; i++) {
-        const update = historyUpdates[i]!;
-        if (update.sessionUpdate === "usage_update" && i !== lastUsageUpdateIdx) {
-          continue;
-        }
-        await client.notify("session/update", {
-          sessionId: row.id,
-          update,
-        });
-      }
 
       const restored = await restoreManagedSession(
         row,
         { cwd: params.cwd, mcpServers: params.mcpServers },
         client,
-        row.pendingForkSeq === null &&
-          historyUpdates.some((u) => u.sessionUpdate !== "usage_update"),
+        { replayHistory: true },
       );
       return restored.configOptions ? { configOptions: restored.configOptions } : {};
     })
@@ -2299,15 +2393,13 @@ export async function serveAcpOverChannel(
       if (!row) {
         throw RequestError.resourceNotFound(params.sessionId);
       }
-
       requireDshWorkspace(row.toolsLocation);
-      const hasHistory =
-        row.pendingForkSeq === null && hasAcpSessionHistory(options.db, row.id);
+
       const restored = await restoreManagedSession(
         row,
         { cwd: params.cwd, mcpServers: params.mcpServers },
         client,
-        hasHistory,
+        { replayHistory: false },
       );
       return restored.configOptions ? { configOptions: restored.configOptions } : {};
     })
@@ -2320,10 +2412,8 @@ export async function serveAcpOverChannel(
       if (!row) {
         throw RequestError.resourceNotFound(params.sessionId);
       }
-      const managed = managedSessions.get(row.id);
-      if (managed) {
-        await disposeManagedSession(managed);
-      }
+      // Includes an in-progress restore even before the runtime is attached.
+      await connectionLeases.get(row.id)?.evict();
       return {};
     })
     .onRequest("session/delete", async ({ params }) => {
@@ -2335,22 +2425,25 @@ export async function serveAcpOverChannel(
       if (!row) {
         throw RequestError.resourceNotFound(params.sessionId);
       }
-      const managed = managedSessions.get(row.id);
-      if (managed) {
-        await disposeManagedSession(managed);
-      }
-      deleteUserAcpSession(options.db, {
-        sessionId: row.id,
-        userId: options.user.id,
-        agentId: options.execCommand.agentId,
-      });
-      const stubDir = path.resolve(
-        options.dataDir,
-        "client-stubs",
-        options.user.id,
+      await sessionManager.withIdleSession(
         row.id,
+        "delete",
+        `Session "${row.id}" is currently busy.`,
+        async () => {
+          deleteUserAcpSession(options.db, {
+            sessionId: row.id,
+            userId: options.user.id,
+            agentId: options.execCommand.agentId,
+          });
+          const stubDir = path.resolve(
+            options.dataDir,
+            "client-stubs",
+            options.user.id,
+            row.id,
+          );
+          fs.rmSync(stubDir, { recursive: true, force: true });
+        },
       );
-      fs.rmSync(stubDir, { recursive: true, force: true });
       return {};
     })
     .onRequest("session/set_title", async ({ params, client }) => {
@@ -2380,23 +2473,83 @@ export async function serveAcpOverChannel(
       return { title: normalized };
     });
 
+  async function replaySessionHistory(
+    sessionId: string,
+    client: AgentContext,
+    isStillValid: () => boolean,
+  ): Promise<SessionUpdate[]> {
+    const historyUpdates = getAcpSessionEvents(options.db, sessionId);
+    let lastUsageUpdateIdx = -1;
+    for (let i = historyUpdates.length - 1; i >= 0; i--) {
+      if (historyUpdates[i]?.sessionUpdate === "usage_update") {
+        lastUsageUpdateIdx = i;
+        break;
+      }
+    }
+    for (let i = 0; i < historyUpdates.length; i++) {
+      if (!isStillValid()) {
+        throw RequestError.invalidParams("Session closed.");
+      }
+      const update = historyUpdates[i]!;
+      if (update.sessionUpdate === "usage_update" && i !== lastUsageUpdateIdx) {
+        continue;
+      }
+      await client.notify("session/update", {
+        sessionId,
+        update,
+      });
+    }
+    if (!isStillValid()) {
+      throw RequestError.invalidParams("Session closed.");
+    }
+    return historyUpdates;
+  }
+
   async function restoreManagedSession(
     row: StoredAcpSessionRow,
     params: { cwd?: string; mcpServers?: unknown },
     client: AgentContext,
-    hasCompletedTurn: boolean,
+    opts: { replayHistory: boolean },
   ): Promise<{
     managed: ActiveManagedSession;
     configOptions: ReturnType<typeof buildSessionConfigOptions>["configOptions"];
   }> {
-    let managed = managedSessions.get(row.id);
-    let configOptions = managed ? refreshMemberConfig(managed).configOptions : undefined;
+    const existing = managedSessions.get(row.id);
+    if (existing && !existing.disposed && existing.lease.isCurrent()) {
+      return await existing.lease.runBusy(async () => {
+        if (opts.replayHistory) {
+          await replaySessionHistory(row.id, client, () => existing.lease.isCurrent() && !connectionClosed);
+        }
+        existing.lease.assertCurrent("Session closed.");
+        const configOptions = refreshMemberConfig(existing).configOptions;
+        syncDshServers(existing, params.mcpServers);
+        notifyAvailableCommands(existing, client);
+        return { managed: existing, configOptions };
+      }, `Session "${row.id}" is currently busy.`);
+    }
 
-    if (!managed) {
-      const sessionCwd = params.cwd || row.cwd;
+    return openSession(row.id, async (lease) => {
+      const freshRow = getUserAcpSession(options.db, {
+        sessionId: row.id,
+        userId: options.user.id,
+        agentId: options.execCommand.agentId,
+      });
+      if (!freshRow) {
+        throw RequestError.resourceNotFound(row.id);
+      }
+      requireDshWorkspace(freshRow.toolsLocation);
+
+      const historyUpdates = opts.replayHistory
+        ? await replaySessionHistory(freshRow.id, client, () => lease.isCurrent() && !connectionClosed)
+        : undefined;
+      const hasCompletedTurn = freshRow.pendingForkSeq === null && (historyUpdates
+        ? historyUpdates.some((u) => u.sessionUpdate !== "usage_update")
+        : hasAcpSessionHistory(options.db, freshRow.id));
+
+      const sessionCwd = params.cwd || freshRow.cwd;
       const restoredTools: "client" | "sandbox" =
-        row.toolsLocation === "sandbox" || row.toolsLocation === "client"
-          ? row.toolsLocation
+        freshRow.toolsLocation === "sandbox" || freshRow.toolsLocation === "client"
+          ? freshRow.toolsLocation
           : options.execCommand.tools;
       if (options.localMode && restoredTools === "client") {
         validateLocalClientCwd(sessionCwd, restoredTools);
@@ -2405,37 +2558,37 @@ export async function serveAcpOverChannel(
         sessionCwd,
         restoredTools,
       );
+      lease.assertCurrent("Session closed.");
       const builtConfig = buildSessionConfigOptions({
         usableModels: memberModels(catalog, catalogStatus),
-        preferredModel: row.model,
-        preferredEffort: row.effort,
+        preferredModel: freshRow.model,
+        preferredEffort: freshRow.effort,
         toolsConfig: buildToolsConfig(restoredTools),
       });
-      const nextSeq = getNextSessionEventSeq(options.db, row.id);
-      managed = await prepareManagedSession({
-        sessionId: row.id,
+      const managed = await prepareManagedSession({
+        sessionId: freshRow.id,
+        lease,
         sessionCwd,
         selectedTools: restoredTools,
         client,
-        resumeNativeSessionId: row.nativeSessionId ?? undefined,
+        resumeNativeSessionId: freshRow.nativeSessionId ?? undefined,
         catalog,
         catalogStatus,
         selectedModel: builtConfig.selectedModel,
         selectedEffort: builtConfig.selectedEffort,
         hasCompletedTurn,
-        initialNextSeq: nextSeq,
       });
-      if (builtConfig.selectedModel && row.model !== builtConfig.selectedModel) {
-        updateAcpSession(options.db, row.id, {
+      lease.assertCurrent();
+      if (builtConfig.selectedModel && freshRow.model !== builtConfig.selectedModel) {
+        updateAcpSession(options.db, freshRow.id, {
           model: builtConfig.selectedModel,
           effort: builtConfig.selectedEffort ?? null,
         });
       }
-      configOptions = builtConfig.configOptions;
-    }
-    syncDshServers(managed, params.mcpServers);
-    notifyAvailableCommands(managed, client);
-    return { managed, configOptions };
+      syncDshServers(managed, params.mcpServers);
+      notifyAvailableCommands(managed, client);
+      return { managed, configOptions: builtConfig.configOptions };
+    });
   }
 
   const isSplitTransport =
