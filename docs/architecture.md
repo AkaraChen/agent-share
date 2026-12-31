@@ -1,10 +1,76 @@
 # 架构总览
 
-`agent-remote` 是一个单二进制方案整合器：所有协议、鉴权、沙盒与工具能力均复用成熟上游库，自身只保留清晰边界的薄胶水层。
+[技术白皮书](whitepaper/README.md)介绍模型、Agent 和工作区如何分别部署。本文面向贡献者，说明各模块负责什么，以及新增能力时应该改哪一层。
+
+## 架构边界
+
+以「朋友借用我的 Codex，在他的项目里跑测试」为例。**共享端决定朋友能用哪些 Agent 和模型，使用端决定能在他的工作区执行哪些操作。** 即使双方都装了 Agent Share，这两项授权也各自独立。
+
+```mermaid
+flowchart LR
+  subgraph borrower["使用端"]
+    direction TB
+    P["Agent Share 插件"] -->|同步受管 Agent| A["DSH ACP 适配器"]
+    A -->|启动进程 · stdio| C["agent-remote connect"]
+    C -->|调用工具| W["工作区 MCP<br/>DSH 会话工具"]
+  end
+  subgraph lender["共享端"]
+    direction TB
+    S["Agent Share 插件<br/>或 Web 面板"] -->|设置成员权限| G["agent-remote serve"]
+    G -->|校验权限并打开会话| O["OAR"]
+    O -->|驱动| R["Codex 等 Agent"]
+    R -->|请求工具| G
+  end
+  borrower -->|ACP 会话| lender
+  lender -->|MCP 工具请求| borrower
+```
+
+图中是主会话使用借用方工作区的路径。`connect` 通过 SSH 把 ACP 会话请求送到 `serve`。当 Codex 请求运行测试时，网关通过同一条连接的反向通道，把 MCP 工具请求送回使用端。IP 直连和 DS Harness Remote 都能承载这条连接。
+
+| 问题 | 决策与实现位置 |
+|---|---|
+| 在 DSH 里接入哪台服务器？ | **Agent Share** 托管本机服务、管理连接和组件，刷新远程目录，只同步自己管理的 ACP 条目。使用端的启用偏好不能扩大共享端授权。 |
+| 谁管理主对话？ | **DSH 与 ACP 适配器** 处理模型选择、主会话生命周期、消息展示和审批交互。插件注册的子 Agent 另走 ACP SDK，向父会话请求审批。 |
+| 跨设备邀请授予什么？ | **DS Harness Remote** 负责网络邀请、设备认证和流。Agent Share 组合网络邀请和成员凭证，Remote 无需理解 Agent、模型或成员规则。只完成配对不会获得成员权限。 |
+| 请求能否执行？ | **agent-remote** 负责成员与模型授权、会话所有权、工作区工具桥接和执行隔离。CLI、Web 面板和平台插件共用服务端规则。 |
+| 某款 Agent 的某个版本支持什么？ | **OAR** 适配厂商 CLI、SDK、登录态和原生会话。网关读取运行时能力，将共享策略映射为 OAR 选项，并向 ACP 客户端报告结果。 |
+
+### 平台插件应当有多薄
+
+- **插件指定工作区，网关决定执行位置。** 用户要在借用方项目里工作，插件就传递这个选择。沙盒探测、静态凭据识别和启动失败处理都留在 `agent-remote`，平台插件无需识别各操作系统的隔离后端。详见[工作区入口](#agent-share-的工作区入口)。
+- **目录与授权分开。** 启动、打开设置或模型选择器、连接报错和手动刷新都可以触发同步。缓存用来展示上次看到的目录。共享者刚收回某个模型时，即使旧菜单还显示它，网关也必须按当前权限检查请求。见[目录刷新](../dsh/src/host/remote-servers.ts)和[会话网关](../agent-remote/src/acp/gateway.ts)。
+- **主会话与子 Agent 分开。** [ACP 同步模块](../dsh/src/host/acp-sync.ts)写入稳定的启动命令，并为 `SubagentProvider` 管理子进程、取消和父会话审批。主会话的消息收发与渲染交给适配器。现有[模型目录监听](../dsh/src/client/index.tsx)和[原生权限控件复用](../dsh/src/client/native-permission.tsx)是 DSH 兼容代码，新增聊天交互应在宿主或 ACP 适配器实现。
+- **工具选择与审批分开。** 适配器可通过 ACP 的 `mcpServers` 提供已授权的会话工具。调用方确认有同类工具后，可用 [`--disable-tools`](../dsh/README.md#为-acp-会话选择工作区工具) 去掉重复的内置工具。移除 `Write` 后，调用 `workspace` 的 `Write` 会失败，但其他工具仍可能写文件。DSH 工具仍按使用端会话权限执行。
+
+## 新增能力时如何选层
+
+按开闭原则审查一次改动，可以先问「明天再接第二个平台或第二款 Agent，哪些文件还要改？」优先扩展现有适配器和注册表。只有共用协议或业务规则发生变化时，才需要修改相应的核心逻辑。
+
+| 新需求 | 从哪里开始 | 如何验收 |
+|---|---|---|
+| 在 DSH 新增连接方式 | 实现并注册 [`RemoteTransport`](../dsh/src/host/remote-transport.ts)，集中处理目标地址、认证和释放。 | 切换连接方式后重新核验身份，连接关闭后释放该连接的资源。 |
+| 接入另一个平台 | 平台插件把已认证的身份映射为 `source` 与 `subject`，复用[外部成员授权](#外部成员的授权边界)。 | 两个平台使用相同主体标识时不能互认。新增平台无需在[成员规则](../agent-remote/src/db/members.ts)里识别平台名称。 |
+| 新增内置工作区工具 | 在[工具定义](../agent-remote/src/tools/index.ts)与[名称集合](../agent-remote/src/tools/selection.ts)注册，核对[审批规则](../agent-remote/src/engine/mcp-bridge.ts)。 | 验证列举、执行和拒绝审批。按名称关闭后，直接调用也不能执行。 |
+| 新增厂商能力 | 先查 OAR 的 `installedSessionCapabilities` 和会话实际能力，再在 [OAR 适配层](../agent-remote/src/engine/oar-adapter.ts)映射。缺少原生能力时优先向上游补齐。 | 覆盖支持、明确拒绝和运行时才知道结果三种情况。恢复或分叉不能绕过原有策略。 |
+| 插件配置格式变化 | 插件维护 [Schema、迁移步骤](../dsh/src/host/settings/)和[历史样本](../dsh/test/fixtures/settings/)。[通用迁移器](../packages/migrator/README.md)负责顺序迁移、校验和原子写入。 | 独立递增 `schemaVersion`，用 `bun run test:migrations` 回放历史样本并验证再次加载无需写入。服务端 SQLite 继续用 Drizzle。 |
+
+优先复用成熟实现。ACP 的消息分帧、请求关联和断连处理交给官方 SDK，工作区 MCP 服务复用 `@botiverse/oar/mcp`，SSH 通道交给 `ssh2`。本仓库负责把协议事件映射到成员、会话和审批规则。
+
+兼容代码要限定适用范围。[DSH 工具路由](../agent-remote/src/engine/dsh-mcp.ts)只接受符合约定的会话回环地址，不能为了接入新平台就允许对端指定任意目标。[Codex 审批补丁](../patches/)将 `workspace` 的 `Write`、`Edit` 和 `Bash` 交给网关统一请求审批，避免重复确认。新增兼容代码时应写明上游缺口、影响范围和可移除条件，附上能复现问题的测试。
+
+### 共享时排除个人配置的设计示例
+
+**[Issue #47](https://github.com/AkaraChen/agent-share/issues/47) 是设计示例，当前尚未提供此开关。** `outside` 会话即使用空目录启动，Agent 仍可能读取共享者的用户级 MCP、Skills、指令或记忆。工作目录、配置来源和系统沙盒分别控制不同的行为。
+
+1. **插件表达意图。** 共享者选择是否排除个人配置。DSH 和 Web 面板展示同一策略及不支持的原因，不维护按厂商划分的启动参数表。
+2. **网关执行策略。** 若共享者要求排除配置，先检查 `refusedSessionOptions.userConfiguration`，并在每次新建、恢复、分叉及重试时传入 `userConfiguration: "exclude"`。无法满足时明确拒绝，不能省略该选项重试。网关还会单独调用 `runtime.commands()` 获取斜杠命令。若无法按同样策略读取，就跳过该查询，避免把个人命令发给使用端。
+3. **OAR 处理原生差异。** 按 [OAR 0.156.0 的能力表](https://github.com/oarstack/oar/blob/v0.156.0/docs/spec/runtime-matrix.md#user-configuration)，Claude Code 和 Pi SDK 支持 `exclude`，Codex 和 Antigravity 拒绝。不要在网关里复制登录凭据或临时改写 `CODEX_HOME`。[上游实验](https://github.com/oarstack/oar/blob/v0.156.0/experiments/codex-user-configuration/README.md)发现，清理临时目录可能使原生历史索引指向已删除的路径，导致会话无法恢复。
+
+验收时应同时检查共享者的个人命令不会出现在借用端，借用端明确提供的 MCP 仍能使用，原生登录和会话恢复仍然有效。排除配置不会清除旧对话中已有的内容，也不限制进程的文件系统或网络访问。
 
 ## 模块与选型
 
-仓库为 Bun Workspaces Monorepo：核心单二进制服务端/客户端位于 `agent-remote/`，DeepSeek Harness 插件位于 `dsh/`。
+仓库使用 Bun Workspaces。`agent-remote/` 包含单二进制服务端与客户端，`dsh/` 包含 DeepSeek Harness 插件，`packages/migrator/` 提供插件间共用的配置迁移能力。
 
 | 职责 | 核心依赖 | 代码位置 |
 |---|---|---|
@@ -23,7 +89,7 @@
 ## 接缝说明（Seams）
 
 - **客户端 ↔ 服务端（SSH）**：`ssh2` 鉴权建连，主通道透传 ACP 流，反向转发把客户端本地 MCP 暴露给服务端。
-- **ACP 网关 ↔ Agent 运行时**：`@agentclientprotocol/sdk` 接管标准 ACP，直驱 `@botiverse/oar` 跑各家 CLI，事件全量落库。
+- **ACP 网关 ↔ Agent 运行时** 由 `@agentclientprotocol/sdk` 处理协议消息，`@botiverse/oar` 驱动各家 CLI 或 SDK，网关将可回放的会话事件写入 SQLite。
 - **宿主机 Agent ↔ 客户端工具**：服务端桥接经 `ssh2` 反向连回客户端 HTTP MCP，写与执行操作先弹 ACP 审批。
 - **宿主机 Agent ↔ 沙盒工具**：服务端在 MXC 隔离目录起 HTTP MCP，经本地回环给 Agent 调 6 工具。
 - **仅认 stdio 的 CLI ↔ HTTP MCP**：经内置 `__mcp-remote --no-oauth` 子命令把 HTTP MCP 桥接为 stdio。
