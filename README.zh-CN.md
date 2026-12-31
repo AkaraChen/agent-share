@@ -31,7 +31,9 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
 <p><img src="assets/guide/zh-01-install.png" alt="打开插件，添加 dsh-agent-share，然后打开 Agent Share 设置" width="100%"></p>
 
-> 需要 DSH ≥ 0.3.0-rc.1。不想自己处理版本和依赖的话，可以把这句话发给你的 DSH：
+> 需要 DSH ≥ 0.3.0-rc.1。支持 Linux（x64、ARM64）、Windows（x64）和 macOS（Apple 芯片，需使用 ARM64 版 DSH）。
+>
+> 不想自己处理版本和依赖的话，可以把这句话发给你的 DSH：
 >
 > `帮我安装并配置 dsh-agent-share 插件，说明见 https://github.com/AkaraChen/agent-share/tree/main/dsh`
 

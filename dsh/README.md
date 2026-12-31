@@ -4,6 +4,8 @@
 
 [Agent Share 技术白皮书](https://github.com/AkaraChen/agent-share/blob/main/docs/whitepaper/README.md)
 
+支持 Linux（x64、ARM64）、Windows（x64）和 macOS（Apple 芯片，需使用 ARM64 版 DSH）。
+
 在 DSH **插件管理** 中安装 `dsh-agent-share`，重载后打开 **设置 → 插件 → Agent Share**。
 
 在页面顶部可选择默认的 **平铺**（在当前页编辑），或 **组合**（按本地共享、远程接入、本机设置分页）。两种布局共用同一套配置，布局偏好保存在当前客户端。
