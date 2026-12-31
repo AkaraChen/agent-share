@@ -11,6 +11,7 @@ import {
   validateAcpExecAdmission,
   type AuthenticatedSshUser,
 } from "../acp/gateway.ts";
+import { AcpSessionManager } from "../acp/session-manager.ts";
 import {
   computeEffectiveAgents,
   probeHostAgents,
@@ -206,6 +207,7 @@ export async function startSshGatewayServer(
   };
 
   const directConnections = new Set<Connection>();
+  const sessionManager = new AcpSessionManager();
   const makeServer = (identity?: ExternalIdentity) => new Ssh2Server(
     {
       hostKeys: [hostPrivateKeyPem],
@@ -559,6 +561,7 @@ export async function startSshGatewayServer(
               const gateway = await serveAcpOverChannel({
                 channel,
                 db: options.db,
+                sessionManager,
                 user: authenticatedUser,
                 execCommand: parsedCommand,
                 dataDir: options.dataDir,

@@ -118,18 +118,35 @@ export function appendAcpSessionEvent(
   db: AppDatabase,
   input: {
     sessionId: string;
-    seq: number;
+    seq?: number;
     update: SessionUpdate;
   },
-): void {
-  db.insert(acpSessionEvents)
-    .values({
-      sessionId: input.sessionId,
-      seq: input.seq,
-      eventJson: JSON.stringify(input.update),
-      createdAt: new Date(),
-    })
-    .run();
+): number {
+  const eventJson = JSON.stringify(input.update);
+  const createdAt = new Date();
+  if (input.seq !== undefined) {
+    db.insert(acpSessionEvents)
+      .values({
+        sessionId: input.sessionId,
+        seq: input.seq,
+        eventJson,
+        createdAt,
+      })
+      .run();
+    return input.seq;
+  }
+  return db.transaction((tx) => {
+    const seq = getNextSessionEventSeq(tx, input.sessionId);
+    tx.insert(acpSessionEvents)
+      .values({
+        sessionId: input.sessionId,
+        seq,
+        eventJson,
+        createdAt,
+      })
+      .run();
+    return seq;
+  });
 }
 
 export function listUserAcpSessions(
