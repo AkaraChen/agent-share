@@ -137,6 +137,7 @@ export interface AcpGatewayOptions {
   dataDir: string;
   /** When set, runs in local direct-stdio mode (in-process host MCP for `--tools client` instead of SSH reverse tunnel). */
   localMode?: {
+    ephemeral?: boolean;
     allowHome?: boolean;
     disabledTools?: ReadonlySet<string>;
   };
@@ -1700,6 +1701,7 @@ export async function serveAcpOverChannel(
         options.enableClientTerminal && params.clientCapabilities?.terminal,
       );
       clientSupportsFormElicitation = Boolean(params.clientCapabilities?.elicitation?.form);
+      const canRestore = !options.localMode?.ephemeral;
       const advertiseSessionResume =
         !isDshClient ||
         Boolean(options.localMode) ||
@@ -1708,7 +1710,7 @@ export async function serveAcpOverChannel(
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentCapabilities: {
-          loadSession: true,
+          loadSession: canRestore,
           promptCapabilities: {
             embeddedContext: true,
             ...(supportsImagePrompt ? { image: true } : {}),
@@ -1719,7 +1721,7 @@ export async function serveAcpOverChannel(
           sessionCapabilities: {
             list: {},
             fork: {},
-            ...(advertiseSessionResume ? { resume: {} } : {}),
+            ...(canRestore && advertiseSessionResume ? { resume: {} } : {}),
             close: {},
             delete: {},
             title: {},

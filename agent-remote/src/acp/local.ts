@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -53,11 +54,22 @@ const LOCAL_USER: AuthenticatedSshUser = {
   disabledAgents: [],
 };
 
-/**
- * Starts a direct local ACP v1 server over `channel` (no SSH, no on-disk DB).
- * Reuses `serveAcpOverChannel` with an in-memory SQLite database, in-process
- * `StaticApiKeyProxy` for `--placement inside`, and in-process `serveWorkspaceMcp`.
- */
+// A probe and a conversation can cold-start together. Serialize only startup
+// using a separate SQLite lock, since Drizzle runs its own migration transaction.
+// Closing the handle (including on process exit) releases the reservation.
+function openLocalDatabase(historyDir?: string) {
+  if (!historyDir) return openDatabase(":memory:");
+  fs.mkdirSync(historyDir, { recursive: true, mode: 0o700 });
+  const lock = new Database(path.join(historyDir, "init.lock"), { create: true });
+  try {
+    lock.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;");
+    return openDatabase(path.join(historyDir, "local.db"));
+  } finally {
+    lock.close();
+  }
+}
+
+/** Direct stdio ACP. Only an explicit data directory opts in to durable history. */
 export async function startLocalAcpSession(
   options: LocalAcpOptions & { channel: AcpChannelTransport },
 ): Promise<LocalAcpSessionHandle> {
@@ -81,50 +93,17 @@ export async function startLocalAcpSession(
     placement = preferredAgentPlacement(options.agentId, computeAgentPlacement(key !== null, available));
   }
 
-  const dataDir = path.resolve(
-    options.dataDir ??
-      process.env.AGENT_REMOTE_DATA_DIR ??
-      path.join(os.tmpdir(), "agent-remote-local"),
-  );
+  const configuredDir = options.dataDir ?? process.env.AGENT_REMOTE_DATA_DIR;
+  const dataDir = path.resolve(configuredDir || path.join(os.tmpdir(), "agent-remote-local"));
+  const historyDir = configuredDir ? path.join(dataDir, "local-acp") : undefined;
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") {
     fs.chmodSync(dataDir, 0o700);
   }
 
-  const dbCtx = openDatabase(":memory:");
-  const now = new Date();
-  dbCtx.db
-    .insert(userTable)
-    .values({
-      id: LOCAL_USER.id,
-      name: LOCAL_USER.name,
-      email: "local@agent-remote.local",
-      emailVerified: true,
-      createdAt: now,
-      updatedAt: now,
-      username: LOCAL_USER.username,
-      displayUsername: LOCAL_USER.username,
-      role: LOCAL_USER.role,
-      banned: false,
-      disabledAgents: "[]",
-    })
-    .run();
-
+  const dbCtx = openLocalDatabase(historyDir);
   let proxyServer: ReturnType<typeof Bun.serve> | undefined;
   let proxyTokenStore: ReturnType<typeof createSessionProxyTokenStore> | undefined;
-
-  if (placement === "inside") {
-    proxyTokenStore = createSessionProxyTokenStore();
-    const proxyApp = createStaticApiKeyProxyApp({
-      store: proxyTokenStore,
-      allowInternalUpstreamForTests: options.allowInternalUpstreamForTests,
-    });
-    proxyServer = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: proxyApp.fetch,
-    });
-  }
 
   let closed = false;
   const closeInfra = () => {
@@ -143,6 +122,38 @@ export async function startLocalAcpSession(
   };
 
   try {
+    const now = new Date();
+    dbCtx.db
+      .insert(userTable)
+      .values({
+        id: LOCAL_USER.id,
+        name: LOCAL_USER.name,
+        email: "local@agent-remote.local",
+        emailVerified: true,
+        createdAt: now,
+        updatedAt: now,
+        username: LOCAL_USER.username,
+        displayUsername: LOCAL_USER.username,
+        role: LOCAL_USER.role,
+        banned: false,
+        disabledAgents: "[]",
+      })
+      .onConflictDoNothing({ target: userTable.id })
+      .run();
+
+    if (placement === "inside") {
+      proxyTokenStore = createSessionProxyTokenStore();
+      const proxyApp = createStaticApiKeyProxyApp({
+        store: proxyTokenStore,
+        allowInternalUpstreamForTests: options.allowInternalUpstreamForTests,
+      });
+      proxyServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: proxyApp.fetch,
+      });
+    }
+
     const gateway = await serveAcpOverChannel({
       channel: options.channel,
       sessionManager: new AcpSessionManager(),
@@ -156,10 +167,13 @@ export async function startLocalAcpSession(
       },
       dataDir,
       localMode: {
+        ephemeral: !historyDir,
         allowHome: Boolean(options.allowHome),
         disabledTools: options.disabledTools,
       },
-      extraDeniedPaths: options.extraDeniedPaths,
+      extraDeniedPaths: historyDir
+        ? [...(options.extraDeniedPaths ?? []), historyDir]
+        : options.extraDeniedPaths,
       runtimes: options.runtimes,
       probeAgents: options.probeAgents,
       resolveHostApiKey: options.resolveHostApiKey,

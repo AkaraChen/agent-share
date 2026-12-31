@@ -550,14 +550,14 @@ const localCommand = defineCommand({
     },
     "data-dir": {
       type: "string",
-      description: "Directory for local sandbox workspaces",
+      description: "Persist local ACP history and workspaces here (or set AGENT_REMOTE_DATA_DIR)",
     },
   },
   async run({ args }) {
     const agentId = args.agent?.trim();
     if (!agentId) {
       process.stderr.write(
-        "Usage: agent-remote local --agent <agentId> [--placement auto|outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home]\n",
+        "Usage: agent-remote local --agent <agentId> [--placement auto|outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home] [--data-dir <dir>]\n",
       );
       process.exit(1);
     }
