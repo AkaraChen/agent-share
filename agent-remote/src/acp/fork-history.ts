@@ -4,6 +4,20 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk";
 // never raw events, tool payloads, hidden thoughts or attachment contents.
 const MAX_HISTORY_CHARS = 24_000;
 
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function sliceTail(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (text.length <= maxUnits) return text;
+  const targetStart = text.length - maxUnits;
+  const containing = graphemeSegmenter.segment(text).containing(targetStart);
+  if (!containing) return "";
+  const start = containing.index < targetStart
+    ? containing.index + containing.segment.length
+    : containing.index;
+  return text.slice(start);
+}
+
 export function forkHistory(updates: SessionUpdate[]): string | undefined {
   const messages: { role: "user" | "assistant"; text: string }[] = [];
   let remaining = MAX_HISTORY_CHARS;
@@ -18,11 +32,15 @@ export function forkHistory(updates: SessionUpdate[]): string | undefined {
       truncated = true;
       break;
     }
-    const text = update.content.text.slice(-remaining);
-    truncated ||= text.length < update.content.text.length;
+    const text = sliceTail(update.content.text, remaining);
+    const chunkTruncated = text.length < update.content.text.length;
+    truncated ||= chunkTruncated;
     remaining -= text.length;
-    if (next?.role === role) next.text = text + next.text;
-    else messages.push({ role, text });
+    if (text) {
+      if (next?.role === role) next.text = text + next.text;
+      else messages.push({ role, text });
+    }
+    if (chunkTruncated) break;
   }
   if (!messages.some(message => message.role === "assistant")) return undefined;
   return JSON.stringify({ truncated, messages: messages.reverse() });

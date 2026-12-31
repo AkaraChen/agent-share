@@ -110,6 +110,7 @@ import {
   getAcpSessionEvents,
   getNextSessionEventSeq,
   getUserAcpSession,
+  hasAcpSessionHistory,
   listUserAcpSessions,
   updateAcpSession,
   type StoredAcpSessionRow,
@@ -2580,10 +2581,10 @@ export async function serveAcpOverChannel(
 
       const historyUpdates = opts.replayHistory
         ? await replaySessionHistory(freshRow.id, client, () => lease.isCurrent() && !connectionClosed)
-        : getAcpSessionEvents(options.db, freshRow.id);
-      const hasCompletedTurn =
-        freshRow.pendingForkSeq === null &&
-        historyUpdates.some((u) => u.sessionUpdate !== "usage_update");
+        : undefined;
+      const hasCompletedTurn = freshRow.pendingForkSeq === null && (historyUpdates
+        ? historyUpdates.some((u) => u.sessionUpdate !== "usage_update")
+        : hasAcpSessionHistory(options.db, freshRow.id));
 
       const sessionCwd = params.cwd || freshRow.cwd;
       const restoredTools: "client" | "sandbox" =
