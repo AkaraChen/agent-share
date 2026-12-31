@@ -31,7 +31,9 @@ Reload DSH, then open **Settings → Plugins → Agent Share**.
 
 <p><img src="assets/guide/en-01-install.png" alt="Open Plugins, add dsh-agent-share, and open Agent Share settings" width="100%"></p>
 
-> Requires DSH ≥ 0.3.0-rc.1. If you'd rather not deal with versions and dependencies yourself, just tell your DSH:
+> Requires DSH ≥ 0.3.0-rc.1 on Linux (x64 or ARM64), Windows (x64), or macOS (Apple silicon with ARM64 DSH).
+>
+> If you'd rather not deal with versions and dependencies yourself, just tell your DSH:
 >
 > `Install and configure the dsh-agent-share plugin. Instructions: https://github.com/AkaraChen/agent-share/tree/main/dsh`
 

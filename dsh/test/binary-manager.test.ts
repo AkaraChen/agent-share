@@ -27,6 +27,32 @@ afterEach(() => {
 });
 
 describe("BinaryManager", () => {
+  it("maps the four supported release targets to their binary names", () => {
+    expect(mapPlatformAssetName("darwin", "arm64")).toBe("agent-remote-darwin-arm64");
+    expect(mapPlatformAssetName("linux", "arm64")).toBe("agent-remote-linux-arm64");
+    expect(mapPlatformAssetName("linux", "x64")).toBe("agent-remote-linux-x64");
+    expect(mapPlatformAssetName("win32", "x64")).toBe("agent-remote-windows-x64.exe");
+  });
+
+  it("explains the macOS ARM64 requirement before requesting any release asset", async () => {
+    let requests = 0;
+    const manager = new BinaryManager({
+      dshHome: createTempDir("dsh-intel-mac-"),
+      platform: "darwin",
+      arch: "x64",
+      env: {},
+      fetchImpl: (async (_url: string) => {
+        requests++;
+        return new Response(null, { status: 404 });
+      }) as typeof fetch,
+    });
+
+    await expect(manager.ensureBinary()).rejects.toThrow(/Apple silicon.*arm64/);
+    expect(manager.getStatus().state).toBe("error");
+    expect(manager.getStatus().error).toContain("Intel Macs");
+    expect(requests).toBe(0);
+  });
+
   it("downloads from mock GitHub Release, verifies SHA256SUMS, caches, and shares concurrent downloads", async () => {
     const dshHome = createTempDir("dsh-bin-ok-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);

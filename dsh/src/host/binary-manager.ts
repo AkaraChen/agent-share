@@ -49,7 +49,9 @@ export function mapPlatformAssetName(
     return "agent-remote-darwin-arm64";
   }
   if (platform === "darwin" && arch === "x64") {
-    return "agent-remote-darwin-x64";
+    throw new Error(
+      "Agent Share for macOS requires Apple silicon and an arm64 DSH process. Intel Macs are unsupported.",
+    );
   }
   if (platform === "win32" && arch === "x64") {
     return "agent-remote-windows-x64.exe";
