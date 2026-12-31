@@ -31,6 +31,7 @@ import {
   copyAcpSessionEvents,
   createAcpSession,
   getAcpSessionEvents,
+  getUserAcpSession,
   hasAcpSessionHistory,
   serveAcpOverChannel,
   type AuthenticatedSshUser,
@@ -1289,12 +1290,18 @@ describe("gateway E2E: usage and quota", () => {
       expect(parsedSentinels).toHaveLength(0);
 
       // Resumed session still continues with saved nativeSessionId on the next prompt
+      const savedNativeId = getUserAcpSession(dbCtx.db, {
+        sessionId: created.sessionId,
+        userId: user.id,
+        agentId: runtime.id,
+      })?.nativeSessionId;
+      expect(savedNativeId).toBeTruthy();
       await conn2.clientConn.request("session/prompt", {
         sessionId: created.sessionId,
         prompt: [{ type: "text", text: "follow-up" }],
       });
       expect(openCalls).toHaveLength(2);
-      expect(openCalls[1]?.resume).toBeTruthy();
+      expect(openCalls[1]?.resume).toBe(savedNativeId!);
     } finally {
       JSON.parse = origJsonParse;
       await conn1.close();

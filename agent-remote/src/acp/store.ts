@@ -219,7 +219,11 @@ export function hasAcpSessionHistory(db: AppDatabase, sessionId: string): boolea
     .where(
       and(
         eq(acpSessionEvents.sessionId, sessionId),
-        sql`json_valid(${acpSessionEvents.eventJson}) AND json_type(${acpSessionEvents.eventJson}) = 'object' AND COALESCE(json_extract(${acpSessionEvents.eventJson}, '$.sessionUpdate'), '') != 'usage_update'`,
+        sql`CASE WHEN json_valid(${acpSessionEvents.eventJson})
+          THEN json_type(${acpSessionEvents.eventJson}) = 'object'
+            AND COALESCE(json_extract(${acpSessionEvents.eventJson}, '$.sessionUpdate'), '') != 'usage_update'
+          ELSE 0
+        END`,
       ),
     )
     .orderBy(asc(acpSessionEvents.seq))
