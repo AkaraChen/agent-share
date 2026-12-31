@@ -1,0 +1,56 @@
+{
+  "binaryVersion": "0.2.0",
+  "releaseBaseUrl": "https://github.com/AkaraChen/agent-share/releases/latest/download",
+  "sandboxFeatureEnabled": false,
+  "localServer": {
+    "enabled": false,
+    "configured": true,
+    "remoteEnabled": false,
+    "baseIp": "127.0.0.1",
+    "sshPort": 2301,
+    "webPort": 3000,
+    "exposeLocalRuntime": false,
+    "localTools": "client",
+    "preferSandboxPlacement": true
+  },
+  "remoteServers": [
+    {
+      "id": "lab-west",
+      "name": "West",
+      "enabled": false,
+      "host": "west.example.invalid",
+      "port": 2205,
+      "username": "alice",
+      "authMode": "password",
+      "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "tools": "client",
+      "placement": "outside",
+      "agents": [
+        {
+          "id": "codex",
+          "name": "Codex",
+          "installed": true,
+          "via": "executable",
+          "version": "1.0.0",
+          "agentPlacement": [
+            "outside"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "device-one",
+      "name": "Remote",
+      "enabled": false,
+      "transport": "dsh-remote-p2p",
+      "host": "dsh-remote://device-1",
+      "dshRemoteDeviceId": "device-1",
+      "username": "dsh-device",
+      "authMode": "device",
+      "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "tools": "client",
+      "placement": "outside",
+      "agents": []
+    }
+  ]
+}

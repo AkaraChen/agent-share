@@ -64,6 +64,7 @@
     "test": "bun test"
   },
   "devDependencies": {
+    "@agent-share/migrator": "workspace:*",
     "@agentclientprotocol/sdk": "^2.15.0",
     "@types/bun": "^1.5.0",
     "@types/react": "^19.3.4",

@@ -18,6 +18,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Replay the settings fixture frozen in each release tag.
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -26,6 +28,8 @@ jobs:
           bun-version: "1.5.0"
       - uses: dtolnay/rust-toolchain@stable
       - run: bun install --frozen-lockfile
+      - run: bun run --cwd packages/migrator typecheck
+      - run: bun run test:migrations
       # Use the release path so the test gateway includes its target's MXC assets.
       - run: bun run compile
       - run: bun run --cwd dsh typecheck
