@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { BinaryManager, getCachedBinaryPath } from "../src/host/binary-manager.ts";
 
 test("the verified ACP command survives upgrades, rollback and a bad cache", async () => {
@@ -28,10 +28,10 @@ test("the verified ACP command survives upgrades, rollback and a bad cache", asy
     const command = getCachedBinaryPath(dshHome, "current");
     for (const { version, file } of [first, second, first]) {
       manager.configure({ version });
-      assert.equal(manager.activateAcpBinary(), null);
+      assert.equal(await manager.activateAcpBinary(), null);
       assert.equal(await manager.restoreExistingBinary(), file);
-      assert.equal(manager.activateAcpBinary(), command);
-      assert.equal(manager.activateAcpBinary(), command);
+      assert.equal(await manager.activateAcpBinary(), command);
+      assert.equal(await manager.activateAcpBinary(), command);
       assert.equal(versionOf(command), version);
       assert.equal(manager.resolveExistingBinaryPath(), file);
     }
@@ -39,15 +39,30 @@ test("the verified ACP command survives upgrades, rollback and a bad cache", asy
     install("bun", "99.99.99");
     manager.configure({ version: "99.99.99" });
     assert.equal(await manager.restoreExistingBinary(), null);
-    assert.equal(manager.activateAcpBinary(), null);
+    assert.equal(await manager.activateAcpBinary(), null);
     assert.equal(fs.realpathSync(command), fs.realpathSync(first.file));
 
     const current = path.dirname(command);
+    const failRename = mock.method(fs.promises, "rename", async (_src: string, dest: string) => {
+      assert.equal(dest, current);
+      await fs.promises.unlink(dest);
+      throw new Error("interrupted replacement");
+    });
+    try {
+      manager.configure({ version: second.version });
+      await manager.restoreExistingBinary();
+      await assert.rejects(manager.activateAcpBinary(), /interrupted replacement/);
+    } finally {
+      failRename.mock.restore();
+    }
+    assert.equal(versionOf(command), first.version);
+    assert.deepEqual(fs.readdirSync(path.dirname(current)).filter(name => name.startsWith("current.")), []);
+
     fs.unlinkSync(current);
     fs.mkdirSync(current);
     manager.configure({ version: second.version });
     await manager.restoreExistingBinary();
-    assert.throws(() => manager.activateAcpBinary(), /not a cache link/);
+    await assert.rejects(manager.activateAcpBinary(), /not a cache link/);
     assert.ok(fs.lstatSync(current).isDirectory());
   } finally {
     fs.rmSync(dshHome, { recursive: true, force: true });

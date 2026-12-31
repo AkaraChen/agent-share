@@ -5,6 +5,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
+import { renameOverwrite } from "rename-overwrite";
+import { symlinkDir } from "symlink-dir";
 import { compareSemver, parseSemver } from "./acp-version.ts";
 import {
   DEFAULT_BINARY_VERSION,
@@ -71,43 +73,34 @@ export function getCachedBinaryPath(
   return path.join(dshHome, "cache", "agent-remote", safeVersion, filename);
 }
 
-// The ACP adapter fingerprints the command string. Publish a directory alias
-// only after version verification, leaving the versioned download untouched.
-function publishAcpCommand(file: string): string {
+// The ACP adapter fingerprints the command string. Keep its entry stable and
+// let symlink-dir choose the native link type (including Windows junctions).
+async function publishAcpCommand(file: string): Promise<string> {
   const target = path.dirname(file);
-  const current = path.join(path.dirname(target), "current");
+  const root = path.dirname(target);
+  const current = path.join(root, "current");
   const command = path.join(current, path.basename(file));
-  const previous = fs.lstatSync(current, { throwIfNoEntry: false });
-  if (previous) {
-    if (!previous.isSymbolicLink()) {
-      throw new Error(`Cannot update ACP command: ${current} is not a cache link`);
-    }
-    if (path.resolve(path.dirname(current), fs.readlinkSync(current)) === target) return command;
+  const existing = fs.lstatSync(current, { throwIfNoEntry: false });
+  if (!existing) {
+    await symlinkDir(target, current, { overwrite: false });
+    return command;
   }
+  if (!existing.isSymbolicLink()) {
+    throw new Error(`Cannot update ACP command: ${current} is not a cache link`);
+  }
+  const previous = path.resolve(root, fs.readlinkSync(current));
+  if (path.relative(previous, target) === "") return command;
 
+  // Direct overwrite in symlink-dir unlinks first. Stage beside current so the
+  // normal rename is atomic. Never move a user's directory out of the way.
   const staged = `${current}.${randomUUID()}`;
-  const windows = process.platform === "win32";
-  fs.symlinkSync(target, staged, windows ? "junction" : "dir");
+  await symlinkDir(target, staged, { overwrite: false });
   try {
-    if (windows && previous) {
-      // Windows cannot rename over a directory junction. Preserve the old
-      // junction until the new one is in place, and roll back on failure.
-      const backup = `${staged}.previous`;
-      fs.renameSync(current, backup);
-      try {
-        fs.renameSync(staged, current);
-      } catch (error) {
-        fs.renameSync(backup, current);
-        throw error;
-      }
-      fs.unlinkSync(backup);
-    } else {
-      fs.renameSync(staged, current);
-    }
+    await renameOverwrite(staged, current);
   } catch (error) {
-    // If a Windows backup could not be removed, the staged link
-    // has already moved. Preserve the original filesystem error.
-    fs.rmSync(staged, { force: true });
+    // A failed Windows replacement can leave the destination missing.
+    await symlinkDir(previous, current, { overwrite: false }).catch(() => {});
+    await fs.promises.rm(staged, { force: true });
     throw error;
   }
   return command;
@@ -307,7 +300,7 @@ export class BinaryManager {
   }
 
   /** ACP registrations use a stable path. Explicit user commands stay verbatim. */
-  activateAcpBinary(): string | null {
+  async activateAcpBinary(): Promise<string | null> {
     const file = this.resolveExistingBinaryPath();
     return file && !this.override() ? publishAcpCommand(file) : file;
   }
