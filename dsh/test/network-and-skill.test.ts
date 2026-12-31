@@ -237,7 +237,7 @@ describe("Network interfaces & Tailscale detection", () => {
 });
 
 describe("agent-remote:// share URI build & parse", () => {
-  it("builds and parses direct and P2P share URIs with fingerprint while ignoring passwords", () => {
+  it("builds and parses direct and P2P share URIs with fingerprints and ignores obsolete execution options", () => {
     const directUri = buildDirectShareUri({
       host: "100.101.20.30",
       sshPort: 2222,
@@ -311,6 +311,10 @@ describe("agent-remote:// share URI build & parse", () => {
       .toMatchObject({ legacyP2p: true, dshRemoteDeviceId: "dev-office-1" });
     expect(parseAgentRemoteShareUri("agent-remote://p2p/%ZZ")).toBeNull();
     const parsedP2p = parseAgentRemoteShareUri(p2pUri);
+    for (const uri of [directUri, p2pUri]) {
+      expect(parseAgentRemoteShareUri(uri + "&placement=inside&tools=sandbox"))
+        .toEqual(parseAgentRemoteShareUri(uri));
+    }
     expect(parsedP2p).toEqual({
       transport: "dsh-remote-p2p",
       host: "dsh-remote://dev-office-1",
@@ -376,12 +380,9 @@ describe("installAcpAdapter RPC, built-in /agent-remote skill, and agent_remote_
           sshPort: 2222,
           webPort: 3000,
           exposeLocalRuntime: false,
-          localTools: "client",
-          preferSandboxPlacement: true,
         },
         remoteServers: [],
       },
-      sandboxCapabilitiesOverride: { canEnforceNoneNetwork: false },
       detectNetworkInterfacesFn: async () => [
         { address: "127.0.0.1", label: "127.0.0.1", interfaceName: "lo", kind: "loopback" },
         { address: "0.0.0.0", label: "0.0.0.0", interfaceName: "any", kind: "any" },
@@ -440,6 +441,11 @@ describe("installAcpAdapter RPC, built-in /agent-remote skill, and agent_remote_
 
       const statusRes = await manageTool.execute({ action: "status" });
       expect(statusRes.text).not.toContain("initialAdminPassword");
+
+      const code = "agent-share:v1:demo";
+      const invalid = await manageTool.execute({ action: "share_uri", host: code });
+      expect(invalid.isError).toBe(true);
+      expect(JSON.stringify(invalid)).not.toContain(code);
 
       const shareRes = await manageTool.execute({
         action: "share_uri",

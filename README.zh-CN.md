@@ -65,11 +65,11 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
    <p><img src="assets/guide/zh-05-remote-enable.png" alt="打开 DS Harness Remote，点击插件设置并授权 sshDevice 流" width="500"></p>
 
-3. 进入 **共享成员 → 添加成员 → DS Harness Remote**，点击 **生成邀请码**，私下发给朋友。邀请码只能使用一次。
+3. 进入 **共享成员 → 添加成员**。若同时开启了 IP 直连，选择 **DS Harness Remote**。选择可用的 Agent，展开各行限定模型，再点击 **生成邀请码**。私发完整分享码。最先持码领取的已配对设备获得权限，分享码无法证明持有者是指定账号。
 
    <p><img src="assets/guide/zh-06-remote-invite.png" alt="选择 DS Harness Remote 并生成一次性邀请码" width="680"></p>
 
-想收回权限时，删除对应的共享成员即可；通过 Remote 发出的授权，请到 Server 的 **账号安全** 页面撤销。
+停用或删除成员即可收回 Agent 权限。删除待领取成员可取消分享码。网络配对单独在 Remote Server 的 **账号安全** 页面撤销。
 
 ## 我想用朋友借给我的 Agent
 
@@ -79,7 +79,7 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
       <p><img src="assets/guide/zh-07-borrow-direct.png" alt="点击添加连接，选择 IP 直连并粘贴 agent-remote:// 连接串后保存" width="500"></p>
 
-   - 收到的是邀请码：选择 **DS Harness Remote → 使用邀请码**，点击 **接受邀请**，再在 **共享给我的设备** 中选中朋友的设备。
+   - 收到分享码时，可直接粘贴到新增连接的地址栏，或选择 **DS Harness Remote → 使用邀请码**。看到遮蔽的分享码后，点击 **接受邀请** 才会兑换。等界面确认已领取成员权限，核对所选设备后保存。
 
       <p><img src="assets/guide/zh-08-borrow-remote.png" alt="粘贴并接受一次性邀请码，再在共享给我的设备中选中朋友设备并保存" width="570"></p>
 
@@ -91,7 +91,7 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 
 <p><img src="assets/guide/zh-10-main-session.png" alt="在 DSH 主会话模型选择器切换共享 Agent，并选择模型、思考强度与本机工作目录" width="720"></p>
 
-> 用自己的另一台设备？方法一样。用 DS Harness Remote 时不需要邀请码，直接在 **我的设备** 里选择即可。
+> 重连时直接选择已授权设备。旧成员保留原有权限和停用状态。新设备即使同账号，也需要成员授权。普通 Remote 邀请和账号配对只开通网络。新分享码需要两端更新 Agent Share 和 agent-remote。若 Remote 不支持同账号互邀，可使用 IP 直连。
 
 ## 常见问题
 
@@ -147,7 +147,7 @@ dsh plugin --profile web add dsh-agent-share       # Web 端
 <details>
 <summary><b>8. 怎么收回朋友的使用权？</b></summary>
 
-在 **共享成员** 中删除对应的成员；想立刻停止所有共享，直接关闭本地共享的开关。通过 DS Harness Remote 邀请码发出的授权，还要到 Server 的 **账号安全** 页面撤销。
+在 **共享成员** 中删除对应的成员；想立刻停止所有共享，直接关闭本地共享的开关。如需同时取消网络配对，请到 Remote Server 的 **账号安全** 页面撤销。
 
 </details>
 

@@ -201,7 +201,7 @@ function firstOtherApiKey(
  */
 export function resolveHostStaticApiKeyForAgent(
   agentId: string,
-  options?: ExtractHostApiKeysOptions,
+  options?: ExtractHostApiKeysOptions & { strict?: boolean },
 ): ResolvedHostApiKey | null {
   const ignoreEnv = options?.ignoreEnv ?? false;
   let extracted: ExtractedHostApiKeys;
@@ -211,6 +211,9 @@ export function resolveHostStaticApiKeyForAgent(
       ignoreEnv,
     });
   } catch {
+    // Automatic placement must distinguish unavailable credentials from a
+    // successful lookup that found only subscription-based authentication.
+    if (options?.strict) throw new Error("Unable to determine host credentials for agent placement.");
     return null;
   }
 

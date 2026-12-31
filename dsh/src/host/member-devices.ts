@@ -14,19 +14,23 @@ type DeviceLabel = { deviceName: string; devicePlatform?: string };
 export class MemberDevices {
   private readonly labels = new Map<string, DeviceLabel>();
 
-  constructor(private readonly file: string) {
+  constructor(private readonly file: string, private readonly subjects = new Map<string, string>()) {
     try {
       const records = JSON.parse(fs.readFileSync(file, "utf8"));
       for (const [id, value] of Object.entries(records)) {
-        if (!/^dsh-[a-f0-9]{64}$/.test(id) || !value || typeof value !== "object") continue;
+        if (!/^(?:dsh-)?[a-f0-9]{64}$/.test(id) || !value || typeof value !== "object") continue;
         const { deviceName, devicePlatform } = value as Partial<DeviceLabel>;
         if (typeof deviceName === "string" && deviceName.trim()) {
-          this.labels.set(id, { deviceName, ...(typeof devicePlatform === "string" ? { devicePlatform } : {}) });
+          this.labels.set(id.replace(/^dsh-/, ""), { deviceName, ...(typeof devicePlatform === "string" ? { devicePlatform } : {}) });
         }
       }
     } catch {
       // Missing or unreadable display metadata must not block sharing.
     }
+  }
+
+  subject(id: string) {
+    return this.subjects.get(id) ?? "";
   }
 
   remember(id: string, client: ConnectedClient) {
@@ -44,7 +48,7 @@ export class MemberDevices {
   }
 
   describe(member: SharedMemberInfo): SharedMemberInfo {
-    const label = member.isDevice && this.labels.get(member.id);
+    const label = member.isDevice && this.labels.get(this.subject(member.id));
     return label ? { ...member, ...label } : member;
   }
 

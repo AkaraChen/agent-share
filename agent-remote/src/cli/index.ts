@@ -18,6 +18,7 @@ import {
   ensureKoffiAddonExtracted,
   ensureNativeAssetsExtracted,
 } from "../runtime/native-assets.ts";
+import { parseDisabledTools, WORKSPACE_TOOL_NAMES } from "../tools/selection.ts";
 import { extractBearerToken, matchesControlToken } from "../web/middleware.ts";
 import { createWebApp } from "../web/index.ts";
 
@@ -29,23 +30,30 @@ function parsePort(raw: string, flagName: string): number {
   return port;
 }
 
-function parsePlacementArg(raw: string | undefined): AgentPlacement {
-  const val = (raw ?? "outside").trim();
-  if (val !== "outside" && val !== "inside") {
-    throw new Error(`Invalid --placement value "${val}". Expected "outside" or "inside".`);
+function parseExecutionArgs(args: { tools?: string; placement?: string; "disable-tools"?: string }): {
+  tools: ToolsLocation;
+  placement: AgentPlacement | "auto";
+  disabledTools?: ReadonlySet<string>;
+} {
+  // Retain the shorthand in existing static ACP entries. Older CLIs reject
+  // "borrower" rather than silently starting an unmanaged host process.
+  const rawTools = (args.tools ?? "client").trim();
+  const tools = rawTools === "borrower" ? "client" : rawTools;
+  if (tools !== "client" && tools !== "sandbox") {
+    throw new Error(`Invalid --tools value "${rawTools}". Expected "client", "borrower" or "sandbox".`);
   }
-  return val;
+  const placement = args.placement?.trim() ?? (rawTools === "borrower" ? "auto" : "outside");
+  if (placement !== "outside" && placement !== "inside" && placement !== "auto") {
+    throw new Error(`Invalid --placement value "${placement}". Expected "outside", "inside" or "auto".`);
+  }
+  const disabledTools = parseDisabledTools(args["disable-tools"]);
+  if (tools === "sandbox" && disabledTools) {
+    throw new Error("--disable-tools applies only to --tools client or borrower.");
+  }
+  return { tools, placement, disabledTools };
 }
 
-function parseToolsArg(raw: string | undefined): ToolsLocation {
-  const val = (raw ?? "client").trim();
-  if (val !== "client" && val !== "sandbox") {
-    throw new Error(`Invalid --tools value "${val}". Expected "client" or "sandbox".`);
-  }
-  return val;
-}
-
-async function readPasswordFromStdin(): Promise<string> {
+async function readSecretFromStdin(): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
     chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer));
@@ -89,6 +97,10 @@ const serveCommand = defineCommand({
       description: "Port for the SSH ACP gateway",
       default: process.env.AGENT_REMOTE_SSH_PORT ?? "2222",
     },
+    "ready-json": {
+      type: "boolean",
+      description: "Print a single JSON readiness event on stdout instead of startup logs",
+    },
     "trust-proxy": {
       type: "boolean",
       description: "Trust X-Forwarded-* headers from a reverse proxy",
@@ -101,8 +113,22 @@ const serveCommand = defineCommand({
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
 
-    const deviceKey = process.env.AGENT_REMOTE_DSH_KEY;
-    delete process.env.AGENT_REMOTE_DSH_KEY;
+    const key = process.env.AGENT_REMOTE_EXTERNAL_KEY;
+    const source = process.env.AGENT_REMOTE_EXTERNAL_SOURCE;
+    const raw = process.env.AGENT_REMOTE_EXTERNALS;
+    delete process.env.AGENT_REMOTE_EXTERNAL_KEY;
+    delete process.env.AGENT_REMOTE_EXTERNAL_SOURCE;
+    delete process.env.AGENT_REMOTE_EXTERNALS;
+    if (raw !== undefined && (source || key)) {
+      throw new Error("Configure AGENT_REMOTE_EXTERNALS or the single adapter environment, not both");
+    }
+    const { createBunWsSshBridge, externalAdapters, startSshGatewayServer } = await import("../ssh/index.ts");
+    let configured: unknown = key && source ? [{ key, source }] : [];
+    if (raw !== undefined) {
+      try { configured = JSON.parse(raw); }
+      catch { throw new Error("Invalid AGENT_REMOTE_EXTERNALS JSON"); }
+    }
+    const externals = externalAdapters(configured);
     const webPort = parsePort(args["web-port"], "--web-port");
     const directEnabled = args["ssh-port"] !== "off";
     const sshPort = parsePort(directEnabled ? args["ssh-port"] : process.env.AGENT_REMOTE_DIRECT_PORT ?? "2222", "--ssh-port");
@@ -138,7 +164,7 @@ const serveCommand = defineCommand({
       isLoopbackRequest,
     });
 
-    await ensureDefaultAdmin(dbCtx.db, auth);
+    await ensureDefaultAdmin(dbCtx.db, auth, args["ready-json"] ? { logger: { info: console.error } } : {});
 
     const webApp = createWebApp({
       dataDir,
@@ -170,9 +196,8 @@ const serveCommand = defineCommand({
     const dbDeniedPaths = resolvedDb
       ? [resolvedDb, `${resolvedDb}-wal`, `${resolvedDb}-shm`, `${resolvedDb}-journal`]
       : undefined;
-    const { createBunWsSshBridge, startSshGatewayServer } = await import("../ssh/index.ts");
     const sshServer = await startSshGatewayServer({
-      deviceKey,
+      externals,
       directEnabled,
       db: dbCtx.db,
       host: sshHost,
@@ -182,8 +207,8 @@ const serveCommand = defineCommand({
       proxyServerPort: proxyServer.port,
     });
 
-    if (sshServer.devicePort) {
-      console.info(`DSH device listener ${sshServer.devicePort}`);
+    if (!args["ready-json"] && sshServer.externalPort) {
+      console.info(`External member listener v1 ${sshServer.externalPort}`);
     }
     const wsBridge = createBunWsSshBridge({
       sshServer,
@@ -194,7 +219,7 @@ const serveCommand = defineCommand({
       hostname: webHost,
       port: webPort,
       fetch(req, server) {
-        if (deviceKey && req.method === "POST" && new URL(req.url).pathname === "/internal/direct-ssh") {
+        if (sshServer.externalPort && req.method === "POST" && new URL(req.url).pathname === "/internal/direct-ssh") {
           if (!isLoopbackRequest(req) || !matchesControlToken(extractBearerToken(req), process.env.AGENT_REMOTE_CONTROL_TOKEN)) {
             return new Response(null, { status: 403 });
           }
@@ -214,13 +239,23 @@ const serveCommand = defineCommand({
       websocket: wsBridge.websocket,
     });
 
-    console.info(
-      `[agent-remote] Control plane listening on http://${webServer.hostname}:${webServer.port} (db: ${args.db})`,
-    );
-    console.info(
-      !directEnabled ? `DSH direct SSH off (${sshServer.hostKeyFingerprint})` :
-      `[agent-remote] SSH ACP gateway listening on ${sshServer.host}:${sshServer.port} (fingerprint: ${sshServer.hostKeyFingerprint})`,
-    );
+    if (args["ready-json"]) {
+      process.stdout.write(JSON.stringify({
+        event: "ready", version: 1,
+        webPort: webServer.port,
+        sshPort: directEnabled ? sshServer.port : null,
+        fingerprint: sshServer.hostKeyFingerprint,
+        externalPort: sshServer.externalPort ?? null,
+      }) + "\n");
+    } else {
+      console.info(
+        `[agent-remote] Control plane listening on http://${webServer.hostname}:${webServer.port} (db: ${args.db})`,
+      );
+      console.info(
+        !directEnabled ? `Direct SSH off (${sshServer.hostKeyFingerprint})` :
+        `[agent-remote] SSH ACP gateway listening on ${sshServer.host}:${sshServer.port} (fingerprint: ${sshServer.hostKeyFingerprint})`,
+      );
+    }
 
     // Non-blocking background model catalog warmup so DSH model-picker probes
     // hit the warm in-memory cache in <50ms without delaying HTTP/SSH readiness.
@@ -313,7 +348,7 @@ const loginCommand = defineCommand({
     );
 
     if (args["password-stdin"]) {
-      password = await readPasswordFromStdin();
+      password = await readSecretFromStdin();
     }
 
     const isInteractive =
@@ -406,13 +441,16 @@ const connectArgs = {
   },
   placement: {
     type: "string" as const,
-    description: 'Agent placement: "outside" (default) or "inside"',
-    default: "outside",
+    description: 'Override agent placement: "auto", "outside" or "inside" (default: auto for borrower, outside otherwise)',
   },
   tools: {
     type: "string" as const,
-    description: 'Tool execution location: "client" (default) or "sandbox"',
+    description: 'Workspace tools: "client" (default), "borrower" (client workspace with automatic agent placement), or "sandbox"',
     default: "client",
+  },
+  "disable-tools": {
+    type: "string" as const,
+    description: `Omit client/borrower workspace tools by name (comma-separated, case-sensitive: ${WORKSPACE_TOOL_NAMES.join(", ")})`,
   },
   cwd: {
     type: "string" as const,
@@ -439,6 +477,7 @@ async function executeConnect(args: {
   agent?: string;
   placement?: string;
   tools?: string;
+  "disable-tools"?: string;
   cwd?: string;
   identity?: string;
   password?: string;
@@ -446,24 +485,22 @@ async function executeConnect(args: {
 }): Promise<void> {
   if (!args.host || !args.agent) {
     process.stderr.write(
-      "Usage: agent-remote connect --host <host:port> --user <username> --agent <agentId> [--placement outside|inside] [--tools client|sandbox] [--cwd <dir>] [--allow-home] [--identity <keyPath>]\n",
+      "Usage: agent-remote connect --host <host:port> --user <username> --agent <agentId> [--placement auto|outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home] [--identity <keyPath>]\n",
     );
     process.exit(1);
   }
 
-  const connectOpts: ConnectRemoteAcpOptions = {
-    host: args.host,
-    username: args.user ?? "",
-    agentId: args.agent,
-    placement: parsePlacementArg(args.placement),
-    tools: parseToolsArg(args.tools),
-    cwd: args.cwd,
-    allowHome: Boolean(args["allow-home"]),
-    identityPath: args.identity,
-    password: args.password,
-  };
-
   try {
+    const connectOpts: ConnectRemoteAcpOptions = {
+      host: args.host,
+      username: args.user ?? "",
+      agentId: args.agent,
+      ...parseExecutionArgs(args),
+      cwd: args.cwd,
+      allowHome: Boolean(args["allow-home"]),
+      identityPath: args.identity,
+      password: args.password,
+    };
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
     const { runConnectStdio } = await import("../client/index.ts");
@@ -499,16 +536,9 @@ const localCommand = defineCommand({
       type: "string",
       description: "Local agent ID (e.g. claude, codex)",
     },
-    placement: {
-      type: "string",
-      description: 'Agent placement: "outside" (default) or "inside"',
-      default: "outside",
-    },
-    tools: {
-      type: "string",
-      description: 'Tool execution location: "client" (default) or "sandbox"',
-      default: "client",
-    },
+    placement: connectArgs.placement,
+    tools: connectArgs.tools,
+    "disable-tools": connectArgs["disable-tools"],
     cwd: {
       type: "string",
       description: "Explicit workspace directory (optional; if omitted, deferred to session/new)",
@@ -527,7 +557,7 @@ const localCommand = defineCommand({
     const agentId = args.agent?.trim();
     if (!agentId) {
       process.stderr.write(
-        "Usage: agent-remote local --agent <agentId> [--placement outside|inside] [--tools client|sandbox] [--cwd <dir>] [--allow-home]\n",
+        "Usage: agent-remote local --agent <agentId> [--placement auto|outside|inside] [--tools client|borrower|sandbox] [--disable-tools Read,Write] [--cwd <dir>] [--allow-home]\n",
       );
       process.exit(1);
     }
@@ -538,8 +568,7 @@ const localCommand = defineCommand({
       const { runLocalAcpStdio } = await import("../acp/local.ts");
       const code = await runLocalAcpStdio({
         agentId,
-        placement: parsePlacementArg(args.placement),
-        tools: parseToolsArg(args.tools),
+        ...parseExecutionArgs(args),
         cwd: args.cwd,
         allowHome: Boolean(args["allow-home"]),
         dataDir: args["data-dir"],
@@ -554,12 +583,19 @@ const localCommand = defineCommand({
   },
 });
 
+const catalogArg = {
+  type: "boolean" as const,
+  description: "Return only the installed agent catalog as JSON",
+  default: false,
+};
+
 const agentsCommand = defineCommand({
   meta: {
     name: "agents",
     description: "Probe locally installed agents, static API keys, and sandbox capabilities",
   },
   args: {
+    catalog: catalogArg,
     json: {
       type: "boolean",
       description: "Output a single clean JSON line on stdout",
@@ -569,14 +605,17 @@ const agentsCommand = defineCommand({
   async run({ args }) {
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
-    const [{ buildAdminAgentList, probeHostAgents }, { resolveHostStaticApiKeyForAgent }, { probeSandboxCapabilities }] =
-      await Promise.all([
-        import("../agents/index.ts"),
-        import("../credentials/index.ts"),
-        import("../sandbox/index.ts"),
-      ]);
-
+    const { buildAdminAgentList, probeHostAgents } = await import("../agents/index.ts");
     const probed = await probeHostAgents();
+    // Listing installations for a picker needs neither credential extraction
+    // nor a backend probe. Keep the existing detailed CLI output for callers.
+    if (args.catalog) {
+      const agents = probed.filter(a => a.installed).map(({ id, name, via, version, installed }) =>
+        ({ id, name, via, version, installed }));
+      process.stdout.write(`${JSON.stringify({ agents })}\n`);
+      return;
+    }
+    const { probeSandboxCapabilities } = await import("../sandbox/index.ts");
     const agents = buildAdminAgentList(
       probed,
       {
@@ -584,7 +623,6 @@ const agentsCommand = defineCommand({
         publicSshHost: "",
         updatedAt: new Date(),
       },
-      resolveHostStaticApiKeyForAgent,
     );
     const sandbox = probeSandboxCapabilities();
 
@@ -615,6 +653,7 @@ const remoteAgentsCommand = defineCommand({
     description: "Probe effective agents on a remote agent-remote SSH gateway",
   },
   args: {
+    catalog: catalogArg,
     host: {
       type: "string",
       description: "Remote SSH host:port",
@@ -667,7 +706,7 @@ const remoteAgentsCommand = defineCommand({
 
     let password = args.password ?? process.env.AGENT_REMOTE_PASSWORD;
     if (args["password-stdin"]) {
-      password = await readPasswordFromStdin();
+      password = await readSecretFromStdin();
     }
 
     try {
@@ -682,6 +721,12 @@ const remoteAgentsCommand = defineCommand({
         trustNewHostKey: Boolean(args["trust-new-host-key"]),
       });
 
+      if (args.catalog) {
+        const agents = result.agents.map(({ id, name, via, version, allowedModels }) =>
+          ({ id, name, via, version, allowedModels }));
+        process.stdout.write(`${JSON.stringify({ ...result, agents })}\n`);
+        return;
+      }
       if (args.json) {
         process.stdout.write(`${JSON.stringify(result)}\n`);
         return;
@@ -749,7 +794,7 @@ const netInterfacesCommand = defineCommand({
 export const mainCommand = defineCommand({
   meta: {
     name: "agent-remote",
-    version: "0.2.2",
+    version: "0.3.0-dev.0",
     description: "Remote coding agent server & client over SSH + Machine-as-Tool MCP",
   },
   args: connectArgs,
@@ -773,8 +818,22 @@ export const mainCommand = defineCommand({
 
 if (import.meta.main) {
   const internalCmd = process.argv[2];
-  if (internalCmd === "__dsh-device-auth") {
-    process.stdout.write(`${JSON.stringify({ version: 1 })}\n`);
+  if (internalCmd === "__external-auth" || internalCmd === "__dsh-device-auth") {
+    process.stdout.write(`${JSON.stringify({ version: 1, claim: 1 })}\n`);
+    process.exit(0);
+  }
+  if (internalCmd === "__claim-member") {
+    // All inputs (including the ephemeral bridge proof) arrive over a pipe.
+    // Do not surface exceptions or raw SSH diagnostics to the calling plugin.
+    try {
+      ensureNativeAssetsExtracted();
+      await ensureKoffiAddonExtracted();
+      const { claimExternalMember } = await import("../client/ssh-client.ts");
+      const result = await claimExternalMember(JSON.parse(await readSecretFromStdin()));
+      process.stdout.write(JSON.stringify({ result }) + "\n");
+    } catch {
+      process.stdout.write('{"result":"unavailable"}\n');
+    }
     process.exit(0);
   }
   if (internalCmd === "__sandbox-exec") {
@@ -782,14 +841,6 @@ if (import.meta.main) {
     await ensureKoffiAddonExtracted();
     const { runHiddenSandboxExec } = await import("../engine/sandbox-exec-runner.ts");
     const exitCode = await runHiddenSandboxExec(process.argv.slice(3));
-    process.exit(exitCode);
-  }
-
-  if (internalCmd === "__sandbox-worker") {
-    ensureNativeAssetsExtracted();
-    await ensureKoffiAddonExtracted();
-    const { runHiddenSandboxWorker } = await import("./sandbox-worker.ts");
-    const exitCode = await runHiddenSandboxWorker(process.argv.slice(3));
     process.exit(exitCode);
   }
 

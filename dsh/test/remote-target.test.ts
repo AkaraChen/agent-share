@@ -11,7 +11,7 @@ import { mockRemote } from "./stream-fixture.ts";
 const card: RemoteServerCard = {
   id: "test", name: "Test", enabled: true, transport: "dsh-remote-p2p",
   dshRemoteDeviceId: "B", host: "never-direct", username: "admin",
-  authMode: "password", placement: "outside", tools: "client", agents: [],
+  authMode: "password", agents: [],
 };
 
 function dial(manager: DshRemoteP2pBridgeManager, address: string) {
@@ -96,7 +96,9 @@ it("runs concurrent full-duplex streams and closes sockets on revoke, disconnect
     return { local, peer };
   };
   try {
-    expect(host.status()).toEqual({ installed: true, registered: true, deviceId: "B" });
+    expect(host.status()).toEqual({
+      installed: true, registered: true, gatewayReady: true, canInvite: false, deviceId: "B",
+    });
     const pairs = [await open(), await open()];
     await Promise.all(pairs.map(async ({ local, peer }) => {
       const a = randomBytes(1024 * 1024 + 3);

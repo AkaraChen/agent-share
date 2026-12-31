@@ -3,15 +3,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentConnection } from "@agentclientprotocol/sdk/unstable";
 import type { Runtime } from "@botiverse/oar";
-import type { AgentProbeFn } from "../agents/index.ts";
+import { computeAgentPlacement, preferredAgentPlacement, type AgentProbeFn } from "../agents/index.ts";
 import type { AgentPlacement } from "../contracts/index.ts";
-import type { HostApiKeyResolverFn } from "../credentials/index.ts";
+import { resolveHostStaticApiKeyForAgent, type HostApiKeyResolverFn } from "../credentials/index.ts";
 import { openDatabase, user as userTable } from "../db/index.ts";
 import type { ToolsLocation } from "../engine/command.ts";
 import {
   createSessionProxyTokenStore,
   createStaticApiKeyProxyApp,
 } from "../proxy/index.ts";
+import { probeSandboxCapabilities } from "../sandbox/index.ts";
 import { assertSafeClientWorkspaceCwd } from "../tools/workspace-path.ts";
 import {
   serveAcpOverChannel,
@@ -21,8 +22,9 @@ import {
 
 export interface LocalAcpOptions {
   agentId: string;
-  placement?: AgentPlacement;
+  placement?: AgentPlacement | "auto";
   tools?: ToolsLocation;
+  disabledTools?: ReadonlySet<string>;
   /** Explicit CLI `--cwd`. When omitted, `$HOME`/`/` validation is deferred to `session/new` / `session/load`. */
   cwd?: string;
   allowHome?: boolean;
@@ -58,7 +60,6 @@ const LOCAL_USER: AuthenticatedSshUser = {
 export async function startLocalAcpSession(
   options: LocalAcpOptions & { channel: AcpChannelTransport },
 ): Promise<LocalAcpSessionHandle> {
-  const placement: AgentPlacement = options.placement ?? "outside";
   const tools: ToolsLocation = options.tools ?? "client";
 
   // If `--cwd` was explicitly provided on the CLI in client tools mode, fail fast
@@ -66,6 +67,17 @@ export async function startLocalAcpSession(
   // so `initialize`-only health probes succeed even from `$HOME` or `/`.
   if (tools === "client" && options.cwd !== undefined) {
     assertSafeClientWorkspaceCwd(options.cwd, options.allowHome);
+  }
+
+  // Resolve once, before proxy setup. Admission rechecks the selected mode
+  // and a failure to start an isolated session never retries on the host.
+  let placement = options.placement ?? "outside";
+  if (placement === "auto") {
+    const key = options.resolveHostApiKey
+      ? options.resolveHostApiKey(options.agentId)
+      : resolveHostStaticApiKeyForAgent(options.agentId, { strict: true });
+    const available = key !== null && probeSandboxCapabilities().canEnforceNoneNetwork;
+    placement = preferredAgentPlacement(options.agentId, computeAgentPlacement(key !== null, available));
   }
 
   const dataDir = path.resolve(
@@ -143,6 +155,7 @@ export async function startLocalAcpSession(
       dataDir,
       localMode: {
         allowHome: Boolean(options.allowHome),
+        disabledTools: options.disabledTools,
       },
       extraDeniedPaths: options.extraDeniedPaths,
       runtimes: options.runtimes,

@@ -18,6 +18,7 @@ import {
   type SandboxNetworkMode,
 } from "../sandbox/index.ts";
 import { killProcessTree, resolveWorkspacePath } from "./workspace-path.ts";
+import type { WorkspaceToolName } from "./selection.ts";
 
 export { resolveWorkspacePath, WorkspacePathError } from "./workspace-path.ts";
 
@@ -58,6 +59,7 @@ export interface CreateWorkspaceToolsOptions {
 }
 
 export interface ServeWorkspaceMcpOptions extends CreateWorkspaceToolsOptions {
+  disabledTools?: ReadonlySet<string>;
   name?: string;
   instructions?: string;
 }
@@ -180,7 +182,7 @@ function toToolInputSchema(schema: z.ZodType): Readonly<Record<string, unknown>>
 }
 
 function wrapTool<TSchema extends z.ZodType>(params: {
-  name: string;
+  name: WorkspaceToolName;
   description: string;
   schema: TSchema;
   readOnly: boolean;
@@ -799,12 +801,13 @@ export function createWorkspaceTools(options: CreateWorkspaceToolsOptions): Host
 
 /**
  * Starts a local Streamable HTTP MCP server on 127.0.0.1 with Bearer auth
- * via `@botiverse/oar/mcp` serving the 6 Machine-as-Tool workspace tools.
+ * via `@botiverse/oar/mcp`. Keep the endpoint even for an empty tool list:
+ * the same bridge carries the session's independent DSH MCP routes.
  */
 export async function serveWorkspaceMcp(
   options: ServeWorkspaceMcpOptions,
 ): Promise<ServedMcpTools> {
-  const tools = createWorkspaceTools(options);
+  const tools = createWorkspaceTools(options).filter(tool => !options.disabledTools?.has(tool.name));
   return serveMcpTools({
     name: options.name ?? "workspace",
     tools,

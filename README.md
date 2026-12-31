@@ -65,11 +65,11 @@ First, agree with your friend on how to connect:
 
    <p><img src="assets/guide/en-05-remote-enable.png" alt="Turn on DS Harness Remote, open Plugin settings, and allow the sshDevice stream" width="500"></p>
 
-3. Go to **Shared Members → Add Member → DS Harness Remote**, click **Generate invitation code**, and send it to your friend privately. Each code works only once.
+3. Go to **Shared Members → Add Member**. If Direct IP is also on, select **DS Harness Remote**. Select the allowed Agents, expand each row to limit models, then click **Generate invitation code**. Send the full code privately. The first paired device to claim it gets these permissions. Possession does not identify a particular account.
 
    <p><img src="assets/guide/en-06-remote-invite.png" alt="Choose DS Harness Remote and generate a one-time invitation code" width="680"></p>
 
-To revoke access, delete the corresponding shared member. Access granted through Remote must be revoked on the Server's account security page.
+Disable or delete a member to revoke Agent access. Delete a pending member to cancel an unclaimed code. Remote pairing is separate. Revoke it on the Remote Server’s account security page.
 
 ## Use an agent a friend lent you
 
@@ -79,7 +79,7 @@ To revoke access, delete the corresponding shared member. Access granted through
 
       <p><img src="assets/guide/en-07-borrow-direct.png" alt="Click Add Connection, choose Direct IP, paste the agent-remote:// link, and save" width="500"></p>
 
-   - An invitation code: choose **DS Harness Remote → Use invitation code**, click **Accept invite**, then select your friend's device under **Shared with me**.
+   - Paste the full Agent Share code in the address field or under **DS Harness Remote → Use invitation code**. The code appears in a masked field. Click **Accept invite** to redeem it. Wait for member access to be confirmed, check the selected device and save.
 
       <p><img src="assets/guide/en-08-borrow-remote.png" alt="Paste and accept the invitation code, then select your friend's device under Shared with me and save" width="570"></p>
 
@@ -91,7 +91,7 @@ Once connected, you can use your friend's agent in your sessions. To switch to i
 
 <p><img src="assets/guide/en-10-main-session.png" alt="Pick a shared agent from the DSH main session model selector and choose model, thinking effort, and local workspace" width="720"></p>
 
-> Using your own second device? It works the same way. With DS Harness Remote, you don't need an invitation code; just pick the device under **My devices**.
+> Reconnect using the saved device. Existing members retain their permissions, including disabled status. A new device needs an Agent Share grant even on the same account. Pairing alone or an old Remote code gives no Agent access. Upgrade Agent Share and agent-remote on both ends for new codes. If Remote does not allow an invitation to your own account, use Direct IP.
 
 ## FAQ
 
@@ -147,7 +147,7 @@ Yes. Add one member per person and choose which agents and models each can use. 
 <details>
 <summary><b>8. How do I revoke a friend's access?</b></summary>
 
-Delete the corresponding member under **Shared Members**. To stop all sharing immediately, turn off local sharing. Access granted with a DS Harness Remote invitation code must also be revoked on the Server's account security page.
+Delete the corresponding member under **Shared Members**. To stop all sharing immediately, turn off local sharing. To remove network access too, revoke pairing on the Remote Server’s account security page.
 
 </details>
 

@@ -16,7 +16,16 @@ export const user = sqliteTable("user", {
   banExpires: integer("ban_expires", { mode: "timestamp_ms" }),
   allowedModels: text("allowed_models").notNull().default("{}"),
   disabledAgents: text("disabled_agents").notNull().default("[]"),
-});
+  // New grants use a closed list instead of the legacy disabledAgents list.
+  allowedAgents: text("allowed_agents"),
+  externalSource: text("external_source"),
+  externalSubject: text("external_subject"),
+  claimHash: text("claim_hash"),
+  claimExpiresAt: integer("claim_expires_at"),
+}, (table) => [
+  uniqueIndex("user_external_identity").on(table.externalSource, table.externalSubject),
+  uniqueIndex("user_pending_claim").on(table.claimHash),
+]);
 
 export const session = sqliteTable(
   "session",

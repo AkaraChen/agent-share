@@ -13,15 +13,14 @@ import { Window } from "happy-dom";
 import * as React from "react";
 import { act } from "react";
 import type { Root } from "react-dom/client";
+import { buildDirectShareUri } from "../src/shared/share-uri.ts";
 import type {
   AgentRemoteRpcApi,
   DshRemoteDeviceInfo,
   PluginStateSnapshot,
   RemoteServerInput,
-  SessionSandboxState,
   SuggestLocalPortsInput,
   SuggestedLocalPorts,
-  UpdateSessionSandboxInput,
 } from "../src/shared/types.ts";
 import type { RemoteResult } from "../src/typert/contract.ts";
 
@@ -244,87 +243,6 @@ function createMockDshPrimitives() {
     });
   }
 
-  /**
-   * Strict mock of real `@deepseek-ai/dsh-client-ui-primitives/client` controlled `<Menu>`:
-   * accepts `open`, `onClose`, `anchor`, `items`, `selectedIds`, `onSelect`, `portal`, `side`, `align`.
-   */
-  function Menu({
-    open,
-    onClose,
-    anchor,
-    items,
-    selectedIds,
-    onSelect,
-  }: {
-    open: boolean;
-    onClose: () => void;
-    anchor: React.ReactNode;
-    items: readonly (
-      | {
-          id: string;
-          label: React.ReactNode;
-          icon?: React.ReactNode;
-          disabled?: boolean;
-          danger?: boolean;
-        }
-      | { type: "separator"; id: string }
-      | { type: "label"; id: string; text: string }
-    )[];
-    selectedIds?: readonly string[];
-    onSelect?: (id: string) => void;
-    portal?: boolean;
-    side?: "top" | "bottom";
-    align?: "start" | "end";
-  }) {
-    if (anchor === undefined) {
-      throw new Error("Real DSH Menu requires `anchor` prop (no `trigger` prop)");
-    }
-    const selectedSet = new Set(selectedIds ?? []);
-    return React.createElement(
-      "div",
-      { "data-dsh-primitive": "Menu", "data-open": open ? "true" : "false" },
-      anchor,
-      open
-        ? React.createElement(
-            "div",
-            { role: "menu", "data-testid": "mock-menu-content" },
-            items.map((item) => {
-              if ("kind" in item || "key" in item) {
-                throw new Error("Real DSH MenuEntry does not use `kind` or `key`");
-              }
-              if ("type" in item && item.type === "separator") {
-                return React.createElement("hr", { key: item.id });
-              }
-              if ("type" in item && item.type === "label") {
-                return React.createElement(
-                  "div",
-                  { key: item.id, "data-menu-label": "true" },
-                  item.text,
-                );
-              }
-              return React.createElement(
-                "button",
-                {
-                  key: item.id,
-                  type: "button",
-                  role: "menuitem",
-                  "data-menu-id": item.id,
-                  "data-selected": selectedSet.has(item.id) ? "true" : "false",
-                  disabled: item.disabled,
-                  onClick: () => {
-                    if (item.disabled) return;
-                    onSelect?.(item.id);
-                    onClose();
-                  },
-                },
-                item.label,
-              );
-            }),
-          )
-        : null,
-    );
-  }
-
   const makeMockIcon = (iconName: string) =>
     function MockIcon({ size = 14 }: { size?: number | string }) {
       return React.createElement("svg", {
@@ -343,13 +261,9 @@ function createMockDshPrimitives() {
     Tag,
     Modal,
     StateDot,
-    Menu,
-    IconChevronDownOutlineRegular: makeMockIcon("ChevronDown"),
-    IconGlobeOutlineRegular: makeMockIcon("Globe"),
     IconCopyOutlineRegular: makeMockIcon("Copy"),
     IconLinkOutlineRegular: makeMockIcon("Link"),
     IconCheckOutlineRegular: makeMockIcon("Check"),
-    IconShieldOutlineRegular: makeMockIcon("Shield"),
   };
 }
 
@@ -387,45 +301,6 @@ const optionalRpcStubs = {
 function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
   let state: PluginStateSnapshot = structuredClone(initial);
   const calls: string[] = [];
-  const sessionSandboxes = new Map<string, SessionSandboxState>();
-
-  const getOrCreateSandbox = (sessionId: string): SessionSandboxState => {
-    let s = sessionSandboxes.get(sessionId);
-    if (!s) {
-      s = {
-        sessionId,
-        enabled: false,
-        binaryReady: true,
-        networkMode: "none",
-        effectiveNetworkMode: "none",
-        workspacePath: "/workspace/demo",
-        workerStatus: "idle",
-        workerError: null,
-        backend: "bubblewrap",
-        canEnforceNoneNetwork: true,
-        canEnforcePublicOnlyNetwork: Boolean(
-          state.sandboxCapabilities?.canEnforcePublicOnlyNetwork,
-        ),
-        publicOnlyUnavailableReason:
-          state.sandboxCapabilities?.publicOnlyUnavailableReason ??
-          "slirp4netns is required",
-        auditEvents: [
-          {
-            id: "ev-1",
-            timestamp: new Date().toISOString(),
-            tool: "sandbox_bash",
-            summary: "ls -la",
-            durationMs: 14,
-            status: "ok",
-          },
-        ],
-        updatedAt: new Date().toISOString(),
-      };
-      sessionSandboxes.set(sessionId, s);
-    }
-    return s;
-  };
-
   const namespace = {
     async getState(): Promise<RemoteResult<PluginStateSnapshot>> {
       calls.push("getState");
@@ -511,8 +386,6 @@ function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
         username: input.username ?? "",
         authMode: input.authMode ?? ("password" as const),
         ...(input.fingerprint ? { fingerprint: input.fingerprint } : {}),
-        tools: input.tools,
-        placement: input.placement,
         agents: [],
       };
       const existing = state.settings.remoteServers.filter((c) => c.id !== id);
@@ -576,11 +449,11 @@ function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
       return ok(structuredClone(state));
     },
     async createAgentShareInvite() {
-      return ok({ code: "invite-test", expiresAt: Date.now() + 600000 });
+      return ok({ code: "agent-share:v1:invite-test", expiresAt: Date.now() + 600000 });
     },
     async acceptAgentShareInvite(code: string) {
-      if (code !== "invite-test") throw new Error("Invalid");
-      return ok({ hostDeviceId: "friend", hostName: "Shared GPU" });
+      if (code !== "invite-test") throw new Error("INVITE_EXPIRED");
+      return ok({ hostDeviceId: "friend", hostName: "Shared GPU", fingerprint: "SHA256:verified" });
     },
     async listDshRemoteDevices(): Promise<RemoteResult<DshRemoteDeviceInfo[]>> {
       calls.push("listDshRemoteDevices");
@@ -600,59 +473,6 @@ function createMockTypertRemoteNamespace(initial: PluginStateSnapshot) {
         acpAdapterInstalled: true,
       };
       return ok(structuredClone(state));
-    },
-    async setSandboxFeatureEnabled(
-      enabled: boolean,
-    ): Promise<RemoteResult<PluginStateSnapshot>> {
-      calls.push(`setSandboxFeatureEnabled:${enabled}`);
-      state = {
-        ...state,
-        settings: {
-          ...state.settings,
-          sandboxFeatureEnabled: enabled,
-        },
-      };
-      return ok(structuredClone(state));
-    },
-    async getSessionSandbox(
-      sessionId: string,
-    ): Promise<RemoteResult<SessionSandboxState>> {
-      calls.push(`getSessionSandbox:${sessionId}`);
-      return ok(structuredClone(getOrCreateSandbox(sessionId)));
-    },
-    async setSessionSandbox(
-      sessionId: string,
-      patch: UpdateSessionSandboxInput,
-    ): Promise<RemoteResult<SessionSandboxState>> {
-      calls.push(`setSessionSandbox:${sessionId}:${JSON.stringify(patch)}`);
-      const cur = getOrCreateSandbox(sessionId);
-      const nextMode = patch.networkMode ?? cur.networkMode;
-      const effectiveMode =
-        nextMode === "public-only" && !cur.canEnforcePublicOnlyNetwork
-          ? "none"
-          : nextMode;
-      const next: SessionSandboxState = {
-        ...cur,
-        enabled: patch.enabled ?? cur.enabled,
-        networkMode: nextMode,
-        effectiveNetworkMode: effectiveMode,
-        updatedAt: new Date().toISOString(),
-      };
-      sessionSandboxes.set(sessionId, next);
-      return ok(structuredClone(next));
-    },
-    async clearSessionSandboxAudit(
-      sessionId: string,
-    ): Promise<RemoteResult<SessionSandboxState>> {
-      calls.push(`clearSessionSandboxAudit:${sessionId}`);
-      const cur = getOrCreateSandbox(sessionId);
-      const next: SessionSandboxState = {
-        ...cur,
-        auditEvents: [],
-        updatedAt: new Date().toISOString(),
-      };
-      sessionSandboxes.set(sessionId, next);
-      return ok(structuredClone(next));
     },
     async listLocalAgentModels(id: string) {
       calls.push("listLocalAgentModels:" + id);
@@ -806,7 +626,8 @@ describe("Shared member model permissions", () => {
   const all = ".ar-model-actions button:first-child";
   const clear = ".ar-model-actions button:last-child";
 
-  async function renderMembers(layout: string, initial?: string[]) {
+  async function renderMembers(layout: string, initial?: string[], remoteEnabled = false,
+    setup?: (state: PluginStateSnapshot) => void) {
     const { AgentRemoteSettingsPage } = await import("../src/client/settings-page.tsx");
     const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
     const { createRoot } = await import("react-dom/client");
@@ -817,32 +638,43 @@ describe("Shared member model permissions", () => {
       ...Array.from({ length: 5 }, (_, i) => ({ id: "model-" + i, name: "Nova " + i })),
     ];
     const state: PluginStateSnapshot = {
-      settings: { localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG, enabled: true }, remoteServers: [] },
+      settings: { localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG, enabled: true, remoteEnabled }, remoteServers: [] },
       binary: {
         state: "ready", binaryPath: "/agent-remote", version: "latest", source: "cache",
         downloadedBytes: 0, totalBytes: null, percent: 100, error: null,
       },
       localServer: {
         status: "running", pid: null, webUrl: null, sshAddress: null, sshFingerprint: null,
-        initialAdminPassword: null, error: null, sandboxAvailable: true,
+        initialAdminPassword: null, error: null,
         agents: ["Pi", "Codex", "Other"].map(name => ({
-          name, id: name.toLowerCase(), via: "executable", version: "1", agentPlacement: ["outside"],
+          name, id: name.toLowerCase(), via: "executable", version: "1",
         })),
       },
       acpAdapterInstalled: true, acpAdapterRecommendedSpec: "test", syncedEntryIds: [],
-      dshRemoteHost: { installed: false, registered: false }, dshRemoteClient: { available: false },
-      networkInterfaces: [], sandboxCapabilities: { canEnforceNoneNetwork: true }, sharedMembers: [],
+      dshRemoteHost: { installed: true, registered: true, gatewayReady: true, canInvite: true }, dshRemoteClient: { available: false },
+      networkInterfaces: [], sharedMembers: [],
     };
     if (initial) {
       state.sharedMembers.push({
         id: "a", username: "alice", banned: false, disabledAgents: [], shareSecret: null, allowedModels: { pi: initial },
       });
     }
-    const api = {
+    setup?.(state);
+    const api: Partial<AgentRemoteRpcApi> = {
       async getState() { return state; },
+      async listDshRemoteDevices() { return []; },
+      async acceptAgentShareInvite() {
+        calls.push("accept");
+        return { hostDeviceId: "lab", hostName: "Lab", fingerprint: "SHA256:verified" };
+      },
+      async saveRemoteServer() { calls.push("save"); return state; },
       async listLocalAgentModels(agent: string) {
         calls.push(agent);
         return agent === "pi" ? models : agent === "codex" ? models.slice(0, 6) : [];
+      },
+      async createAgentShareInvite(input) {
+        calls.push(JSON.stringify(input));
+        return { code: "agent-share:v1:test", expiresAt: Date.now() + 60_000 };
       },
       async createSharedMember(input) {
         state.sharedMembers.push({ id: "a", banned: false, disabledAgents: [], shareSecret: null, ...input });
@@ -852,11 +684,145 @@ describe("Shared member model permissions", () => {
         state.sharedMembers[0]!.allowedModels = input.allowedModels;
         return { ...state };
       },
-    } as AgentRemoteRpcApi;
+    };
     root = createRoot(container!);
-    await act(async () => root!.render(React.createElement(AgentRemoteSettingsPage, { api, locale: "zh" })));
+    await act(async () => root!.render(React.createElement(AgentRemoteSettingsPage, { api: api as AgentRemoteRpcApi, locale: "zh" })));
     return { calls, state };
   }
+
+  const add = '[data-testid="add-shared-member-btn"]';
+  const addServer = '[data-testid="add-remote-server-btn"]';
+  const hostInput = () => find("#ar-remote-host") as HTMLInputElement;
+  const makeCode = (expiresAt = Date.now() + 60_000) => "agent-share:v1:" + Buffer.from(JSON.stringify({
+    code: "demo", target: "设备", fingerprint: "SHA256:" + "A".repeat(43), token: "t".repeat(43), expiresAt,
+  })).toString("base64url");
+  const paste = async (value: string) => {
+    const event = new domWindow!.Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { getData: () => value } });
+    await act(async () => { hostInput().dispatchEvent(event as unknown as Event); });
+    expect(event.defaultPrevented).toBe(true);
+  };
+
+  it.each(["inline", "tabs"])("pastes direct links with agent-share as username or hostname (%s)", async layout => {
+    const { calls } = await renderMembers(layout, undefined, false, state => {
+      state.dshRemoteClient = { available: true, canAcceptInvite: true };
+    });
+    await click(addServer);
+    for (const [username, host] of [["agent-share", "192.0.2.12"], ["alice", "agent-share"]] as const) {
+      const password = "demo-" + username;
+      await paste(buildDirectShareUri({ username, password, host, sshPort: 2222 }));
+      expect(hostInput().value).toBe(host + ":2222");
+      expect((find("#ar-remote-user") as HTMLInputElement).value).toBe(username);
+      expect((find("#ar-remote-password") as HTMLInputElement).value).toBe(password);
+      expect((find('[data-testid="remote-modal-save"]') as HTMLButtonElement).disabled).toBe(false);
+    }
+    await click('[data-testid="remote-modal-save"]');
+    expect(calls).toEqual(["save"]);
+  });
+
+  it.each(["inline", "tabs"])("routes share codes to masked confirmation before redeeming (%s)", async layout => {
+    const code = makeCode();
+    Object.defineProperty(domWindow!.navigator, "clipboard", { value: { readText: async () => code } });
+    const { calls } = await renderMembers(layout, undefined, false, state => {
+      state.dshRemoteClient = { available: true, canAcceptInvite: true };
+    });
+    for (const action of ["paste", "button", "input"]) {
+      await click(addServer);
+      if (action === "paste") await paste("  " + code + "  ");
+      if (action === "button") await click('[data-testid="remote-paste-uri-btn"]');
+      if (action === "input") await act(async () => setInputValue(hostInput(), code));
+      expect(hostInput()).toBeNull();
+      const field = find("#ar-friend-code") as HTMLInputElement;
+      expect(field.type).toBe("password");
+      expect(field.value === code).toBe(true);
+      expect(container!.textContent).not.toContain(code);
+      expect(find('[data-testid="remote-modal-save"]')).toBeNull();
+      expect(calls).toEqual([]);
+      if (action !== "input") await click('[data-testid="remote-modal-cancel"]');
+    }
+    await click('[data-testid="accept-invite"]');
+    expect(calls).toEqual(["accept"]);
+    expect((find("#ar-remote-dsh-device") as HTMLSelectElement).value).toBe("lab");
+  });
+
+  it.each(["inline", "tabs"])("blocks editing, unsupported and malformed codes without echo (%s)", async layout => {
+    const { calls } = await renderMembers(layout, undefined, false, state => {
+      state.dshRemoteClient = { available: true, canAcceptInvite: false };
+      state.settings.remoteServers.push({ id: "lab", name: "Lab", host: "old:2222", username: "alice",
+        authMode: "password", enabled: false, agents: [] });
+    });
+    await click(addServer);
+    for (const [value, message] of [[makeCode(), "ds-harness-remote"], [makeCode(1), "已过期"],
+      ["agent-share:v1:bad", "完整"], ["agent-share:v2:future", "完整"]] as const) {
+      await paste(value);
+      expect(hostInput().value).toBe("");
+      expect(find('[role="alert"]')?.textContent).toContain(message);
+      expect(container!.textContent).not.toContain(value);
+    }
+    await click('[data-testid="remote-modal-cancel"]');
+    await click('[data-testid="remote-edit-lab"]');
+    await paste(makeCode());
+    expect(hostInput().value).toBe("old:2222");
+    expect(find('[role="alert"]')?.textContent).toContain("添加连接");
+    const alias = find("#ar-remote-name") as HTMLInputElement;
+    await act(async () => setInputValue(alias, makeCode()));
+    expect(alias.value).toBe("Lab");
+    expect((find('[data-testid="remote-modal-save"]') as HTMLButtonElement).disabled).toBe(true);
+    expect(calls).toEqual([]);
+  });
+
+  it.each(["inline", "tabs"])("only offers Remote when IP is off (%s)", async layout => {
+    await renderMembers(layout, undefined, true, state => { state.settings.localServer.enabled = false; });
+    await click(add);
+    expect(find('[data-testid="member-create-invite"]')).toBeTruthy();
+    expect(find("#ar-member-transport-direct")).toBeNull();
+    expect(find("#ar-member-username")).toBeNull();
+    expect(find(save)).toBeNull();
+  });
+
+  for (const gatewayReady of [false, true]) {
+    it.each(["inline", "tabs"])(`shows why Remote cannot invite, keeps device editing, gatewayReady=${gatewayReady} (%s)`, async layout => {
+      await renderMembers(layout, ["sol"], true, state => {
+        state.settings.localServer.enabled = false;
+        state.dshRemoteHost = { installed: true, registered: true, gatewayReady, canInvite: false };
+        state.sharedMembers[0]!.isDevice = true;
+      });
+      expect(find('[data-testid="local-remote-row"] [data-state]')?.dataset.state).toBe(gatewayReady ? "done" : "error");
+      expect(find('[data-testid="remote-host-help"]')?.textContent).toContain(gatewayReady ? "已授权设备" : "升级本机");
+      expect((find(add) as HTMLButtonElement).disabled).toBe(true);
+      await click(edit);
+      expect(find(save)).toBeTruthy();
+      expect(find("#ar-member-username")).toBeNull();
+      expect(status("pi")).toContain("1");
+    });
+  }
+
+  it.each(["inline", "tabs"])("keeps IP available with an incompatible Remote gateway (%s)", async layout => {
+    await renderMembers(layout, undefined, true, state => {
+      state.dshRemoteHost = { installed: true, registered: true, gatewayReady: false, canInvite: false };
+    });
+    expect(find('[data-testid="local-ssh-row"] [data-state]')?.dataset.state).toBe("done");
+    await click(add);
+    expect(find("#ar-member-username")).toBeTruthy();
+    expect(find("#ar-member-transport-dsh-remote-p2p")).toBeNull();
+  });
+
+  it.each(["inline", "tabs"])("submits and locks the Remote member tree (%s)", async layout => {
+    const { calls } = await renderMembers(layout, undefined, true);
+    await click('[data-testid="add-shared-member-btn"]');
+    await click("#ar-member-transport-dsh-remote-p2p");
+    expect(find("#ar-member-username")).toBeNull();
+    await click(row("codex") + " [role=switch]");
+    await click(trigger("pi"));
+    await click(clear);
+    const generate = '[data-testid="member-create-invite"]';
+    expect((find(generate) as HTMLButtonElement).disabled).toBe(true);
+    await click('input[value="sol"]');
+    await click(generate);
+    expect(JSON.parse(calls.at(-1)!)).toEqual({ allowedAgents: ["pi", "other"], allowedModels: { pi: ["sol"] } });
+    expect((find(trigger("pi")) as HTMLButtonElement).disabled).toBe(true);
+    expect(find('[data-testid="member-copy-invite"]')).toBeTruthy();
+  });
 
   it.each(["inline", "tabs"])("opens one row and selects across filtered results (%s)", async layout => {
     const { calls, state } = await renderMembers(layout);
@@ -981,6 +947,38 @@ const remoteGateways = [
 ];
 
 describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
+  it("does not inject a placeholder into the chat input from an iframe", async () => {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "<!doctype html>";
+    document.body.appendChild(frame);
+    const child = frame.contentWindow!;
+    expect(child.parent).not.toBe(child);
+    const slots: string[] = [];
+    const registrations: unknown[] = [];
+    let apply!: typeof import("../src/client/index.tsx").apply;
+    Object.assign(child, {
+      __ModuleLoader__: {
+        load({ factory }: { factory: (load: (id: string) => unknown) => { apply: typeof apply } }) {
+          apply = factory(id => id === "react" ? React : mockDshPrimitives).apply;
+        },
+      },
+    });
+    new Function("window", "document", fs.readFileSync(CLIENT_BUNDLE_PATH, "utf8"))(child, child.document);
+    const cleanup = await apply({
+      slots: {
+        inject(name, setup) { slots.push(name); return setup(); },
+        register(options) { registrations.push(options.id); },
+      },
+    });
+    try {
+      expect(slots).toContain("plugins.bundle.config");
+      expect(registrations).not.toContain("dsh-agent-share#acp-style");
+      expect(slots).not.toContain("conversation.input.left");
+    } finally {
+      await cleanup();
+    }
+  });
+
   it.each(remoteGateways)("DSH %s (%s) loads dist/client.js with ONLY react + dsh-client-ui-primitives/client, zero fabricated tokens or light hex fallbacks, and enforces progressive disclosure", async (_version, prefix) => {
     expect(fs.existsSync(CLIENT_BUNDLE_PATH)).toBe(true);
     const bundleSource = fs.readFileSync(CLIENT_BUNDLE_PATH, "utf8");
@@ -1045,15 +1043,12 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         settings: {
           binaryPath: "/opt/agent-remote",
           binaryVersion: "0.1.0",
-          sandboxFeatureEnabled: true,
           localServer: {
             enabled: false,
             baseIp: "127.0.0.1",
             sshPort: 2222,
             webPort: 3000,
             exposeLocalRuntime: false,
-            localTools: "client",
-            preferSandboxPlacement: true,
           },
           remoteServers: [
             {
@@ -1064,15 +1059,12 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
               username: "dev",
               authMode: "password",
               fingerprint: "SHA256:oldfp",
-              tools: "client",
-              placement: "outside",
               agents: [
                 {
                   id: "claude",
                   name: "Claude Code",
                   via: "executable",
                   version: "2.0.0",
-                  agentPlacement: ["outside"],
                 },
               ],
               fingerprintMismatch: {
@@ -1090,8 +1082,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
               enabled: true,
               username: "",
               authMode: "password",
-              tools: "client",
-              placement: "outside",
               agents: [],
             },
           ],
@@ -1120,10 +1110,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
               name: "Claude Code",
               via: "executable",
               version: "2.0.0",
-              agentPlacement: ["outside"],
             },
           ],
-          sandboxAvailable: true,
         },
         acpAdapterInstalled: false,
         acpAdapterRecommendedSpec: "@zaimokuza/dsh-acp-adapter",
@@ -1131,6 +1119,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         dshRemoteHost: {
           installed: true,
           registered: true,
+          gatewayReady: true,
           deviceId: "this-host",
           canInvite: true,
         },
@@ -1165,12 +1154,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
             kind: "lan",
           },
         ],
-        sandboxCapabilities: {
-          canEnforceNoneNetwork: true,
-          canEnforcePublicOnlyNetwork: false,
-          backends: [{ backend: "bubblewrap" }],
-          publicOnlyUnavailableReason: "slirp4netns is required",
-        },
         sharedMembers: [
           {
             id: "mem-alice",
@@ -1215,7 +1198,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         {
           async $mount(descriptor: { package: string; descriptors: unknown[] }) {
             expect(descriptor.package).toBe("dsh-agent-share");
-            expect(descriptor.descriptors.length).toBe(23);
+            expect(descriptor.descriptors.length).toBe(19);
             remoteMounted = true;
             remoteNamespaceService = namespace;
             return async () => {
@@ -1242,11 +1225,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         },
       );
 
-      const openedSidebarTabs: Array<{ kind: string; target?: unknown }> = [];
-      const registeredSidebarTabs: Array<Record<string, unknown>> = [];
       const copiedClipboard: string[] = [];
       let clipboardReadValue: string | null = "";
-      let injectCalledForSidebarTabs = false;
       Object.defineProperty(domWindow!.navigator, "clipboard", {
         configurable: true,
         value: {
@@ -1260,48 +1240,11 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         },
       });
 
-      const mockSidebarRightTabs = {
-        register(tab: Record<string, unknown>) {
-          registeredSidebarTabs.push(tab);
-          return () => {
-            const idx = registeredSidebarTabs.indexOf(tab);
-            if (idx >= 0) registeredSidebarTabs.splice(idx, 1);
-          };
-        },
-      };
-
       const openedBundles: string[] = [];
       const applyCleanup = await loadedModule!.apply({
         get(name: string) {
           if (name === "pluginNavigation") return { openBundle: (name: string) => openedBundles.push(name) };
           if (name === `${prefix}agentRemote`) return remoteNamespaceService;
-          if (name === "sidebarRight") {
-            return {
-              commandTarget() {
-                return { paneId: "right-pane-1" };
-              },
-              openTabFromTarget(kind: string, target: unknown) {
-                openedSidebarTabs.push({ kind, target });
-              },
-              openTab(kind: string) {
-                openedSidebarTabs.push({ kind });
-              },
-            };
-          }
-          if (name === "sidebarRightTabs") {
-            return mockSidebarRightTabs;
-          }
-          return undefined;
-        },
-        inject(deps: readonly string[], cb: (subCtx: Record<string, unknown>) => (() => void) | void) {
-          if (deps.includes("sidebarRightTabs")) {
-            injectCalledForSidebarTabs = true;
-            return cb({
-              get(name: string) {
-                return name === "sidebarRightTabs" ? mockSidebarRightTabs : undefined;
-              },
-            });
-          }
           return undefined;
         },
         locale: {
@@ -1352,39 +1295,9 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(remoteDisposed).toBe(false);
       expect(registeredLocaleDicts.map((d) => d.locale).sort()).toEqual(["en", "zh"]);
       expect(activeSlots.has("plugins.bundle.config")).toBe(true);
-      expect(activeSlots.has("conversation.input.left")).toBe(true);
-      expect(activeSlots.has("sidebar.right.pane.tab")).toBe(true);
+      expect(activeSlots.has("conversation.input.left")).toBe(false);
+      expect(activeSlots.has("sidebar.right.pane.tab")).toBe(false);
       expect(activeSlots.has("plugins.item")).toBe(false);
-
-      // Strict DSH slot registration contracts:
-      // 1) conversation.input.left is a `list` slot -> requires `id` (NOT `key`)
-      expect(activeSlots.get("conversation.input.left")!.options).toEqual({
-        name: "conversation.input.left",
-        id: "dsh-agent-share#sandbox-pill",
-        order: 50,
-      });
-      // 2) sidebar.right.pane.tab is a `keyed` slot -> `key === tabDef.id`, NO extra `kind`
-      expect(activeSlots.get("sidebar.right.pane.tab")!.options).toEqual({
-        name: "sidebar.right.pane.tab",
-        key: "dsh-agent-share#sandbox",
-      });
-      expect(injectCalledForSidebarTabs).toBe(true);
-      await new Promise((r) => setTimeout(r, 0));
-      expect(registeredSidebarTabs).toHaveLength(1);
-      expect(registeredSidebarTabs[0]?.id).toBe("dsh-agent-share#sandbox");
-      expect(registeredSidebarTabs[0]?.kind).toBe("agent-remote-sandbox");
-      const guide = (
-        registeredSidebarTabs[0]?.guide as Array<{
-          icon?: React.ComponentType<{ size?: number }>;
-          title?: () => string;
-          description?: () => string;
-        }>
-      )?.[0];
-      expect(typeof guide?.icon).toBe("function");
-      expect(guide?.icon).toBe(mockDshPrimitives.IconShieldOutlineRegular);
-      expect(guide?.title?.()).toBe("沙盒");
-      expect(guide?.description?.()).toBe("隔离文件读写与命令执行");
-      expect(React.createElement(guide!.icon!, { size: 26 })).toBeTruthy();
 
       const { createRoot } = await import("react-dom/client");
       const SlotComponent = activeSlots.get("plugins.bundle.config")!.component;
@@ -1394,7 +1307,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       await act(async () => {
         root!.render(React.createElement(SlotComponent, { view: "summary" }));
       });
-      expect(container!.querySelector('[data-testid="agent-remote-summary"]')?.textContent).toContain("会话沙箱");
+      expect(container!.querySelector('[data-testid="agent-remote-summary"]')?.textContent).toContain("分享本机");
       expect(container!.querySelector('[data-testid="agent-remote-settings"]')).toBeNull();
 
       // 2. `view: "page"` renders refactored progressive-disclosure layout
@@ -1487,7 +1400,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(features.querySelector("h2")?.textContent).toBe("Local Features");
       expect(features.querySelector('.ar-feature-header > h3 + [data-testid="local-scan-agents-btn"]')).toBeTruthy();
       expect(features.querySelector('[data-testid="local-expose-switch"]')).toBeNull();
-      expect(features.querySelector('.ar-feature-header > h3 + [data-testid="sandbox-feature-switch"]')).toBeTruthy();
+      expect(features.querySelector('[data-testid="sandbox-feature-switch"]')).toBeNull();
       expect(features.querySelector('[data-testid="local-agent-badges"]')).toBeNull();
       expect(features.querySelector('[data-testid="local-refresh-agents-btn"]')).toBeNull();
       expect(local.hasAttribute("open")).toBe(true);
@@ -1745,9 +1658,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(local.querySelector("#ar-member-username")).toBeNull();
       const beforeCopy = copiedClipboard.length;
       await act(async () => local.querySelector<HTMLButtonElement>('[data-testid="member-copy-invite"]')!.click());
-      expect(copiedClipboard.slice(beforeCopy)).toEqual(["invite-test"]);
-      await act(async () => memberDirectTab.click());
-      expect(local.querySelector("#ar-member-username")).toBeTruthy();
+      expect(copiedClipboard.slice(beforeCopy)).toEqual(["agent-share:v1:invite-test"]);
+      expect(memberDirectTab.disabled).toBe(true);
       await act(async () => local.querySelector<HTMLButtonElement>('[data-testid="member-modal-cancel"]')!.click());
       expect(container!.querySelector('[data-testid="dsh-remote-allow-port-btn"]')).toBeNull();
 
@@ -2041,11 +1953,14 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       await act(async () => setInputValue(code, "bad"));
       await act(async () => accept.click());
       expect(container!.querySelector("#ar-friend-code")).toBe(code);
+      expect(container!.textContent).toContain("This code expired");
+      expect(container!.textContent).not.toContain("Member access claimed");
       await act(async () => setInputValue(code, "  invite-test  "));
       await act(async () => accept.click());
       expect(container!.querySelector("#ar-friend-code")).toBeNull();
       const acceptedDevice = container!.querySelector<HTMLSelectElement>("#ar-remote-dsh-device")!;
       expect(acceptedDevice.value).toBe("friend");
+      expect(container!.querySelector('[data-testid="remote-preset-fingerprint"]')?.textContent).toContain("SHA256:verified");
       expect(Array.from(acceptedDevice.querySelectorAll("optgroup"), group => group.label))
         .toEqual(["My devices", "Shared with me"]);
 
@@ -2117,6 +2032,11 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(container!.querySelector("#ar-tab-sharing")?.getAttribute("aria-selected")).toBe("true");
       expect(container!.querySelector(".ar-settings-group > summary")).toBeNull();
       await clickAction("add-shared-member-btn");
+      expect(container!.querySelector('[role="dialog"] [data-testid="member-create-invite"]')).toBeTruthy();
+      expect(container!.querySelector("#ar-member-username")).toBeNull();
+      await clickAction("member-modal-cancel");
+      await act(async () => container!.querySelector<HTMLButtonElement>('[data-testid="local-enabled-switch"] button')!.click());
+      await clickAction("add-shared-member-btn");
       expect(container!.querySelector('[role="dialog"] #ar-member-transport-dsh-remote-p2p')).toBeTruthy();
       await act(async () => setInputValue(container!.querySelector<HTMLInputElement>("#ar-member-username")!, "alice"));
       await clickAction("member-modal-save");
@@ -2130,7 +2050,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(container!.querySelector('[role="dialog"] #ar-remote-transport-dsh-remote-p2p')).toBeTruthy();
       await clickAction("remote-modal-cancel");
       await act(async () => container!.querySelector<HTMLButtonElement>("#ar-tab-general")!.click());
-      expect(container!.querySelector('[data-testid="sandbox-feature-switch"]')).toBeTruthy();
+      expect(container!.querySelector('[data-testid="sandbox-feature-switch"]')).toBeNull();
+      expect(container!.querySelector('[data-testid="local-scan-agents-btn"]')).toBeTruthy();
       expect(container!.querySelector('[data-testid="copy-acp-package"]')).toBeTruthy();
       await act(async () => root!.render(null));
       await act(async () => root!.render(React.createElement(SlotComponent, { view: "page" })));
@@ -2139,134 +2060,9 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       expect(container!.querySelector('[data-testid="settings-tabs"]')).toBeNull();
       expect(container!.querySelectorAll("details.ar-settings-group > summary").length).toBeGreaterThanOrEqual(4);
 
-      // 9. Input Sandbox Pill (`conversation.input.left`) & Right Sidebar Sandbox Panel (`sidebar.right.pane.tab`)
-      const SandboxPillSlot = activeSlots.get("conversation.input.left")!.component;
-      const SidebarTabSlot = activeSlots.get("sidebar.right.pane.tab")!.component;
-
-      await act(async () => {
-        root!.render(
-          React.createElement(
-            "div",
-            null,
-            React.createElement(SandboxPillSlot, { sessionId: "sess-ui-1" }),
-            React.createElement(SidebarTabSlot, {
-              sessionId: "sess-ui-1",
-              tab: { kind: "agent-remote-sandbox", sessionId: "sess-ui-1" },
-            }),
-          ),
-        );
-      });
-
-      const pill = container!.querySelector('[data-testid="sandbox-pill"]') as HTMLElement;
-      expect(pill).toBeTruthy();
-      expect(pill.getAttribute("data-enabled")).toBe("false");
-      expect(pill.style.borderRadius).toBe("var(--dsw-radius-sm, 6px)");
-      expect(pill.style.background).toBe("transparent");
-      expect(pill.style.color).toBe("var(--dsw-alias-label-secondary)");
-      expect(pill.querySelector('[data-dsh-icon="Shield"]')).toBeTruthy();
-      expect(pill.querySelector('[data-dsh-primitive="StateDot"]')).toBeNull();
-      expect(pill.textContent?.trim()).toBe("Sandbox");
-      // Progressive disclosure: OFF state hides chevron & Menu completely
-      expect(container!.querySelector('[data-testid="sandbox-pill-menu-trigger"]')).toBeNull();
-
-      // Click main button to toggle sandbox ON -> chevron appears, clean "Sandbox" with native business tokens
-      const pillToggle = container!.querySelector(
-        '[data-testid="sandbox-pill-toggle"]',
-      ) as HTMLButtonElement;
-      await act(async () => {
-        pillToggle.click();
-      });
-      expect(pill.getAttribute("data-enabled")).toBe("true");
-      expect(pill.style.color).toBe("var(--dsw-alias-state-business-primary)");
-      expect(pill.style.background).toBe("var(--dsw-alias-state-business-tertiary)");
-      expect(pill.querySelector('[data-dsh-primitive="StateDot"]')).toBeNull();
-      expect(pill.textContent?.trim()).toBe("Sandbox");
-
-      // Open pull-up menu when !canPublicOnly: shows purpose + status labels, open-sandbox-panel, turn-off-sandbox (no disabled toggle-network, no raw error stack)
-      const menuTrigger = container!.querySelector(
-        '[data-testid="sandbox-pill-menu-trigger"]',
-      ) as HTMLButtonElement;
-      expect(menuTrigger).toBeTruthy();
-      expect(menuTrigger.getAttribute("aria-haspopup")).toBe("menu");
-      expect(menuTrigger.getAttribute("aria-expanded")).toBe("false");
-      await act(async () => {
-        menuTrigger.click();
-      });
-      expect(menuTrigger.getAttribute("aria-expanded")).toBe("true");
-      const menuContent = container!.querySelector('[data-testid="mock-menu-content"]')!;
-      const menuLabels = [...menuContent.querySelectorAll('[data-menu-label="true"]')].map(
-        (el) => el.textContent ?? "",
-      );
-      expect(menuLabels.length).toBe(2);
-      expect(menuLabels[0]).toContain("~/.ssh");
-      expect(menuLabels[1]).toContain("Bubblewrap");
-      const menuItemIds = [...menuContent.querySelectorAll('[role="menuitem"]')].map((el) =>
-        el.getAttribute("data-menu-id"),
-      );
-      expect(menuItemIds).toEqual(["open-sandbox-panel", "turn-off-sandbox"]);
-      expect(menuContent.textContent).not.toContain("slirp4netns");
-
-      const openPanelItem = container!.querySelector(
-        '[data-menu-id="open-sandbox-panel"]',
-      ) as HTMLButtonElement;
-      await act(async () => {
-        openPanelItem.click();
-      });
-      expect(openedSidebarTabs).toEqual([
-        { kind: "agent-remote-sandbox", target: { paneId: "right-pane-1" } },
-      ]);
-
-      // Right sidebar panel: flat layout with purpose description + workspace & static Offline policy (never exposes raw slirp4netns error stack)
-      const sidebarPanel = container!.querySelector('[data-testid="sandbox-sidebar-panel"]')!;
-      expect(sidebarPanel).toBeTruthy();
-      expect(sidebarPanel.textContent).not.toContain("slirp4netns");
-      expect(container!.querySelector('[data-testid="sandbox-purpose-text"]')?.textContent).toContain(
-        "~/.ssh",
-      );
-      expect(container!.querySelector('[data-testid="sandbox-basic-facts"]')).toBeTruthy();
-      expect(container!.querySelector('[data-testid="sandbox-workspace-path"]')?.textContent).toBe(
-        "/workspace/demo",
-      );
-      expect(container!.querySelector('[data-testid="sandbox-network-static"]')?.textContent).toBe(
-        "Offline",
-      );
-      expect(container!.querySelector('[data-testid="sandbox-network-switch"]')).toBeNull();
-      expect(sidebarPanel.querySelector('[data-dsh-primitive="Tag"]')).toBeNull();
-
-      const auditItem = container!.querySelector(
-        '[data-testid="sandbox-audit-item-sandbox_bash"]',
-      )!;
-      expect(auditItem).toBeTruthy();
-      expect(auditItem.textContent).toContain("bash");
-      expect(auditItem.textContent).not.toContain("sandbox_bash");
-      expect(
-        auditItem.querySelector('[data-dsh-primitive="StateDot"]')?.getAttribute("data-size"),
-      ).toBe("6");
-
-      // Clear audit log -> shows empty state while enabled
-      const clearAuditBtn = container!.querySelector(
-        '[data-testid="sandbox-clear-audit-btn"]',
-      ) as HTMLButtonElement;
-      expect(clearAuditBtn).toBeTruthy();
-      await act(async () => {
-        clearAuditBtn.click();
-      });
-      expect(calls).toContain("clearSessionSandboxAudit:sess-ui-1");
-      expect(container!.querySelector('[data-testid="sandbox-activity-empty"]')).toBeTruthy();
-      expect(container!.querySelector('[data-testid="sandbox-clear-audit-btn"]')).toBeNull();
-
-      // Turn sandbox OFF when auditEvents is empty -> chevron disappears AND sidebar renders nothing below row 1
-      await act(async () => {
-        pillToggle.click();
-      });
-      expect(pill.getAttribute("data-enabled")).toBe("false");
-      expect(container!.querySelector('[data-testid="sandbox-pill-menu-trigger"]')).toBeNull();
-      expect(container!.querySelector('[data-testid="sandbox-activity-section"]')).toBeNull();
-
-      // 10. Unload via returned cleanup disposes slots + sidebar tab + Typert remote
+      // 9. Unload disposes slots + Typert remote
       await applyCleanup();
       expect(activeSlots.size).toBe(0);
-      expect(registeredSidebarTabs).toHaveLength(0);
       expect(remoteDisposed).toBe(true);
 
       // Zero act(...) warnings!
@@ -2277,16 +2073,12 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     }
   });
 
-  it("shows Allow network toggle when canEnforcePublicOnlyNetwork=true, hides P2P transport when unavailable, and filters dsh from local ACP entries", async () => {
-    const { SandboxPill } = await import("../src/client/sandbox-pill.tsx");
-    const { SandboxSidebarPanel } = await import("../src/client/sandbox-sidebar.tsx");
+  it("hides P2P transport when unavailable, and filters dsh from local ACP entries", async () => {
     const { AgentRemoteSettingsPage } = await import(
       "../src/client/settings-page.tsx"
     );
     const { buildManagedAcpEntries } = await import("../src/host/acp-sync.ts");
     const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
-
-    expect(DEFAULT_LOCAL_SERVER_CONFIG.preferSandboxPlacement).toBe(true);
 
     const entries = buildManagedAcpEntries({
       binaryPath: "/opt/agent-remote",
@@ -2299,21 +2091,18 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         sshFingerprint: null,
         initialAdminPassword: null,
         error: null,
-        sandboxAvailable: true,
         agents: [
           {
             id: "dsh",
             name: "DSH",
             via: "executable",
             version: "0.3.0",
-            agentPlacement: ["inside", "outside"],
           },
           {
             id: "claude",
             name: "Claude Code",
             via: "executable",
             version: "2.0.0",
-            agentPlacement: ["inside", "outside"],
           },
         ],
       },
@@ -2323,30 +2112,12 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     });
     expect(Object.keys(entries)).toEqual(["ar-local-claude"]);
 
-    let sandboxState: SessionSandboxState = {
-      sessionId: "sess-net-1",
-      enabled: true,
-      binaryReady: true,
-      networkMode: "public-only",
-      effectiveNetworkMode: "public-only",
-      workspacePath: "/workspace/demo",
-      workerStatus: "idle",
-      workerError: null,
-      backend: "bubblewrap",
-      canEnforceNoneNetwork: true,
-      canEnforcePublicOnlyNetwork: true,
-      publicOnlyUnavailableReason: null,
-      auditEvents: [],
-      updatedAt: new Date().toISOString(),
-    };
-
     const mockApi: AgentRemoteRpcApi = {
       ...optionalRpcStubs,
       async getState() {
         return {
           hostname: "dev-mac.local",
           settings: {
-            sandboxFeatureEnabled: true,
             localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG, enabled: false, exposeLocalRuntime: false },
             remoteServers: [],
           },
@@ -2369,7 +2140,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
             initialAdminPassword: null,
             error: null,
             agents: [],
-            sandboxAvailable: true,
           },
           acpAdapterInstalled: true,
           acpAdapterRecommendedSpec: "@zaimokuza/dsh-acp-adapter",
@@ -2414,10 +2184,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
               kind: "tailscale",
             },
           ],
-          sandboxCapabilities: {
-            canEnforceNoneNetwork: true,
-            canEnforcePublicOnlyNetwork: true,
-          },
           sharedMembers: [],
         };
       },
@@ -2461,25 +2227,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       async installAcpAdapter() {
         return this.getState();
       },
-      async setSandboxFeatureEnabled() {
-        return this.getState();
-      },
-      async getSessionSandbox() {
-        return structuredClone(sandboxState);
-      },
-      async setSessionSandbox(_sessionId, patch) {
-        const nextMode = patch.networkMode ?? sandboxState.networkMode;
-        sandboxState = {
-          ...sandboxState,
-          enabled: patch.enabled ?? sandboxState.enabled,
-          networkMode: nextMode,
-          effectiveNetworkMode: nextMode,
-        };
-        return structuredClone(sandboxState);
-      },
-      async clearSessionSandboxAudit() {
-        return structuredClone(sandboxState);
-      },
       async createSharedMember() {
         return this.getState();
       },
@@ -2492,30 +2239,11 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     };
 
     const { createRoot } = await import("react-dom/client");
-    const sandboxBus = await import("../src/client/sandbox-bus.ts");
-    sandboxBus.emitSandboxFeatureEnabled(true);
     root = createRoot(container!);
 
     await act(async () => {
       root!.render(
-        React.createElement(
-          "div",
-          null,
-          React.createElement(SandboxPill, {
-            api: mockApi,
-            sessionId: "sess-net-1",
-            locale: "zh",
-          }),
-          React.createElement(SandboxSidebarPanel, {
-            api: mockApi,
-            sessionId: "sess-net-1",
-            locale: "zh",
-          }),
-          React.createElement(AgentRemoteSettingsPage, {
-            api: mockApi,
-            locale: "zh",
-          }),
-        ),
+        React.createElement(AgentRemoteSettingsPage, { api: mockApi, locale: "zh" }),
       );
     });
 
@@ -2573,34 +2301,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       addBtn.click();
     });
     expect(container!.querySelector('[data-testid="remote-transport-section"]')).toBeNull();
-
-    // SandboxPill menu includes toggle-network + open-sandbox-panel when canPublicOnly=true
-    const menuTrigger = container!.querySelector(
-      '[data-testid="sandbox-pill-menu-trigger"]',
-    ) as HTMLButtonElement;
-    await act(async () => {
-      menuTrigger.click();
-    });
-    const menuItemIds = [
-      ...container!.querySelectorAll('[data-testid="mock-menu-content"] [role="menuitem"]'),
-    ].map((el) => el.getAttribute("data-menu-id"));
-    expect(menuItemIds).toEqual([
-      "toggle-network",
-      "open-sandbox-panel",
-      "turn-off-sandbox",
-    ]);
-
-    // Sidebar renders Allow network switch when enabled && canPublicOnly
-    const netSwitch = container!.querySelector(
-      '[data-testid="sandbox-network-switch"] button[role="switch"]',
-    ) as HTMLButtonElement;
-    expect(netSwitch).toBeTruthy();
-    expect(netSwitch.getAttribute("aria-checked")).toBe("true");
-    await act(async () => {
-      netSwitch.click();
-    });
-    expect(netSwitch.getAttribute("aria-checked")).toBe("false");
-    expect(sandboxState.effectiveNetworkMode).toBe("none");
   });
 
   it("falls back synchronously to execCommand copy in non-HTTPS contexts, respects modal focus trap, never fakes Copied on failure, and degrades paste UI safely", async () => {
@@ -2697,7 +2397,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
               initialAdminPassword: "init-secret-pw-999",
               error: null,
               agents: [],
-              sandboxAvailable: true,
             },
             acpAdapterInstalled: false,
             acpAdapterRecommendedSpec: "@zaimokuza/dsh-acp-adapter@0.3.0-rc.4.6",
@@ -2712,10 +2411,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
                 kind: "wan",
               },
             ],
-            sandboxCapabilities: {
-              canEnforceNoneNetwork: true,
-              canEnforcePublicOnlyNetwork: false,
-            },
             sharedMembers: [
               {
                 id: "mem-bob",
@@ -2773,18 +2468,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         },
         async installAcpAdapter() {
           return this.getState();
-        },
-        async setSandboxFeatureEnabled() {
-          return this.getState();
-        },
-        async getSessionSandbox() {
-          throw new Error("not used");
-        },
-        async setSessionSandbox() {
-          throw new Error("not used");
-        },
-        async clearSessionSandboxAudit() {
-          throw new Error("not used");
         },
         async createSharedMember() {
           return this.getState();
@@ -2968,509 +2651,12 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     }
   });
 
-  it("hot-hides SandboxPill & unregisters sidebarRightTabs when global Session Sandbox switch is turned off, and auto-hides SandboxPill for acp-* providers", async () => {
-    const clientMod = await import("../src/client/index.tsx");
-    const sandboxBus = await import("../src/client/sandbox-bus.ts");
-    const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
-
-    // Ensure clean starting state
-    sandboxBus.emitSandboxFeatureEnabled(true);
-
-    let featureEnabled = true;
-    let sandboxState: SessionSandboxState = {
-      sessionId: "sess-stage18",
-      enabled: true,
-      binaryReady: true,
-      networkMode: "none",
-      effectiveNetworkMode: "none",
-      workspacePath: "/home/dev/projects/my-app",
-      workerStatus: "running",
-      workerError: null,
-      backend: "bubblewrap",
-      canEnforceNoneNetwork: true,
-      canEnforcePublicOnlyNetwork: false,
-      publicOnlyUnavailableReason: null,
-      auditEvents: [],
-      updatedAt: new Date().toISOString(),
-    };
-
-    const { namespace } = createMockTypertRemoteNamespace({
-      hostname: "stage18-box",
-      settings: {
-        sandboxFeatureEnabled: true,
-        localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG },
-        remoteServers: [],
-      },
-      binary: {
-        state: "ready",
-        binaryPath: "/opt/agent-remote",
-        version: "0.1.0",
-        source: "cache",
-        downloadedBytes: 100,
-        totalBytes: 100,
-        percent: 100,
-        error: null,
-      },
-      localServer: {
-        status: "stopped",
-        pid: null,
-        webUrl: null,
-        sshAddress: null,
-        sshFingerprint: null,
-        initialAdminPassword: null,
-        error: null,
-        agents: [],
-        sandboxAvailable: true,
-      },
-      acpAdapterInstalled: true,
-      acpAdapterRecommendedSpec: "@zaimokuza/dsh-acp-adapter",
-      syncedEntryIds: [],
-      dshRemoteHost: { installed: false, registered: false },
-      dshRemoteClient: { available: false },
-      networkInterfaces: [],
-      sandboxCapabilities: {
-        canEnforceNoneNetwork: true,
-        canEnforcePublicOnlyNetwork: false,
-      },
-      sharedMembers: [],
-    });
-
-    const origSetFeature = namespace.setSandboxFeatureEnabled;
-    namespace.setSandboxFeatureEnabled = async (enabled: boolean) => {
-      featureEnabled = enabled;
-      if (!enabled) {
-        sandboxState = { ...sandboxState, enabled: false };
-      }
-      return origSetFeature(enabled);
-    };
-    namespace.getSessionSandbox = async () => ({
-      ok: true,
-      value: structuredClone(sandboxState),
-    });
-    namespace.setSessionSandbox = async (_id, patch) => {
-      sandboxState = {
-        ...sandboxState,
-        enabled: patch.enabled ?? sandboxState.enabled,
-      };
-      return { ok: true, value: structuredClone(sandboxState) };
-    };
-
-    const registeredTabs = new Map<string, Record<string, unknown>>();
-    const activeSlots = new Map<
-      string,
-      React.ComponentType<Record<string, unknown>>
-    >();
-
-    const ctx: Record<string, unknown> = {
-      locale: { getLocale: () => ({ active: "zh" }) },
-      remote: {
-        $mount: async () => () => {},
-        agentRemote: namespace,
-      },
-      sidebarRightTabs: {
-        register(tab: Record<string, unknown>) {
-          const id = String(tab.id);
-          registeredTabs.set(id, tab);
-          return () => {
-            registeredTabs.delete(id);
-          };
-        },
-      },
-      slots: {
-        inject(_name: string, factory: () => (() => void) | void) {
-          return factory();
-        },
-        register(
-          options: { name: string },
-          comp: React.ComponentType<Record<string, unknown>>,
-        ) {
-          activeSlots.set(options.name, comp);
-          return () => {
-            activeSlots.delete(options.name);
-          };
-        },
-      },
-    };
-
-    const cleanup = await clientMod.apply(ctx as unknown as Parameters<typeof clientMod.apply>[0]);
-    try {
-      expect(registeredTabs.has(clientMod.SANDBOX_TAB_DEFINITION_ID)).toBe(true);
-
-      const SettingsSlot = activeSlots.get("plugins.bundle.config")!;
-      const PillSlot = activeSlots.get("conversation.input.left")!;
-
-      let currentSelection: {
-        next?: { provider?: string } | null;
-        lastUsed?: { provider?: string } | null;
-      } = { next: { provider: "deepseek" } };
-
-      const useProjection = (name: string) =>
-        name === "modelSelection" ? currentSelection : undefined;
-
-      function Harness() {
-        return React.createElement(
-          "div",
-          null,
-          React.createElement(SettingsSlot, { locale: "zh" }),
-          React.createElement(PillSlot, {
-            sessionId: "sess-stage18",
-            locale: "zh",
-            useProjection,
-          }),
-        );
-      }
-
-      const { createRoot } = await import("react-dom/client");
-      root = createRoot(container!);
-      await act(async () => {
-        root!.render(React.createElement(Harness));
-      });
-
-      // Initially visible for non-acp provider, settings shows Session Sandbox switch ON
-      expect(container!.querySelector('[data-testid="sandbox-feature-section"]')).toBeTruthy();
-      const featureSwitch = container!.querySelector(
-        '[data-testid="sandbox-feature-switch"] button[role="switch"]',
-      ) as HTMLButtonElement;
-      expect(featureSwitch.getAttribute("aria-checked")).toBe("true");
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeTruthy();
-
-      // Clicking turn-off-sandbox in menu turns off current session sandbox
-      const menuTrigger = container!.querySelector(
-        '[data-testid="sandbox-pill-menu-trigger"]',
-      ) as HTMLButtonElement;
-      await act(async () => {
-        menuTrigger.click();
-      });
-      const turnOffItem = container!.querySelector(
-        '[data-menu-id="turn-off-sandbox"]',
-      ) as HTMLButtonElement;
-      expect(turnOffItem).toBeTruthy();
-      await act(async () => {
-        turnOffItem.click();
-      });
-      expect(sandboxState.enabled).toBe(false);
-
-      // Toggle global Session Sandbox switch OFF -> pill immediately disappears & sidebar tab unregistered
-      await act(async () => {
-        featureSwitch.click();
-      });
-      expect(featureEnabled).toBe(false);
-      expect(featureSwitch.getAttribute("aria-checked")).toBe("false");
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeNull();
-      expect(registeredTabs.has(clientMod.SANDBOX_TAB_DEFINITION_ID)).toBe(false);
-
-      // Toggle global switch back ON -> pill & sidebar tab immediately restored
-      await act(async () => {
-        featureSwitch.click();
-      });
-      expect(featureEnabled).toBe(true);
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeTruthy();
-      expect(registeredTabs.has(clientMod.SANDBOX_TAB_DEFINITION_ID)).toBe(true);
-
-      // Switch active provider to acp-* via next -> SandboxPill automatically returns null
-      currentSelection = { next: { provider: "acp-ar-gpu-claude" } };
-      await act(async () => {
-        root!.render(React.createElement(Harness));
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeNull();
-
-      // Switch active provider to acp-* via lastUsed (next undefined) -> still hidden
-      currentSelection = { lastUsed: { provider: "acp-codex" } };
-      await act(async () => {
-        root!.render(React.createElement(Harness));
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeNull();
-
-      // Switch back to native provider -> SandboxPill reappears
-      currentSelection = { next: { provider: "anthropic" } };
-      await act(async () => {
-        root!.render(React.createElement(Harness));
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeTruthy();
-    } finally {
-      sandboxBus.emitSandboxFeatureEnabled(true);
-      await cleanup();
-    }
-  });
-
-  it.each(remoteGateways)("DSH %s (%s) SandboxPillSlot uses modelDirectories + remote.llm allowlist and hides on blank acp-* defaults, loading, and non-builtin providers", async (_version, prefix) => {
-    const clientMod = await import("../src/client/index.tsx");
-    const sandboxBus = await import("../src/client/sandbox-bus.ts");
-    const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
-    const { namespace } = createMockTypertRemoteNamespace({
-      hostname: "builtin-test-box",
-      settings: {
-        sandboxFeatureEnabled: true,
-        localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG },
-        remoteServers: [],
-      },
-      binary: {
-        state: "ready",
-        binaryPath: "/opt/agent-remote",
-        version: "0.1.0",
-        source: "cache",
-        downloadedBytes: 100,
-        totalBytes: 100,
-        percent: 100,
-        error: null,
-      },
-      localServer: {
-        status: "stopped",
-        pid: null,
-        webUrl: null,
-        sshAddress: null,
-        sshFingerprint: null,
-        initialAdminPassword: null,
-        error: null,
-        agents: [],
-        sandboxAvailable: true,
-      },
-      acpAdapterInstalled: true,
-      acpAdapterRecommendedSpec: "@zaimokuza/dsh-acp-adapter",
-      syncedEntryIds: [],
-      dshRemoteHost: { installed: false, registered: false },
-      dshRemoteClient: { available: false },
-      networkInterfaces: [],
-      sandboxCapabilities: {
-        canEnforceNoneNetwork: true,
-        canEnforcePublicOnlyNetwork: false,
-      },
-      sharedMembers: [],
-    });
-    sandboxBus.emitSandboxFeatureEnabled(true);
-
-    namespace.getSessionSandbox = async (sessionId: string) => ({
-      ok: true,
-      value: {
-        sessionId,
-        enabled: true,
-        binaryReady: true,
-        networkMode: "none",
-        effectiveNetworkMode: "none",
-        canEnforceNoneNetwork: true,
-        canEnforcePublicOnlyNetwork: false,
-        publicOnlyUnavailableReason: null,
-        backend: "bubblewrap",
-        workspacePath: "/tmp/ws",
-        workerStatus: "idle",
-        workerError: null,
-        auditEvents: [],
-        updatedAt: new Date().toISOString(),
-      },
-    });
-
-    type DirSnap = {
-      current?: { provider?: string; model?: string } | null;
-      pending?: { provider?: string; model?: string } | null;
-      status?: "idle" | "loading" | "selecting" | "ready" | "error";
-    };
-    let dirSnapshot: DirSnap = { current: null, pending: null, status: "idle" };
-    const dirListeners = new Set<() => void>();
-    let loadCalls = 0;
-    let resolveLoad: (() => void) | null = null;
-    const setDirSnapshot = (next: DirSnap) => {
-      dirSnapshot = next;
-      for (const fn of dirListeners) fn();
-    };
-
-    const directory = {
-      store: {
-        getSnapshot: () => dirSnapshot,
-        subscribe: (fn: () => void) => {
-          dirListeners.add(fn);
-          return () => {
-            dirListeners.delete(fn);
-          };
-        },
-      },
-      load: () => {
-        loadCalls += 1;
-        setDirSnapshot({ current: null, pending: null, status: "loading" });
-        return new Promise<void>((resolve) => {
-          resolveLoad = resolve;
-        });
-      },
-    };
-
-    let resolveProviders!: (val: {
-      ok: true;
-      value: Array<{ provider: string; settingsNs: string }>;
-    }) => void;
-    const activeSlots = new Map<
-      string,
-      React.ComponentType<Record<string, unknown>>
-    >();
-    const remoteEventListeners = new Map<string, () => void>();
-
-    const ctx: Record<string, unknown> = {
-      locale: { getLocale: () => ({ active: "zh" }) },
-      remote: {
-        $mount: async () => () => {},
-        $on: (event: string, listener: () => void) => {
-          remoteEventListeners.set(event, listener);
-          return () => {
-            remoteEventListeners.delete(event);
-          };
-        },
-      },
-      get(name: string) {
-        if (name === `${prefix}agentRemote`) return namespace;
-        if (name === `${prefix}llm`) return {
-          listConfigurableProviders: () =>
-            new Promise((resolve) => {
-              resolveProviders = resolve;
-            }),
-        };
-        return undefined;
-      },
-      inject: (
-        deps: readonly string[],
-        cb: (subCtx: Record<string, unknown>) => (() => void) | void,
-      ) => {
-        if (deps.includes("modelDirectories")) {
-          return cb({
-            modelDirectories: {
-              directoryFor: (sessionId: string) => {
-                expect(sessionId).toBe("sess-blank");
-                return directory;
-              },
-            },
-          });
-        }
-        return undefined;
-      },
-      slots: {
-        inject(_name: string, factory: () => (() => void) | void) {
-          return factory();
-        },
-        register(
-          options: { name: string },
-          comp: React.ComponentType<Record<string, unknown>>,
-        ) {
-          activeSlots.set(options.name, comp);
-          return () => {
-            activeSlots.delete(options.name);
-          };
-        },
-      },
-    };
-
-    const cleanup = await clientMod.apply(ctx as unknown as Parameters<typeof clientMod.apply>[0]);
-    try {
-      const PillSlot = activeSlots.get("conversation.input.left")!;
-      // Blank draft session: projection has neither next nor lastUsed
-      const useProjection = (name: string) =>
-        name === "modelSelection"
-          ? { next: undefined, lastUsed: undefined }
-          : undefined;
-
-      const { createRoot } = await import("react-dom/client");
-      root = createRoot(container!);
-      await act(async () => {
-        root!.render(
-          React.createElement(PillSlot, {
-            sessionId: "sess-blank",
-            locale: "zh",
-            useProjection,
-          }),
-        );
-      });
-
-      // Triggered directory.load() from idle and stays hidden while loading (no flash)
-      expect(loadCalls).toBe(1);
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeNull();
-
-      // Resolve directory to blank default acp-* agent AND resolve configurable providers
-      await act(async () => {
-        resolveProviders({
-          ok: true,
-          value: [
-            { provider: "deepseek-account", settingsNs: "llm-deepseek-account" },
-            { provider: "deepseek-official", settingsNs: "llm-deepseek-api-key" },
-            { provider: "my-vllm-gateway", settingsNs: "llm-pi-ai" },
-            { provider: "third-party-plugin-llm", settingsNs: "some-third-party-ns" },
-          ],
-        });
-        setDirSnapshot({
-          current: { provider: "acp-ar-host-gateway-antigravity", model: "default" },
-          pending: null,
-          status: "ready",
-        });
-        resolveLoad?.();
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeNull();
-
-      // Non-builtin 3rd-party provider (not in builtin settings namespaces) -> hidden
-      await act(async () => {
-        setDirSnapshot({
-          current: { provider: "external-custom-agent", model: "v1" },
-          pending: null,
-          status: "ready",
-        });
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeNull();
-
-      await act(async () => {
-        setDirSnapshot({
-          current: { provider: "third-party-plugin-llm", model: "m1" },
-          pending: null,
-          status: "ready",
-        });
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeNull();
-
-      // Built-in deepseek-account -> visible
-      await act(async () => {
-        setDirSnapshot({
-          current: { provider: "deepseek-account", model: "deepseek-chat" },
-          pending: null,
-          status: "ready",
-        });
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeTruthy();
-
-      // Live transition to acp-claude -> hidden immediately
-      await act(async () => {
-        setDirSnapshot({
-          current: { provider: "deepseek-account", model: "deepseek-chat" },
-          pending: { provider: "acp-claude", model: "default" },
-          status: "selecting",
-        });
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeNull();
-
-      // Live transition to custom llm-pi-ai provider -> visible again
-      await act(async () => {
-        setDirSnapshot({
-          current: { provider: "my-vllm-gateway", model: "qwen-coder" },
-          pending: null,
-          status: "ready",
-        });
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeTruthy();
-
-      // Built-in deepseek-official -> visible
-      await act(async () => {
-        setDirSnapshot({
-          current: { provider: "deepseek-official", model: "deepseek-reasoner" },
-          pending: null,
-          status: "ready",
-        });
-      });
-      expect(container!.querySelector('[data-testid="sandbox-pill"]')).toBeTruthy();
-    } finally {
-      sandboxBus.emitSandboxFeatureEnabled(true);
-      await cleanup();
-    }
-  });
-
   it("mounts ACP trigger busy uniform-dimming style on apply and removes it on cleanup", async () => {
     const clientMod = await import("../src/client/index.tsx");
     const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
     const { namespace } = createMockTypertRemoteNamespace({
       hostname: "busy-style-box",
       settings: {
-        sandboxFeatureEnabled: true,
         localServer: { ...DEFAULT_LOCAL_SERVER_CONFIG },
         remoteServers: [],
       },
@@ -3493,7 +2679,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         initialAdminPassword: null,
         error: null,
         agents: [],
-        sandboxAvailable: true,
       },
       acpAdapterInstalled: true,
       acpAdapterRecommendedSpec: "@zaimokuza/dsh-acp-adapter",
@@ -3501,10 +2686,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       dshRemoteHost: { installed: false, registered: false },
       dshRemoteClient: { available: false },
       networkInterfaces: [],
-      sandboxCapabilities: {
-        canEnforceNoneNetwork: true,
-        canEnforcePublicOnlyNetwork: false,
-      },
       sharedMembers: [],
     });
 
@@ -3589,21 +2770,16 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     expect(display(hint)).not.toBe("none");
   });
 
-  it("Stage 19 UI: SandboxPill shows guidance when !binaryReady, SettingsPage polls download progress & renders local-expose-runtime-section, and RemoteServerEditor auto-fills password from member URI", async () => {
-    const { SandboxPill } = await import("../src/client/sandbox-pill.tsx");
+  it("polls during a manual runtime download and imports a member link with its password", async () => {
     const { AgentRemoteSettingsPage } = await import("../src/client/settings-page.tsx");
-    const sandboxBus = await import("../src/client/sandbox-bus.ts");
     const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
     const { createRoot } = await import("react-dom/client");
 
-    sandboxBus.emitSandboxFeatureEnabled(true);
-
-    let setSessionSandboxCalls = 0;
     let pollCount = 0;
+    let releaseDownload: (() => void) | undefined;
     const savedRemoteInputs: Array<{ username?: string; password?: string }> = [];
     let binaryState: "idle" | "checking" | "downloading" | "ready" = "idle";
     let binaryPercent: number | null = null;
-    let sandboxEnabled = false;
     let exposeLocalRuntime = true;
 
     const mockApi: AgentRemoteRpcApi = {
@@ -3617,11 +2793,11 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
           pollCount += 1;
           binaryState = "ready";
           binaryPercent = 100;
+          releaseDownload?.();
         }
         return {
           hostname: "stage19-ui-box",
           settings: {
-            sandboxFeatureEnabled: sandboxEnabled,
             localServer: {
               ...DEFAULT_LOCAL_SERVER_CONFIG,
               exposeLocalRuntime,
@@ -3647,7 +2823,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
             initialAdminPassword: null,
             error: null,
             agents: [],
-            sandboxAvailable: false,
           },
           acpAdapterInstalled: false,
           acpAdapterRecommendedSpec: "@zaimokuza/dsh-acp-adapter@0.3.0-rc.4.6",
@@ -3655,10 +2830,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
           dshRemoteHost: { installed: false, registered: false },
           dshRemoteClient: { available: false },
           networkInterfaces: [],
-          sandboxCapabilities: {
-            canEnforceNoneNetwork: false,
-            canEnforcePublicOnlyNetwork: false,
-          },
           sharedMembers: [],
         };
       },
@@ -3666,8 +2837,9 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         return this.getState();
       },
       async ensureBinary() {
-        binaryState = "ready";
-        binaryPercent = 100;
+        binaryState = "checking";
+        binaryPercent = 0;
+        await new Promise<void>(resolve => { releaseDownload = resolve; });
         return this.getState();
       },
       async updateLocalServer(patch) {
@@ -3708,51 +2880,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       async installAcpAdapter() {
         return this.getState();
       },
-      async setSandboxFeatureEnabled(enabled) {
-        sandboxEnabled = enabled;
-        if (enabled && binaryState === "idle") {
-          binaryState = "checking";
-          binaryPercent = 0;
-        }
-        return {
-          ...(await this.getState()),
-          binary: {
-            state: "checking",
-            binaryPath: null,
-            version: "0.1.0",
-            source: null,
-            downloadedBytes: 0,
-            totalBytes: 100,
-            percent: 0,
-            error: null,
-          },
-        };
-      },
-      async getSessionSandbox(sessionId) {
-        return {
-          sessionId,
-          enabled: false,
-          binaryReady: false,
-          networkMode: "none",
-          effectiveNetworkMode: "none",
-          workspacePath: "/tmp/ws",
-          workerStatus: "idle",
-          workerError: null,
-          backend: null,
-          canEnforceNoneNetwork: false,
-          canEnforcePublicOnlyNetwork: false,
-          publicOnlyUnavailableReason: null,
-          auditEvents: [],
-          updatedAt: new Date().toISOString(),
-        };
-      },
-      async setSessionSandbox() {
-        setSessionSandboxCalls += 1;
-        throw new Error("Should not be called when !binaryReady");
-      },
-      async clearSessionSandboxAudit() {
-        throw new Error("not used");
-      },
       async createSharedMember() {
         return this.getState();
       },
@@ -3766,29 +2893,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
 
     root = createRoot(container!);
 
-    // 1. SandboxPill with !binaryReady opens guidance menu and NEVER calls setSessionSandbox
-    await act(async () => {
-      root!.render(
-        React.createElement(SandboxPill, {
-          api: mockApi,
-          sessionId: "sess-not-ready",
-          locale: "zh",
-        }),
-      );
-    });
-
-    const pillToggle = container!.querySelector(
-      '[data-testid="sandbox-pill-toggle"]',
-    ) as HTMLButtonElement;
-    expect(pillToggle).toBeTruthy();
-    await act(async () => {
-      pillToggle.click();
-    });
-    expect(setSessionSandboxCalls).toBe(0);
-    expect(container!.textContent).toContain("请先前往「设置 → 插件 → Agent Share」完成沙盒组件下载");
-
-    // 2. SettingsPage renders local-expose-runtime-section + download button when !ready,
-    //    and polls every 400ms until ready when sandbox switch is toggled on
     await act(async () => {
       root!.render(
         React.createElement(AgentRemoteSettingsPage, {
@@ -3805,12 +2909,8 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     expect(packageName.textContent).toBe("@zaimokuza/dsh-acp-adapter@0.3.0-rc.4.6");
     expect(packageName.getAttribute("title")).toBe("@zaimokuza/dsh-acp-adapter@0.3.0-rc.4.6");
 
-    const sandboxSwitch = container!.querySelector(
-      '[data-testid="sandbox-feature-switch"] [role="switch"]',
-    ) as HTMLButtonElement;
-    expect(sandboxSwitch.getAttribute("aria-checked")).toBe("false");
     await act(async () => {
-      sandboxSwitch.click();
+      container!.querySelector<HTMLButtonElement>('[data-testid="local-runtime-download-btn"]')!.click();
     });
 
     // Wait for 400ms polling ticks to advance checking -> downloading -> ready
@@ -3820,7 +2920,7 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     expect(pollCount).toBeGreaterThanOrEqual(2);
     expect(container!.querySelector('[data-testid="local-runtime-download-btn"]')).toBeNull();
 
-    // 3. RemoteServerEditor pasting member URI with password auto-fills password and passes it to saveRemoteServer
+    // RemoteServerEditor pasting member URI with password auto-fills password and passes it to saveRemoteServer
     const addRemoteBtn = container!.querySelector(
       '[data-testid="add-remote-server-btn"]',
     ) as HTMLButtonElement;
@@ -3850,39 +2950,13 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     expect(savedRemoteInputs.at(-1)?.password).toBe("mySecret24CharsToken1234");
   });
 
-  it("Stage 19 review regressions: SandboxPill recovers from stale !binaryReady via bus & click re-fetch, SandboxSidebarPanel disables switch & catches errors, and manual download does not lock SettingsPage", async () => {
-    const { SandboxPill } = await import("../src/client/sandbox-pill.tsx");
-    const { SandboxSidebarPanel } = await import("../src/client/sandbox-sidebar.tsx");
+  it("keeps local Agent controls interactive while the runtime downloads", async () => {
     const { AgentRemoteSettingsPage } = await import("../src/client/settings-page.tsx");
-    const sandboxBus = await import("../src/client/sandbox-bus.ts");
     const { DEFAULT_LOCAL_SERVER_CONFIG } = await import("../src/shared/types.ts");
     const { createRoot } = await import("react-dom/client");
 
-    sandboxBus.emitSandboxFeatureEnabled(true);
-    sandboxBus.emitSandboxBinaryReady(false);
-
     let backendBinaryReady = false;
-    let sandboxEnabled = false;
-    let setSessionSandboxCalls = 0;
-    let failSetSessionSandbox = false;
     let releaseEnsureBinary: (() => void) | null = null;
-
-    const makeSandboxState = (sessionId: string): SessionSandboxState => ({
-      sessionId,
-      enabled: sandboxEnabled,
-      binaryReady: backendBinaryReady,
-      networkMode: "none",
-      effectiveNetworkMode: "none",
-      workspacePath: "/tmp/ws",
-      workerStatus: "idle",
-      workerError: null,
-      backend: backendBinaryReady ? "bubblewrap" : null,
-      canEnforceNoneNetwork: backendBinaryReady,
-      canEnforcePublicOnlyNetwork: false,
-      publicOnlyUnavailableReason: null,
-      auditEvents: [],
-      updatedAt: new Date().toISOString(),
-    });
 
     const mockApi: AgentRemoteRpcApi = {
       ...optionalRpcStubs,
@@ -3890,7 +2964,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
         return {
           hostname: "stage19-reg-box",
           settings: {
-            sandboxFeatureEnabled: false,
             localServer: {
               ...DEFAULT_LOCAL_SERVER_CONFIG,
               exposeLocalRuntime: true,
@@ -3916,7 +2989,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
             initialAdminPassword: null,
             error: null,
             agents: [],
-            sandboxAvailable: backendBinaryReady,
           },
           acpAdapterInstalled: true,
           acpAdapterRecommendedSpec: "@zaimokuza/dsh-acp-adapter",
@@ -3924,10 +2996,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
           dshRemoteHost: { installed: false, registered: false },
           dshRemoteClient: { available: false },
           networkInterfaces: [],
-          sandboxCapabilities: {
-            canEnforceNoneNetwork: backendBinaryReady,
-            canEnforcePublicOnlyNetwork: false,
-          },
           sharedMembers: [],
         };
       },
@@ -3975,23 +3043,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
       async installAcpAdapter() {
         return this.getState();
       },
-      async setSandboxFeatureEnabled() {
-        return this.getState();
-      },
-      async getSessionSandbox(sessionId) {
-        return makeSandboxState(sessionId);
-      },
-      async setSessionSandbox(sessionId, patch) {
-        setSessionSandboxCalls += 1;
-        if (failSetSessionSandbox) {
-          throw new Error("Simulated sandbox toggle failure");
-        }
-        sandboxEnabled = patch.enabled ?? sandboxEnabled;
-        return makeSandboxState(sessionId);
-      },
-      async clearSessionSandboxAudit(sessionId) {
-        return makeSandboxState(sessionId);
-      },
       async createSharedMember() {
         return this.getState();
       },
@@ -4005,104 +3056,6 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
 
     root = createRoot(container!);
 
-    // 1. SandboxPill starts !binaryReady -> first click shows guidance menu -> close menu ->
-    //    background becomes ready -> next click re-fetches and directly enables sandbox
-    await act(async () => {
-      root!.render(
-        React.createElement(SandboxPill, {
-          api: mockApi,
-          sessionId: "sess-stale",
-          locale: "zh",
-        }),
-      );
-    });
-    expect(
-      container!.querySelector('[data-testid="sandbox-pill"]')?.getAttribute("data-binary-ready"),
-    ).toBe("false");
-
-    await act(async () => {
-      (container!.querySelector('[data-testid="sandbox-pill-toggle"]') as HTMLButtonElement).click();
-    });
-    expect(setSessionSandboxCalls).toBe(0);
-    expect(container!.textContent).toContain("请先前往「设置 → 插件 → Agent Share」完成沙盒组件下载");
-
-    // Close menu, then backend finishes downloading without any bus event
-    await act(async () => {
-      (container!.querySelector('[data-testid="sandbox-pill-toggle"]') as HTMLButtonElement).click();
-    });
-    backendBinaryReady = true;
-
-    // Clicking again re-fetches getSessionSandbox, sees binaryReady=true, and enables sandbox immediately
-    await act(async () => {
-      (container!.querySelector('[data-testid="sandbox-pill-toggle"]') as HTMLButtonElement).click();
-    });
-    expect(setSessionSandboxCalls).toBe(1);
-    expect(
-      container!.querySelector('[data-testid="sandbox-pill"]')?.getAttribute("data-enabled"),
-    ).toBe("true");
-    expect(
-      container!.querySelector('[data-testid="sandbox-pill"]')?.getAttribute("data-binary-ready"),
-    ).toBe("true");
-
-    // 1b. Bus notification emitSandboxBinaryReady(true) auto-refreshes mounted SandboxPill
-    backendBinaryReady = false;
-    sandboxEnabled = false;
-    await act(async () => {
-      root!.render(
-        React.createElement(SandboxPill, {
-          api: mockApi,
-          sessionId: "sess-bus",
-          locale: "zh",
-        }),
-      );
-    });
-    expect(
-      container!.querySelector('[data-testid="sandbox-pill"]')?.getAttribute("data-binary-ready"),
-    ).toBe("false");
-    backendBinaryReady = true;
-    await act(async () => {
-      sandboxBus.emitSandboxBinaryReady(true);
-    });
-    expect(
-      container!.querySelector('[data-testid="sandbox-pill"]')?.getAttribute("data-binary-ready"),
-    ).toBe("true");
-
-    // 2. SandboxSidebarPanel disables switch & shows guidance when !binaryReady, and catches errors cleanly
-    backendBinaryReady = false;
-    await act(async () => {
-      root!.render(
-        React.createElement(SandboxSidebarPanel, {
-          api: mockApi,
-          sessionId: "sess-sidebar",
-          locale: "zh",
-        }),
-      );
-    });
-    const sidebarSwitch = container!.querySelector(
-      '[data-testid="sandbox-sidebar-switch"] [role="switch"]',
-    ) as HTMLButtonElement;
-    expect(sidebarSwitch.disabled).toBe(true);
-    expect(
-      container!.querySelector('[data-testid="sandbox-sidebar-binary-hint"]')?.textContent,
-    ).toContain("请先前往「设置 → 插件 → Agent Share」完成沙盒组件下载");
-
-    // When ready and setSessionSandbox rejects, error is caught and shown (no unhandled rejection)
-    backendBinaryReady = true;
-    failSetSessionSandbox = true;
-    sandboxBus.emitSandboxBinaryReady(false);
-    await act(async () => {
-      sandboxBus.emitSandboxBinaryReady(true);
-    });
-    expect(sidebarSwitch.disabled).toBe(false);
-    await act(async () => {
-      sidebarSwitch.click();
-    });
-    expect(
-      container!.querySelector('[data-testid="sandbox-sidebar-error"]')?.textContent,
-    ).toContain("Simulated sandbox toggle failure");
-
-    // 3. SettingsPage triggerManualBinaryDownload disables ONLY the download button, NOT the whole page
-    backendBinaryReady = false;
     await act(async () => {
       root!.render(
         React.createElement(AgentRemoteSettingsPage, {
@@ -4114,18 +3067,18 @@ describe("dist/client.js ModuleLoader bundle & native DSH UI contracts", () => {
     const downloadBtn = container!.querySelector(
       '[data-testid="local-runtime-download-btn"]',
     ) as HTMLButtonElement;
-    const sandboxFeatureSwitch = container!.querySelector(
-      '[data-testid="sandbox-feature-switch"] [role="switch"]',
+    const exposeSwitch = container!.querySelector(
+      '[data-testid="local-expose-switch"] [role="switch"]',
     ) as HTMLButtonElement;
     expect(downloadBtn.disabled).toBe(false);
-    expect(sandboxFeatureSwitch.disabled).toBe(false);
+    expect(exposeSwitch.disabled).toBe(false);
 
     await act(async () => {
       downloadBtn.click();
     });
     // While ensureBinary() is in-flight: download button is disabled, other switches stay interactive!
     expect(downloadBtn.disabled).toBe(true);
-    expect(sandboxFeatureSwitch.disabled).toBe(false);
+    expect(exposeSwitch.disabled).toBe(false);
 
     await act(async () => {
       releaseEnsureBinary?.();
@@ -4198,14 +3151,12 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
         name: "Claude Code",
         via: "executable" as const,
         version: "2.1.0",
-        agentPlacement: ["inside" as const, "outside" as const],
       },
       {
         id: "codex",
         name: "Codex",
         via: "executable" as const,
         version: "1.4.0",
-        agentPlacement: ["inside" as const, "outside" as const],
       },
     ];
 
@@ -4220,7 +3171,6 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
     const buildSnap = (): PluginStateSnapshot => ({
       hostname: "dev-box",
       settings: {
-        sandboxFeatureEnabled: false,
         localServer: { ...localCfg },
         remoteServers: [],
       },
@@ -4243,7 +3193,6 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
         initialAdminPassword: null,
         error: null,
         agents: [...agentsState],
-        sandboxAvailable: true,
       },
       acpAdapterInstalled: true,
       acpAdapterRecommendedSpec: ACP_ADAPTER_PACKAGE,
@@ -4253,7 +3202,6 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
       dshRemoteHost: { installed: false, registered: false },
       dshRemoteClient: { available: false },
       networkInterfaces: [],
-      sandboxCapabilities: { canEnforceNoneNetwork: true },
       sharedMembers: [],
     });
 
@@ -4417,14 +3365,12 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
         name: "Claude Code",
         via: "executable" as const,
         version: "2.1.0",
-        agentPlacement: ["inside" as const, "outside" as const],
       },
       {
         id: "codex",
         name: "Codex",
         via: "executable" as const,
         version: "1.4.0",
-        agentPlacement: ["outside" as const],
       },
     ];
 
@@ -4443,7 +3389,6 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
     const buildSnap = (): PluginStateSnapshot => ({
       hostname: "dev-box",
       settings: {
-        sandboxFeatureEnabled: false,
         localServer: { ...localCfg },
         remoteServers: [],
       },
@@ -4466,7 +3411,6 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
         initialAdminPassword: null,
         error: null,
         agents: [...agentsState],
-        sandboxAvailable: true,
       },
       acpAdapterInstalled: true,
       acpAdapterRecommendedSpec: ACP_ADAPTER_PACKAGE,
@@ -4474,7 +3418,6 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
       dshRemoteHost: { installed: false, registered: false },
       dshRemoteClient: { available: false },
       networkInterfaces: [],
-      sandboxCapabilities: { canEnforceNoneNetwork: true },
       sharedMembers: [],
     });
 
@@ -4550,7 +3493,6 @@ describe("On-demand local OAR agent scan & per-agent toggle UI", () => {
       ...buildSnap(),
       binary: { ...buildSnap().binary, state: "ready", binaryPath: "/usr/local/bin/agent-remote" },
       settings: {
-        sandboxFeatureEnabled: false,
         localServer: { ...legacyCfg },
         remoteServers: [],
       },

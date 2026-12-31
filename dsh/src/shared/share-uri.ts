@@ -1,8 +1,36 @@
-import type {
-  AgentPlacement,
-  RemoteTransportMode,
-  ToolsLocation,
-} from "./types.ts";
+import { z } from "zod";
+import type { RemoteTransportMode } from "./types.ts";
+
+export const INVITE_PREFIX = "agent-share:v1:";
+
+// Match the versioned prefix even in embedded or URL-encoded text, regardless
+// of payload validity. A bare "agent-share:" can be a host or SSH username.
+export function containsShareCode(value: unknown): boolean {
+  return typeof value === "string" && /agent-share(?::|%3a)v\d+(?::|%3a)/i.test(value);
+}
+
+export const ShareEnvelope = z.strictObject({
+  code: z.string().min(1).max(1024),
+  target: z.string().min(1).max(256),
+  fingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
+  token: z.string().regex(/^[\w-]{43}$/),
+  expiresAt: z.number().int().positive(),
+});
+
+// Shared by the settings paste handler and the host. Never expose parser
+// diagnostics, which may contain the original credential.
+export function parseShareCode(text: string) {
+  if (!text.startsWith(INVITE_PREFIX) || text.length > 4096) return null;
+  const encoded = text.slice(INVITE_PREFIX.length);
+  try {
+    const bytes = atob(encoded.replace(/-/g, "+").replace(/_/g, "/"));
+    if (btoa(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") !== encoded) return null;
+    const json = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes, c => c.charCodeAt(0)));
+    return ShareEnvelope.parse(JSON.parse(json));
+  } catch {
+    return null;
+  }
+}
 
 export interface ParsedShareUri {
   transport: RemoteTransportMode;
@@ -14,8 +42,6 @@ export interface ParsedShareUri {
   password?: string;
   name?: string;
   fingerprint?: string;
-  tools?: ToolsLocation;
-  placement?: AgentPlacement;
 }
 
 export interface BuildDirectShareUriOptions {
@@ -124,13 +150,6 @@ export function parseAgentRemoteShareUri(raw: string): ParsedShareUri | null {
   const fingerprint = fpRaw?.trim() || undefined;
   const nameRaw = parsed.searchParams.get("name") ?? undefined;
   const name = nameRaw?.trim() || undefined;
-  const toolsRaw = parsed.searchParams.get("tools");
-  const tools: ToolsLocation | undefined =
-    toolsRaw === "client" || toolsRaw === "sandbox" ? toolsRaw : undefined;
-  const placementRaw = parsed.searchParams.get("placement");
-  const placement: AgentPlacement | undefined =
-    placementRaw === "inside" || placementRaw === "outside" ? placementRaw : undefined;
-
   let password: string | undefined;
   if (parsed.password) {
     try {
@@ -166,8 +185,6 @@ export function parseAgentRemoteShareUri(raw: string): ParsedShareUri | null {
       ...(password ? { password } : {}),
       ...(name ? { name } : {}),
       ...(fingerprint ? { fingerprint } : {}),
-      ...(tools ? { tools } : {}),
-      ...(placement ? { placement } : {}),
     };
   }
 
@@ -191,7 +208,5 @@ export function parseAgentRemoteShareUri(raw: string): ParsedShareUri | null {
     ...(password ? { password } : {}),
     ...(name ? { name } : {}),
     ...(fingerprint ? { fingerprint } : {}),
-    ...(tools ? { tools } : {}),
-    ...(placement ? { placement } : {}),
   };
 }

@@ -29,12 +29,6 @@ export const CONFLICTING_BUILTIN_TOOLS = [
   "NotebookEdit",
 ] as const;
 
-export const WORKSPACE_MCP_SYSTEM_PROMPT_APPENDIX = [
-  "You are connected to the user's remote workspace via the `workspace` MCP server.",
-  "Your local working directory is an isolated empty stub on the server and does NOT contain the user's files.",
-  "Always use the `workspace` MCP tools (`Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`) to inspect and modify files or run commands in the user's workspace.",
-].join(" ");
-
 function resolveMcpRemoteCommand(): { command: string; prefixArgs: string[] } {
   const invocation = buildSelfCliInvocation("__mcp-remote", []);
   return { command: invocation.command, prefixArgs: invocation.args };
@@ -183,9 +177,6 @@ export function buildOarSessionOptions(params: {
       : {}),
     ...(!codexWorkspace && !refused.disallowedTools && mcpServers
       ? { disallowedTools: [...CONFLICTING_BUILTIN_TOOLS] }
-      : {}),
-    ...(!refused.appendSystemPrompt && mcpServers
-      ? { appendSystemPrompt: WORKSPACE_MCP_SYSTEM_PROMPT_APPENDIX }
       : {}),
     ...(!refused.approvals ? { approvals: "host" as const } : {}),
     ...(params.enableUserQuestions && !refused.userQuestions

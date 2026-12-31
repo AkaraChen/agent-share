@@ -126,6 +126,13 @@ describe("Glue CLI JSON probes & SSH acp-agents", () => {
     expect(Array.isArray(parsed.agents[0]?.agentPlacement)).toBe(true);
     expect(parsed.sandbox.platform).toBe(process.platform);
     expect(typeof parsed.sandbox.canEnforceNoneNetwork).toBe("boolean");
+
+    const catalog = Bun.spawnSync([process.execPath, CLI_ENTRY, "agents", "--json", "--catalog"]);
+    expect(catalog.exitCode).toBe(0);
+    const output = catalog.stdout.toString();
+    expect(output).not.toMatch(/sandbox|agentPlacement|hasStaticApiKey|canEnforce/i);
+    expect(JSON.parse(output).agents.map((a: { id: string }) => a.id))
+      .toEqual(parsed.agents.filter(a => a.installed).map(a => a.id));
   }, 30_000);
 
   it("supports SSH `acp-agents`, `remote-agents --json` (TOFU, fingerprint mismatch, disabledAgents filter), and non-interactive `login --password-stdin --json`", async () => {
@@ -329,11 +336,34 @@ describe("Glue CLI JSON probes & SSH acp-agents", () => {
     };
     expect(savedParsed.username).toBe("alice");
     expect(savedParsed.agents.map((a) => a.id)).toEqual(["claude"]);
+    const catalog = await runCli(["remote-agents", "--host", hostArg, "--json", "--catalog"]);
+    expect(catalog.exitCode).toBe(0);
+    expect(catalog.stdout).not.toContain("agentPlacement");
+    expect(JSON.parse(catalog.stdout).agents).toMatchObject([
+      { id: "claude", allowedModels: ["claude-opus", "claude-sonnet"] },
+    ]);
   }, 30_000);
 });
 
+describe("borrower workspace tool selection", () => {
+  it.each(["local", "connect"])("rejects invalid --disable-tools before %s starts", command => {
+    const args = [process.execPath, CLI_ENTRY, command, "--agent", "claude"];
+    if (command === "connect") args.push("--host", "127.0.0.1:1");
+    for (const flags of [
+      ["--disable-tools", "Read,unknown"],
+      ["--disable-tools"],
+      ["--tools", "sandbox", "--disable-tools", "Bash"],
+    ]) {
+      const proc = Bun.spawnSync([...args, ...flags], { stdin: "ignore" });
+      expect(proc.exitCode).toBe(1);
+      expect(proc.stdout.length).toBe(0);
+      expect(proc.stderr.toString()).toContain("--disable-tools");
+    }
+  });
+});
+
 describe("`agent-remote local` direct stdio ACP v1", () => {
-  it("completes initialize -> session/new -> session/prompt in outside mode with in-process MCP + permission prompt, and rejects $HOME in session/new while allowing initialize probe", async () => {
+  it.each(["outside", "auto"] as const)("checks workspace permissions for %s placement without a static key, and rejects $HOME after initialize", async (placement) => {
     const workspaceDir = createTempDir("ar-local-ws-");
     const dataDir = createTempDir("ar-local-data-");
 
@@ -379,6 +409,9 @@ describe("`agent-remote local` direct stdio ACP v1", () => {
           (m): m is Extract<McpServer, { type: "http" }> =>
             "type" in m && m.type === "http",
         );
+        if (placement === "auto" && httpMcp) {
+          await expect(callHttpMcpTool(httpMcp, "Read", { path: "file.txt" })).rejects.toThrow("unknown tool: Read");
+        }
 
         const session = {
           id: sessionId,
@@ -506,7 +539,7 @@ describe("`agent-remote local` direct stdio ACP v1", () => {
       startLocalAcpSession({
         channel: failStream,
         agentId: "local-outside",
-        placement: "outside",
+        placement,
         tools: "client",
         cwd: os.homedir(),
         dataDir,
@@ -520,8 +553,10 @@ describe("`agent-remote local` direct stdio ACP v1", () => {
     const localSession = await startLocalAcpSession({
       channel: serverStream,
       agentId: "local-outside",
-      placement: "outside",
+      placement,
+      resolveHostApiKey: () => null,
       tools: "client",
+      disabledTools: placement === "auto" ? new Set(["Read", "Bash"]) : undefined,
       dataDir,
       runtimes: [localTestRuntime],
       probeAgents: probeFn,

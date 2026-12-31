@@ -1,6 +1,5 @@
 import { installNativePermission, type PermissionEntry } from "./native-permission.tsx";
 import * as React from "react";
-import { IconShieldOutlineRegular } from "@deepseek-ai/dsh-client-ui-primitives/client";
 import {
   ACP_ADAPTER_PACKAGE,
   PLUGIN_ID,
@@ -11,10 +10,8 @@ import {
   type LocalServerConfig,
   type PluginStateSnapshot,
   type RemoteServerInput,
-  type SessionSandboxState,
   type SuggestLocalPortsInput,
   type SuggestedLocalPorts,
-  type UpdateSessionSandboxInput,
   type UpdateSharedMemberInput,
 } from "../shared/types.ts";
 import {
@@ -27,17 +24,6 @@ import {
   LOCALE_BUNDLES,
   getLocaleBundle,
 } from "./i18n.ts";
-import {
-  emitSandboxFeatureEnabled,
-  getSandboxFeatureEnabled,
-  subscribeSandboxFeatureEnabled,
-} from "./sandbox-bus.ts";
-import {
-  SANDBOX_SIDEBAR_TAB_KIND,
-  SandboxPill,
-  type DshSidebarRightServiceLike,
-} from "./sandbox-pill.tsx";
-import { SandboxSidebarPanel } from "./sandbox-sidebar.tsx";
 import {
   AgentRemoteSettingsPage,
   type AgentRemoteSettingsPageProps,
@@ -115,59 +101,12 @@ export interface DshModelDirectoriesServiceLike {
   catalog?: DshModelCatalogDirectoryLike;
 }
 
-export interface DshLlmConfigurableProviderLike {
-  provider: string;
-  settingsNs: string;
-}
-
-export interface DshRemoteLlmNamespaceLike {
-  listConfigurableProviders?(): Promise<
-    | DshLlmConfigurableProviderLike[]
-    | RemoteResult<DshLlmConfigurableProviderLike[]>
-  >;
-}
-
-const BUILTIN_DSH_LLM_SETTINGS_NAMESPACES = new Set([
-  "llm-deepseek-account",
-  "llm-deepseek-api-key",
-  "llm-pi-ai",
-]);
-
-const FALLBACK_BUILTIN_DSH_PROVIDERS = new Set([
-  "deepseek-account",
-  "deepseek-official",
-  "deepseek",
-  "anthropic",
-  "openai",
-  "openai-codex",
-  "google",
-  "google-gemini-cli",
-  "google-vertex",
-  "openrouter",
-  "xai",
-  "groq",
-  "mistral",
-  "cerebras",
-  "bedrock",
-  "azure-openai-responses",
-  "github-copilot",
-  "minimax",
-  "kimi-coding",
-  "zai",
-]);
-
 export interface DshClientRemoteService {
   $mount?(
     descriptor: typeof TYPERT_REMOTE,
   ): Promise<(() => void | Promise<void>) | void> | (() => void | Promise<void>) | void;
-  $on?(event: string, listener: (...args: any[]) => void): (() => void) | void;
   agentRemote?: RawRemoteNamespace;
-  llm?: DshRemoteLlmNamespaceLike;
   [key: string]: unknown;
-}
-
-export interface DshSidebarRightTabsServiceLike {
-  register?(tab: Record<string, unknown>): (() => void) | void;
 }
 
 export interface DshClientSlotsService {
@@ -188,11 +127,8 @@ export interface DshClientContext {
   locale?: DshClientLocaleService;
   remote?: DshClientRemoteService;
   slots?: DshClientSlotsService;
-  sidebarRight?: DshSidebarRightServiceLike;
-  sidebarRightTabs?: DshSidebarRightTabsServiceLike;
   modelDirectories?: DshModelDirectoriesServiceLike;
   get?(name: string): unknown;
-  on?(event: string, listener: (...args: any[]) => void): (() => void) | void;
   inject?(
     deps: readonly string[],
     callback: (subCtx: DshClientContext) => (() => void) | void,
@@ -201,7 +137,6 @@ export interface DshClientContext {
   effect?(setup: () => (() => void | Promise<void>) | void): void;
 }
 
-export const SANDBOX_TAB_DEFINITION_ID = `${PLUGIN_ID}#sandbox`;
 export const ACP_TRIGGER_BUSY_STYLE_ID = `${PLUGIN_ID}-acp-busy-style`;
 export const ACP_TRIGGER_BUSY_CSS = `
 button:is([data-acp-agent-menu-trigger], [data-acp-expanded-setting]):is(:disabled, [aria-disabled="true"], [aria-busy="true"]),
@@ -284,8 +219,6 @@ export function mountAcpTriggerBusyStyle(
 export interface SlotViewProps extends Partial<AgentRemoteSettingsPageProps> {
   view?: "summary" | "page";
   sessionId?: string;
-  tab?: { kind?: string; sessionId?: string };
-  kind?: string;
   useProjection?: <T = unknown>(name: string) => T;
 }
 
@@ -354,8 +287,8 @@ function wrapRemoteNamespace(raw: RawRemoteNamespace): AgentRemoteRpcApi {
       }
       return unwrapRemoteResult(await raw.refreshRemoteServers(options));
     },
-    async createAgentShareInvite() {
-      return unwrapRemoteResult(await raw.createAgentShareInvite());
+    async createAgentShareInvite(input) {
+      return unwrapRemoteResult(await raw.createAgentShareInvite(input));
     },
     async acceptAgentShareInvite(code) {
       return unwrapRemoteResult(await raw.acceptAgentShareInvite(code));
@@ -365,21 +298,6 @@ function wrapRemoteNamespace(raw: RawRemoteNamespace): AgentRemoteRpcApi {
     },
     async installAcpAdapter(): Promise<PluginStateSnapshot> {
       return unwrapRemoteResult(await raw.installAcpAdapter());
-    },
-    async setSandboxFeatureEnabled(enabled: boolean): Promise<PluginStateSnapshot> {
-      return unwrapRemoteResult(await raw.setSandboxFeatureEnabled(enabled));
-    },
-    async getSessionSandbox(sessionId: string): Promise<SessionSandboxState> {
-      return unwrapRemoteResult(await raw.getSessionSandbox(sessionId));
-    },
-    async setSessionSandbox(
-      sessionId: string,
-      patch: UpdateSessionSandboxInput,
-    ): Promise<SessionSandboxState> {
-      return unwrapRemoteResult(await raw.setSessionSandbox(sessionId, patch));
-    },
-    async clearSessionSandboxAudit(sessionId: string): Promise<SessionSandboxState> {
-      return unwrapRemoteResult(await raw.clearSessionSandboxAudit(sessionId));
     },
     async listLocalAgentModels(agentId: string) {
       return unwrapRemoteResult(await raw.listLocalAgentModels(agentId));
@@ -484,117 +402,11 @@ export async function apply(
   if (disposeMainBusyStyle) {
     disposers.push(disposeMainBusyStyle);
   }
-  const mountedOwnerDocs = new Set<Document>();
-  const ensureOwnerDocBusyStyle = (doc: Document | null | undefined) => {
-    if (
-      !doc ||
-      (typeof document !== "undefined" && doc === document) ||
-      mountedOwnerDocs.has(doc) ||
-      cleanedUp
-    ) {
-      return;
-    }
-    const dispose = mountAcpTriggerBusyStyle(doc);
-    if (dispose) {
-      mountedOwnerDocs.add(doc);
-      disposers.push(() => {
-        mountedOwnerDocs.delete(doc);
-        dispose();
-      });
-    }
-  };
-
-  const remoteLlm = readRemoteNamespace<DshRemoteLlmNamespaceLike>(ctx, "llm");
-  const hasRemoteLlmList =
-    typeof remoteLlm?.listConfigurableProviders === "function";
-  let dynamicBuiltinProviders: Set<string> | null = null;
-  const providerListeners = new Set<() => void>();
-  const notifyProviderListeners = () => {
-    for (const fn of providerListeners) {
-      fn();
-    }
-  };
-  const refreshBuiltinProviders = async (): Promise<void> => {
-    if (!hasRemoteLlmList || !remoteLlm?.listConfigurableProviders) return;
-    try {
-      const rawList = await remoteLlm.listConfigurableProviders();
-      const entries = unwrapRemoteResult(rawList);
-      if (cleanedUp) return;
-      const next = new Set<string>(["deepseek-account", "deepseek-official"]);
-      if (Array.isArray(entries)) {
-        for (const entry of entries) {
-          if (
-            entry &&
-            typeof entry.provider === "string" &&
-            typeof entry.settingsNs === "string" &&
-            BUILTIN_DSH_LLM_SETTINGS_NAMESPACES.has(entry.settingsNs)
-          ) {
-            next.add(entry.provider);
-          }
-        }
-      }
-      dynamicBuiltinProviders = next;
-      notifyProviderListeners();
-    } catch {
-      if (cleanedUp) return;
-      if (dynamicBuiltinProviders === null) {
-        dynamicBuiltinProviders = new Set(FALLBACK_BUILTIN_DSH_PROVIDERS);
-        notifyProviderListeners();
-      }
-    }
-  };
-  if (hasRemoteLlmList) {
-    void refreshBuiltinProviders();
-  }
-  if (typeof ctx.remote?.$on === "function") {
-    const offAdapters = ctx.remote.$on("llm/adapters-updated", () => {
-      void refreshBuiltinProviders();
-    });
-    if (typeof offAdapters === "function") disposers.push(offAdapters);
-    const offSettings = ctx.remote.$on(
-      "settings/document-updated",
-      (ns?: unknown) => {
-        if (
-          typeof ns !== "string" ||
-          BUILTIN_DSH_LLM_SETTINGS_NAMESPACES.has(ns)
-        ) {
-          void refreshBuiltinProviders();
-        }
-      },
-    );
-    if (typeof offSettings === "function") disposers.push(offSettings);
-  }
-  if (typeof ctx.on === "function") {
-    const offReset = ctx.on("connection/reset", () => {
-      void refreshBuiltinProviders();
-    });
-    if (typeof offReset === "function") disposers.push(offReset);
-  }
-
-  const isBuiltinDshProvider = (provider: string): boolean => {
-    if (!provider || provider.startsWith("acp-")) {
-      return false;
-    }
-    if (dynamicBuiltinProviders !== null) {
-      return dynamicBuiltinProviders.has(provider);
-    }
-    if (hasRemoteLlmList) {
-      return false;
-    }
-    return FALLBACK_BUILTIN_DSH_PROVIDERS.has(provider);
-  };
 
   let modelDirectoriesSvc = readOptionalClientService<DshModelDirectoriesServiceLike>(
     ctx,
     "modelDirectories",
   );
-  const modelDirListeners = new Set<() => void>();
-  const notifyModelDirListeners = () => {
-    for (const fn of modelDirListeners) {
-      fn();
-    }
-  };
-
   let detachModelPickerHook: (() => void) | null = null;
   const attachModelPickerRefreshHook = (
     svc: DshModelDirectoriesServiceLike | undefined,
@@ -765,14 +577,12 @@ export async function apply(
           "modelDirectories",
         );
       attachModelPickerRefreshHook(modelDirectoriesSvc);
-      notifyModelDirListeners();
       return () => {
         modelDirectoriesSvc = readOptionalClientService<DshModelDirectoriesServiceLike>(
           ctx,
           "modelDirectories",
         );
         attachModelPickerRefreshHook(modelDirectoriesSvc);
-        notifyModelDirListeners();
       };
     });
     if (typeof disposeModelDirsInject === "function") {
@@ -818,261 +628,6 @@ export async function apply(
     });
   };
 
-  const SandboxPillSlot = (props: SlotViewProps) => {
-    const activeLocale = useActiveLocale(ctx, props.locale);
-    const [featureEnabled, setFeatureEnabled] = React.useState<boolean>(() =>
-      getSandboxFeatureEnabled(),
-    );
-    const [, setProviderRev] = React.useState(0);
-    const [modelDirRev, setModelDirRev] = React.useState(0);
-    const api = React.useMemo(
-      () => props.api ?? resolveRemoteApi(ctx),
-      [props.api],
-    );
-    const sidebarRight = readOptionalClientService<DshSidebarRightServiceLike>(
-      ctx,
-      "sidebarRight",
-    );
-
-    React.useEffect(() => {
-      setFeatureEnabled(getSandboxFeatureEnabled());
-      return subscribeSandboxFeatureEnabled((next) => setFeatureEnabled(next));
-    }, []);
-
-    React.useEffect(() => {
-      const listener = () => setProviderRev((v) => v + 1);
-      providerListeners.add(listener);
-      return () => {
-        providerListeners.delete(listener);
-      };
-    }, []);
-
-    React.useEffect(() => {
-      const listener = () => setModelDirRev((v) => v + 1);
-      modelDirListeners.add(listener);
-      return () => {
-        modelDirListeners.delete(listener);
-      };
-    }, []);
-
-    const directory = React.useMemo(() => {
-      if (
-        typeof modelDirectoriesSvc?.directoryFor !== "function" ||
-        typeof props.sessionId !== "string" ||
-        props.sessionId.length === 0
-      ) {
-        return undefined;
-      }
-      try {
-        return modelDirectoriesSvc.directoryFor(props.sessionId);
-      } catch {
-        return undefined;
-      }
-    }, [props.sessionId, modelDirRev]);
-
-    const [dirState, setDirState] = React.useState<{
-      dir: DshModelDirectoryLike | undefined;
-      snapshot: DshModelDirectorySnapshot | undefined;
-    }>(() => ({
-      dir: directory,
-      snapshot: directory?.store?.getSnapshot(),
-    }));
-
-    React.useEffect(() => {
-      if (!directory?.store) {
-        setDirState({ dir: undefined, snapshot: undefined });
-        return;
-      }
-      const initialSnap = directory.store.getSnapshot();
-      setDirState({ dir: directory, snapshot: initialSnap });
-      if (initialSnap?.status === "idle" && typeof directory.load === "function") {
-        void Promise.resolve(directory.load()).catch(() => {});
-      }
-      return directory.store.subscribe(() => {
-        setDirState({
-          dir: directory,
-          snapshot: directory.store.getSnapshot(),
-        });
-      });
-    }, [directory]);
-
-    const currentDirSnapshot =
-      dirState.dir === directory
-        ? dirState.snapshot
-        : directory?.store?.getSnapshot();
-    const dirSelection =
-      currentDirSnapshot?.pending ?? currentDirSnapshot?.current;
-    const dirProvider = dirSelection?.provider;
-    const modelSelection = props.useProjection?.("modelSelection") as
-      | {
-          next?: { provider?: string } | null;
-          lastUsed?: { provider?: string } | null;
-        }
-      | undefined;
-    const projProvider =
-      modelSelection?.next !== undefined
-        ? modelSelection.next?.provider
-        : modelSelection?.lastUsed?.provider;
-    const effectiveProvider =
-      typeof dirProvider === "string" && dirProvider.length > 0
-        ? dirProvider
-        : projProvider;
-    const hasProviderContext =
-      Boolean(modelDirectoriesSvc?.directoryFor) ||
-      typeof props.useProjection === "function";
-
-    const isCrossFrame =
-      typeof window !== "undefined" &&
-      Boolean(window.parent) &&
-      window.parent !== window;
-    const iframeStyleProbe = isCrossFrame
-      ? React.createElement("span", {
-          hidden: true,
-          ref: (node: HTMLSpanElement | null) => {
-            if (node?.ownerDocument) {
-              ensureOwnerDocBusyStyle(node.ownerDocument);
-            }
-          },
-        })
-      : null;
-
-    if (!api || !featureEnabled) return iframeStyleProbe;
-    if (
-      hasProviderContext &&
-      (typeof effectiveProvider !== "string" ||
-        !isBuiltinDshProvider(effectiveProvider))
-    ) {
-      return iframeStyleProbe;
-    }
-
-    const pillEl = React.createElement(SandboxPill, {
-      api,
-      sessionId: props.sessionId,
-      locale: activeLocale,
-      sidebarRight,
-    });
-    return iframeStyleProbe
-      ? React.createElement(React.Fragment, null, iframeStyleProbe, pillEl)
-      : pillEl;
-  };
-
-  const SandboxSidebarTabSlot = (props: SlotViewProps) => {
-    const tabKind = props.tab?.kind ?? props.kind;
-    if (tabKind && tabKind !== SANDBOX_SIDEBAR_TAB_KIND) {
-      return null;
-    }
-    const activeLocale = useActiveLocale(ctx, props.locale);
-    const api = React.useMemo(
-      () => props.api ?? resolveRemoteApi(ctx),
-      [props.api],
-    );
-    if (!api) {
-      return React.createElement(
-        "div",
-        { "data-testid": "sandbox-sidebar-no-rpc" },
-        "Agent Share host RPC is unavailable.",
-      );
-    }
-    return React.createElement(SandboxSidebarPanel, {
-      api,
-      sessionId: props.sessionId ?? props.tab?.sessionId,
-      locale: activeLocale,
-    });
-  };
-
-  const registerSidebarTab = (targetCtx: DshClientContext): (() => void) | void => {
-    const sidebarRightTabs = readOptionalClientService<DshSidebarRightTabsServiceLike>(
-      targetCtx,
-      "sidebarRightTabs",
-    );
-    if (typeof sidebarRightTabs?.register !== "function") {
-      return undefined;
-    }
-    return sidebarRightTabs.register({
-      id: SANDBOX_TAB_DEFINITION_ID,
-      kind: SANDBOX_SIDEBAR_TAB_KIND,
-      multiple: false,
-      priority: "builtin",
-      title: () => getLocaleBundle(readActiveLocale(ctx)).sandbox.panelTitle,
-      guide: [
-        {
-          id: "sandbox",
-          order: 30,
-          title: () => getLocaleBundle(readActiveLocale(ctx)).sandbox.guideTitle,
-          description: () =>
-            getLocaleBundle(readActiveLocale(ctx)).sandbox.guideDescription,
-          icon: IconShieldOutlineRegular,
-        },
-      ],
-    });
-  };
-
-  let sidebarTabDisposer: (() => void) | null = null;
-  let sidebarTabTargetCtx: DshClientContext | null = null;
-
-  const syncSidebarTabRegistration = (enabled: boolean): void => {
-    if (enabled) {
-      if (!sidebarTabDisposer && sidebarTabTargetCtx) {
-        const dispose = registerSidebarTab(sidebarTabTargetCtx);
-        if (typeof dispose === "function") {
-          sidebarTabDisposer = dispose;
-        }
-      }
-    } else if (sidebarTabDisposer) {
-      const dispose = sidebarTabDisposer;
-      sidebarTabDisposer = null;
-      try {
-        dispose();
-      } catch {
-        // Ignore
-      }
-    }
-  };
-
-  const unsubFeatureTab = subscribeSandboxFeatureEnabled((enabled) => {
-    syncSidebarTabRegistration(enabled);
-  });
-  disposers.push(unsubFeatureTab);
-
-  if (typeof ctx.inject === "function") {
-    const disposeInject = ctx.inject(["sidebarRightTabs"], (subCtx) => {
-      sidebarTabTargetCtx = subCtx;
-      if (getSandboxFeatureEnabled()) {
-        syncSidebarTabRegistration(true);
-      }
-      return () => {
-        syncSidebarTabRegistration(false);
-        if (sidebarTabTargetCtx === subCtx) {
-          sidebarTabTargetCtx = null;
-        }
-      };
-    });
-    if (typeof disposeInject === "function") {
-      disposers.push(disposeInject);
-    }
-  } else {
-    sidebarTabTargetCtx = ctx;
-    if (getSandboxFeatureEnabled()) {
-      syncSidebarTabRegistration(true);
-    }
-    disposers.push(() => {
-      syncSidebarTabRegistration(false);
-      sidebarTabTargetCtx = null;
-    });
-  }
-
-  const initialApi = resolveRemoteApi(ctx);
-  if (initialApi) {
-    void initialApi
-      .getState()
-      .then((snap) => {
-        if (!cleanedUp) {
-          emitSandboxFeatureEnabled(Boolean(snap.settings.sandboxFeatureEnabled));
-        }
-      })
-      .catch(() => {});
-  }
-
   if (ctx.slots) {
     const disposePermission = installNativePermission(
       ctx.slots,
@@ -1092,33 +647,6 @@ export async function apply(
     );
     if (typeof disposeBundleConfig === "function") {
       disposers.push(disposeBundleConfig);
-    }
-
-    const disposeInputLeft = ctx.slots.inject("conversation.input.left", () =>
-      ctx.slots!.register(
-        {
-          name: "conversation.input.left",
-          id: `${PLUGIN_ID}#sandbox-pill`,
-          order: 50,
-        },
-        SandboxPillSlot,
-      ),
-    );
-    if (typeof disposeInputLeft === "function") {
-      disposers.push(disposeInputLeft);
-    }
-
-    const disposeSidebarTab = ctx.slots.inject("sidebar.right.pane.tab", () =>
-      ctx.slots!.register(
-        {
-          name: "sidebar.right.pane.tab",
-          key: SANDBOX_TAB_DEFINITION_ID,
-        },
-        SandboxSidebarTabSlot,
-      ),
-    );
-    if (typeof disposeSidebarTab === "function") {
-      disposers.push(disposeSidebarTab);
     }
   }
 
@@ -1154,9 +682,6 @@ export {
   AgentRemoteSettingsPage,
   FLAT_LOCALE_BUNDLES,
   LOCALE_BUNDLES,
-  SANDBOX_SIDEBAR_TAB_KIND,
-  SandboxPill,
-  SandboxSidebarPanel,
   TYPERT_REMOTE,
   getLocaleBundle,
 };

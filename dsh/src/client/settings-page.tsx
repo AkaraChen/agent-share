@@ -15,14 +15,17 @@ import {
 } from "@deepseek-ai/dsh-client-ui-primitives/client";
 import {
   buildDirectShareUri,
-  isAgentRemoteShareUri,
+  containsShareCode,
+  INVITE_PREFIX,
   parseAgentRemoteShareUri,
+  parseShareCode,
 } from "../shared/share-uri.ts";
 import {
   ACP_ADAPTER_PACKAGE,
   sharingEnabled,
   type AgentRemoteRpcApi,
   type CreateSharedMemberInput,
+  type InvitePermissions,
   type DshRemoteDeviceInfo,
   type LocalServerConfig,
   type NetworkInterfaceKind,
@@ -40,10 +43,6 @@ import {
 } from "../shared/types.ts";
 import { MemberModelRow, useMemberModels } from "./member-models.tsx";
 import { getLocaleBundle, type LocaleBundle } from "./i18n.ts";
-import {
-  emitSandboxBinaryReady,
-  emitSandboxFeatureEnabled,
-} from "./sandbox-bus.ts";
 
 export interface AgentRemoteSettingsPageProps {
   onOpenRemoteSettings?: () => void;
@@ -416,27 +415,37 @@ function InlineEditor({ title, hideTitle, actions, children, footer, onClose }: 
   );
 }
 
-function useShareInvite(api?: AgentRemoteRpcApi) {
+function inviteError(error: unknown, labels: LocaleBundle["remote"]["modal"], fallback: string) {
+  const message = error instanceof Error ? error.message : "";
+  return Object.entries(labels.inviteErrors).find(([key]) => message.includes(key))?.[1] ?? fallback;
+}
+
+function useShareInvite(labels: LocaleBundle["remote"]["modal"], api?: AgentRemoteRpcApi) {
   const [invite, setInvite] = React.useState<Awaited<ReturnType<AgentRemoteRpcApi["createAgentShareInvite"]>>>();
   const [pending, setPending] = React.useState(false);
-  const [failed, setFailed] = React.useState(false);
+  const [failed, setFailed] = React.useState("");
   const [copied, setCopied] = React.useState(false);
 
   React.useEffect(() => {
     if (!invite) return;
-    const timer = setTimeout(() => setInvite(undefined), Math.max(0, invite.expiresAt - Date.now()));
+    const timer = setTimeout(() => {
+      setInvite(undefined);
+      setFailed(labels.inviteErrors.INVITE_EXPIRED);
+    }, Math.max(0, invite.expiresAt - Date.now()));
     return () => clearTimeout(timer);
-  }, [invite]);
+  }, [invite, labels]);
 
-  const create = async () => {
+  const create = async (input: InvitePermissions) => {
     if (!api || pending) return;
     setPending(true);
-    setFailed(false);
+    setFailed("");
     setCopied(false);
     try {
-      setInvite(await api.createAgentShareInvite());
-    } catch {
-      setFailed(true);
+      const result = await api.createAgentShareInvite(input);
+      if (!result.code.startsWith(INVITE_PREFIX)) throw new Error("INVITE_UPGRADE");
+      setInvite(result);
+    } catch (error) {
+      setFailed(inviteError(error, labels, labels.createFailed));
     } finally {
       setPending(false);
     }
@@ -486,21 +495,66 @@ function RemoteServerEditor({
   );
   const [password, setPassword] = React.useState("");
   const [identityPath, setIdentityPath] = React.useState(initial?.identityPath ?? "");
-  const [fingerprint, setFingerprint] = React.useState(initial?.fingerprint ?? "");
+  const [directPin, setDirectPin] = React.useState(initial?.transport === "dsh-remote-p2p" ? "" : initial?.fingerprint ?? "");
+  const [devicePin, setDevicePin] = React.useState({
+    id: initial?.dshRemoteDeviceId, fingerprint: initial?.fingerprint,
+  });
+  const fingerprint = transport === "dsh-remote-p2p"
+    ? (devicePin.id === dshRemoteDeviceId ? devicePin.fingerprint ?? "" : "")
+    : directPin;
   const [pasteNotice, setPasteNotice] = React.useState<string | null>(null);
+  const [pasteError, setPasteError] = React.useState("");
   const clipboardRequest = React.useRef(0);
   const [error, setError] = React.useState<string | null>(null);
   const hostInputRef = React.useRef<HTMLInputElement | null>(null);
   const clipboardReadable = canReadClipboard();
 
   const editingRemote = initial?.transport === "dsh-remote-p2p";
+  const canInvite = !initial && !!onAcceptInvite && dshRemoteClientAvailable;
+  const inviteMode = canInvite && enteringInvite && transport === "dsh-remote-p2p";
   const showTransportToggle =
     dshRemoteInstalled || dshRemoteClientAvailable || transport === "dsh-remote-p2p";
 
+  const setConnectionField = (value: string, set: (value: string) => void) => {
+    if (containsShareCode(value)) {
+      setPasteNotice(null);
+      setPasteError(t.remote.modal.inviteOnly);
+      return;
+    }
+    setPasteError("");
+    set(value);
+  };
+
   const applyShareUri = React.useCallback(
     (raw: string): boolean => {
+      if (containsShareCode(raw)) {
+        clipboardRequest.current++;
+        setPasteNotice(null);
+        setError(null);
+        const code = raw.trim();
+        const invite = parseShareCode(code);
+        const labels = t.remote.modal;
+        if (!invite) setPasteError(labels.inviteErrors.INVITE_FORMAT);
+        else if (invite.expiresAt <= Date.now()) setPasteError(labels.inviteErrors.INVITE_EXPIRED);
+        else if (initial) setPasteError(labels.inviteOnly);
+        else if (!canInvite) setPasteError(labels.inviteUnavailable);
+        else {
+          setPasteError("");
+          setInviteCode(code);
+          setEnteringInvite(true);
+          setTransport("dsh-remote-p2p");
+        }
+        // Consume invalid codes too. They must never fall through to setHost.
+        return true;
+      }
       const parsed = parseAgentRemoteShareUri(raw);
       if (!parsed) return false;
+      if (Object.values(parsed).some(containsShareCode)) {
+        setPasteError(t.remote.modal.inviteOnly);
+        return true;
+      }
+      setPasteError("");
+      setEnteringInvite(false);
       setTransport(parsed.transport);
       if (parsed.transport === "dsh-remote-p2p") {
         setDshRemoteDeviceId(parsed.dshRemoteDeviceId ?? "");
@@ -517,22 +571,26 @@ function RemoteServerEditor({
       if (parsed.name) {
         setName(parsed.name);
       }
-      setFingerprint(parsed.fingerprint ?? "");
+      if (parsed.transport === "direct") setDirectPin(parsed.fingerprint ?? "");
+      else if (parsed.fingerprint) setDevicePin({ id: parsed.dshRemoteDeviceId, fingerprint: parsed.fingerprint });
       setPasteNotice(t.remote.modal.pasteApplied);
       setError(null);
       return true;
     },
-    [t.remote.modal.pasteApplied],
+    [canInvite, initial, t.remote.modal],
   );
 
   const handlePasteShareLink = async () => {
+    const request = ++clipboardRequest.current;
     setError(null);
+    setPasteError("");
     setPasteNotice(null);
     try {
       const text =
         typeof navigator !== "undefined" && navigator.clipboard?.readText
           ? await navigator.clipboard.readText()
           : "";
+      if (request !== clipboardRequest.current) return;
       if (!text || !applyShareUri(text)) {
         setError(t.remote.modal.pasteInvalid);
       }
@@ -590,11 +648,12 @@ function RemoteServerEditor({
     setError(null);
     setPasteNotice(null);
     try {
-      const { hostDeviceId, hostName } = await onAcceptInvite(inviteCode.trim());
+      const { hostDeviceId, hostName, fingerprint } = await onAcceptInvite(inviteCode.trim());
+      if (!fingerprint) throw new Error("INVITE_UPGRADE");
       setInviteCode("");
       setEnteringInvite(false);
       setDshRemoteDeviceId(hostDeviceId);
-      setFingerprint("");
+      setDevicePin({ id: hostDeviceId, fingerprint });
       setLegacy(false);
       setPasteNotice(t.remote.modal.accepted);
       // Redemption is single-use. Keep the accepted host even if discovery is delayed.
@@ -602,8 +661,8 @@ function RemoteServerEditor({
       setDevices(list.some(d => d.id === hostDeviceId) ? list : [...list, {
         id: hostDeviceId, name: hostName || hostDeviceId, authorization: "agent-share", online: false,
       }]);
-    } catch {
-      setError(t.remote.modal.acceptFailed);
+    } catch (error) {
+      setError(inviteError(error, t.remote.modal, t.remote.modal.acceptFailed));
     } finally {
       setAccepting(false);
     }
@@ -611,9 +670,8 @@ function RemoteServerEditor({
 
   const selectedDevice = devices.find((d) => d.id === dshRemoteDeviceId);
 
-  const canInvite = !initial && !!onAcceptInvite && dshRemoteClientAvailable;
-  const inviteMode = canInvite && enteringInvite && transport === "dsh-remote-p2p";
   const switchInviteMode = async () => {
+    setPasteError("");
     setEnteringInvite(!enteringInvite);
     setError(null);
     setPasteNotice(null);
@@ -621,7 +679,7 @@ function RemoteServerEditor({
     if (enteringInvite || !clipboardReadable) return;
     try {
       const text = (await navigator.clipboard.readText()).trim();
-      if (request === clipboardRequest.current && text && text.length <= 1024) {
+      if (request === clipboardRequest.current && text && text.length <= 4096) {
         setInviteCode(text);
       }
     } catch {
@@ -630,7 +688,7 @@ function RemoteServerEditor({
   };
 
   const submitForm = async () => {
-    if (busy || accepting) return;
+    if (busy || accepting || pasteError) return;
     if (inviteMode) return acceptInvite();
     setError(null);
     const isP2p = transport === "dsh-remote-p2p";
@@ -664,8 +722,6 @@ function RemoteServerEditor({
           ? { identityPath: identityPath.trim() }
           : {}),
         ...(fingerprint.trim() ? { fingerprint: fingerprint.trim() } : {}),
-        tools: "client",
-        placement: "inside",
       });
       if (saved) onClose();
     } catch (err) {
@@ -709,7 +765,7 @@ function RemoteServerEditor({
         id="ar-remote-name"
         data-testid="remote-input-name"
         value={name}
-        onChange={(e) => setName(e.target.value)}
+        onChange={(e) => setConnectionField(e.target.value, setName)}
       />
     </div>
   );
@@ -735,7 +791,7 @@ function RemoteServerEditor({
             variant="primary"
             size="sm"
             data-testid={inviteMode ? "accept-invite" : "remote-modal-save"}
-            disabled={busy || accepting || (inviteMode ? loadingDevices || !inviteCode.trim() : transport === "dsh-remote-p2p"
+            disabled={busy || accepting || !!pasteError || (inviteMode ? loadingDevices || !inviteCode.trim() : transport === "dsh-remote-p2p"
               ? !dshRemoteClientAvailable || !dshRemoteDeviceId.trim()
               : !host.trim() || !username.trim())}
             onClick={() => void submitForm()}
@@ -763,6 +819,8 @@ function RemoteServerEditor({
               onChange={(next) => {
                 if (accepting) return;
                 clipboardRequest.current++;
+                setPasteNotice(null);
+                setPasteError("");
                 setTransport(next);
               }}
             />
@@ -799,7 +857,7 @@ function RemoteServerEditor({
                 </div>
                 <Input id="ar-friend-code" data-testid="invite-code" autoFocus
                   placeholder={t.remote.modal.friendCodePlaceholder} autoComplete="off" spellCheck={false}
-                  value={inviteCode} disabled={accepting} maxLength={1024}
+                  value={inviteCode} disabled={accepting} maxLength={4096} type="password"
                   onChange={e => {
                     clipboardRequest.current++;
                     setInviteCode(e.target.value);
@@ -830,6 +888,7 @@ function RemoteServerEditor({
                       required
                       value={dshRemoteDeviceId}
                       onChange={(e) => {
+                        setPasteNotice(null);
                         setDshRemoteDeviceId(e.target.value);
                       }}
                     >
@@ -898,16 +957,14 @@ function RemoteServerEditor({
                 value={host}
                 onPaste={(e) => {
                   const pasted = e.clipboardData?.getData("text") ?? "";
-                  if (isAgentRemoteShareUri(pasted) && applyShareUri(pasted)) {
+                  if (applyShareUri(pasted)) {
                     e.preventDefault();
                   }
                 }}
                 onChange={(e) => {
                   const next = e.target.value;
-                  if (isAgentRemoteShareUri(next) && applyShareUri(next)) {
-                    return;
-                  }
-                  setHost(next);
+                  clipboardRequest.current++;
+                  if (!applyShareUri(next)) setConnectionField(next, setHost);
                 }}
                 placeholder={t.remote.modal.hostPlaceholder}
               />
@@ -923,7 +980,7 @@ function RemoteServerEditor({
                 data-testid="remote-input-username"
                 required
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => setConnectionField(e.target.value, setUsername)}
                 placeholder="alice"
               />
             </div>
@@ -948,7 +1005,7 @@ function RemoteServerEditor({
                   data-testid="remote-input-password"
                   type="password"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => setConnectionField(e.target.value, setPassword)}
                   placeholder={initial ? t.remote.modal.passwordPlaceholder : ""}
                 />
               </div>
@@ -972,7 +1029,7 @@ function RemoteServerEditor({
                   id="ar-remote-identity"
                   data-testid="remote-input-identity"
                   value={identityPath}
-                  onChange={(e) => setIdentityPath(e.target.value)}
+                  onChange={(e) => setConnectionField(e.target.value, setIdentityPath)}
                   placeholder="~/.ssh/id_ed25519"
                 />
               </div>
@@ -1006,7 +1063,7 @@ function RemoteServerEditor({
           </details>
         )}
 
-        {error && <div style={styles.errorBanner}>{error}</div>}
+        {(pasteError || error) && <div role="alert" style={styles.errorBanner}>{pasteError || error}</div>}
       </form>
     </SettingsEditor>
   );
@@ -1437,6 +1494,7 @@ function LocalServerEditor({
 
 function SharedMemberEditor({
   loadModels,
+  directEnabled,
   inviteApi,
   initial,
   localAgents,
@@ -1447,6 +1505,7 @@ function SharedMemberEditor({
   onUpdate,
 }: {
   loadModels: AgentRemoteRpcApi["listLocalAgentModels"];
+  directEnabled: boolean;
   inviteApi?: AgentRemoteRpcApi;
   initial: SharedMemberInfo | null;
   localAgents: ProbedAgentInfo[];
@@ -1456,15 +1515,17 @@ function SharedMemberEditor({
   onCreate: (input: CreateSharedMemberInput) => Promise<boolean>;
   onUpdate: (input: UpdateSharedMemberInput) => Promise<boolean>;
 }) {
-  const [transport, setTransport] = React.useState<"direct" | "dsh-remote-p2p">("direct");
+  const [transport, setTransport] = React.useState<RemoteTransportMode>(directEnabled ? "direct" : "dsh-remote-p2p");
   const inviting = !initial && !!inviteApi && transport === "dsh-remote-p2p";
-  const invitation = useShareInvite(inviteApi);
+  const invitation = useShareInvite(t.remote.modal, inviteApi);
   const labels = t.remote.modal;
   const [username, setUsername] = React.useState(initial?.username ?? "");
   const [disabledAgents, setDisabledAgents] = React.useState<Set<string>>(
     () => new Set(initial?.disabledAgents ?? []),
   );
   const models = useMemberModels(initial?.allowedModels, disabledAgents, loadModels);
+  const allowedAgents = localAgents.map(a => a.id).filter(id => !disabledAgents.has(id));
+  const locked = invitation.pending || !!invitation.invite;
   const [rotatedNotice, setRotatedNotice] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
@@ -1484,7 +1545,7 @@ function SharedMemberEditor({
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     setError(null);
-    if (busy || models.invalid) return;
+    if (busy || models.invalid || inviting || locked) return;
     const nextDisabled = [...disabledAgents];
     if (initial) {
       const ok = await onUpdate({
@@ -1563,10 +1624,10 @@ function SharedMemberEditor({
           {inviting ? (
             <Button type="button" size="sm" variant="primary"
               data-testid={invitation.invite ? "member-copy-invite" : "member-create-invite"}
-              disabled={busy || invitation.pending}
+              disabled={busy || invitation.pending || (!invitation.invite && (models.invalid || !allowedAgents.length))}
               onClick={() => {
                 if (invitation.invite) void copyToClipboard(invitation.invite.code).then(invitation.setCopied);
-                else void invitation.create();
+                else void invitation.create({ allowedAgents, allowedModels: models.allowedModels });
               }}>
               {invitation.invite ? (invitation.copied ? t.banner.copied : labels.copyCode)
                 : invitation.pending ? labels.creatingInvite : invitation.failed ? t.binary.retry : labels.generateInvite}
@@ -1586,7 +1647,7 @@ function SharedMemberEditor({
     >
       {!initial && inviteApi && (
         <div style={styles.modalForm}>
-          <SegmentedControl
+          {directEnabled && <SegmentedControl
             id="ar-member-transport"
             label={t.remote.modal.transport}
             value={transport}
@@ -1595,15 +1656,16 @@ function SharedMemberEditor({
               { value: "dsh-remote-p2p", label: t.remote.modal.transportP2p },
             ]}
             onChange={setTransport}
-            disabled={busy}
-          />
+            disabled={busy || locked}
+          />}
           {inviting && (
             <div style={{ ...styles.field, gap: "8px" }}>
               <span style={styles.muted}>{labels.inviteHelp}</span>
-              {invitation.failed && <span role="alert" style={styles.errorText}>{labels.createFailed}</span>}
+              {!allowedAgents.length && <span role="alert" style={styles.errorText}>{labels.selectAgent}</span>}
+              {invitation.failed && <span role="alert" style={styles.errorText}>{invitation.failed}</span>}
               {invitation.invite && (
                 <>
-                  <Input style={{ width: "100%" }} aria-label={labels.inviteCode} readOnly
+                  <Input style={{ width: "100%" }} aria-label={labels.inviteCode} type="password" autoComplete="off" readOnly
                     value={invitation.invite.code} onFocus={e => e.target.select()} />
                   <span style={styles.muted}>{labels.expires} {new Date(invitation.invite.expiresAt).toLocaleTimeString()}</span>
                 </>
@@ -1612,13 +1674,13 @@ function SharedMemberEditor({
           )}
         </div>
       )}
-      {!inviting && <form
+      <form
         style={styles.modalForm}
         data-testid="shared-member-modal"
         onSubmit={(e) => void handleSubmit(e)}
       >
         <div className="ar-member-fields">
-          {!initial && (
+          {!initial && !inviting && (
             <div style={styles.field}>
               <label style={styles.label} htmlFor="ar-member-username">
                 {t.members.modal.username}
@@ -1640,7 +1702,7 @@ function SharedMemberEditor({
               <div className="ar-member-agents">
                 {localAgents.map(agent => (
                   <MemberModelRow key={agent.id} agent={agent} allowed={!disabledAgents.has(agent.id)}
-                    models={models} labels={t.members.models} busy={busy}
+                    models={models} labels={t.members.models} busy={busy || locked}
                     onToggle={next => toggleAgent(agent.id, next)} />
                 ))}
               </div>
@@ -1649,12 +1711,12 @@ function SharedMemberEditor({
         </div>
 
         {error && <div style={styles.errorBanner}>{error}</div>}
-      </form>}
+      </form>
     </SettingsEditor>
   );
 }
 
-type RowKey = "local" | "runtime" | "sandbox" | `remote:${string}`;
+type RowKey = "local" | "runtime" | `remote:${string}`;
 type RowAction = "probe" | "toggle" | "save" | "delete";
 
 export function AgentRemoteSettingsPage({
@@ -1699,19 +1761,13 @@ export function AgentRemoteSettingsPage({
     };
   }, []);
 
-  const syncDrafts = React.useCallback((next: PluginStateSnapshot) => {
-    setSnapshot(next);
-    emitSandboxFeatureEnabled(Boolean(next.settings.sandboxFeatureEnabled));
-    emitSandboxBinaryReady(next.binary.state === "ready");
-  }, []);
-
   React.useEffect(() => {
     let active = true;
     void api
       .getState()
       .then((res) => {
         if (!active) return;
-        syncDrafts(res);
+        setSnapshot(res);
         // Trigger 2: silently refresh enabled remote servers when opening settings (throttled on host).
         if (
           res.settings.remoteServers.some((srv) => srv.enabled) &&
@@ -1722,7 +1778,7 @@ export function AgentRemoteSettingsPage({
             .then((refreshRes) => {
               if (!active || !refreshRes.changed) return;
               return api.getState().then((updated) => {
-                if (active) syncDrafts(updated);
+                if (active) setSnapshot(updated);
               });
             })
             .catch(() => {
@@ -1736,7 +1792,7 @@ export function AgentRemoteSettingsPage({
     return () => {
       active = false;
     };
-  }, [api, syncDrafts]);
+  }, [api]);
 
   const binaryState = snapshot?.binary.state;
   const shouldPollBinary =
@@ -1761,7 +1817,6 @@ export function AgentRemoteSettingsPage({
               ? { localServer: res.localServer, syncedEntryIds: res.syncedEntryIds }
               : {}),
           } : res);
-          emitSandboxBinaryReady(res.binary.state === "ready");
         })
         .catch(() => {
           // Ignore transient poll errors
@@ -1779,7 +1834,7 @@ export function AgentRemoteSettingsPage({
     setDialogFailure(undefined);
     try {
       const next = await fn();
-      syncDrafts(next);
+      setSnapshot(next);
       return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1787,7 +1842,7 @@ export function AgentRemoteSettingsPage({
       else setErrorMsg(message);
       try {
         const refreshed = await api.getState();
-        syncDrafts(refreshed);
+        setSnapshot(refreshed);
       } catch {
         // Ignore refresh error
       }
@@ -1808,19 +1863,8 @@ export function AgentRemoteSettingsPage({
     setPendingRows(prev => ({ ...prev, [key]: action }));
     setRowErrors(prev => ({ ...prev, [key]: "" }));
     const merge = (next: PluginStateSnapshot) => {
-      if (key === "sandbox") emitSandboxFeatureEnabled(Boolean(next.settings.sandboxFeatureEnabled));
-      if (key === "runtime" || key === "sandbox" || key === "local") {
-        emitSandboxBinaryReady(next.binary.state === "ready");
-      }
       setSnapshot(prev => {
         if (!prev) return next;
-        if (key === "sandbox") {
-          return {
-            ...prev,
-            binary: next.binary,
-            settings: { ...prev.settings, sandboxFeatureEnabled: next.settings.sandboxFeatureEnabled },
-          };
-        }
         if (key === "runtime") {
           return {
             ...prev,
@@ -1939,7 +1983,15 @@ export function AgentRemoteSettingsPage({
   const localCfg = settings.localServer;
   // Never register DSH recursively in its own local model picker.
   const localRuntimeAgents = localServer.agents.filter((agent) => agent.id !== "dsh");
-  const canShare = !!(localCfg.remoteEnabled && snapshot.dshRemoteHost.registered && snapshot.dshRemoteHost.canInvite);
+  const hostStatus = snapshot.dshRemoteHost;
+  const remoteRunning = localCfg.remoteEnabled && localServer.status === "running";
+  const streamReady = remoteRunning && hostStatus.registered && hostStatus.gatewayReady;
+  const canShare = !!(streamReady && hostStatus.canInvite);
+  const canAddMember = localCfg.enabled || canShare;
+  const remoteHelp = !remoteRunning ? null
+    : !hostStatus.gatewayReady ? t.remote.modal.gatewayUpgrade
+    : !hostStatus.registered ? t.remote.modal.dshClientUnavailable
+    : !canShare ? t.remote.modal.inviteHostUnavailable : null;
   const sharedMembers = snapshot.sharedMembers ?? [];
   const isBinaryDownloading =
     binary.state === "checking" ||
@@ -1986,7 +2038,7 @@ export function AgentRemoteSettingsPage({
     setErrorMsg(null);
     void api
       .ensureBinary()
-      .then(syncDrafts)
+      .then(setSnapshot)
       .catch((err) => {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       })
@@ -2260,9 +2312,6 @@ export function AgentRemoteSettingsPage({
         .ar-feature-header > h3 { overflow-wrap: anywhere; }
         .ar-feature-header > span { display: flex; }
         .ar-settings-features > section.ar-feature-expanded { gap: 10px; }
-        .ar-settings-features > section + section {
-          border-top: 0.5px solid var(--dsw-alias-border-l2);
-        }
         .ar-local-agent-list {
           display: flex;
           flex-direction: column;
@@ -2406,8 +2455,8 @@ export function AgentRemoteSettingsPage({
             <div data-testid="local-remote-row" className="ar-sharing-row">
               <div style={styles.row}>
                 {t.remote.modal.transportP2p}
-                <StateDot state={localCfg.remoteEnabled && snapshot.dshRemoteHost.registered
-                  ? getLocalStatusDot(localServer.status) : "idle"} />
+                <StateDot state={remoteRunning && !streamReady ? "error"
+                  : localCfg.remoteEnabled ? getLocalStatusDot(localServer.status) : "idle"} />
               </div>
               <div className="ar-sharing-detail" style={styles.row}>
                 {onOpenRemoteSettings && snapshot.dshRemoteHost.installed ? (
@@ -2420,8 +2469,10 @@ export function AgentRemoteSettingsPage({
                   >
                     {t.local.openRemoteSettings}
                   </button>
-                ) : (
-                  <span style={styles.muted}>{t.local.remoteUnavailable}</span>
+                ) : !hostStatus.registered && <span style={styles.muted}>{t.local.remoteUnavailable}</span>}
+                {remoteHelp && (
+                  <span data-testid="remote-host-help" role={streamReady ? "status" : "alert"}
+                    style={streamReady ? styles.muted : styles.errorText}>{remoteHelp}</span>
                 )}
               </div>
               <div className="ar-sharing-actions" style={styles.row}>
@@ -2464,9 +2515,9 @@ export function AgentRemoteSettingsPage({
                 )}
                 <div style={styles.section} data-testid="dsh-remote-host-bar">
                   <span style={styles.muted} data-testid="stream-host-instructions">
-                    {snapshot.dshRemoteHost.registered
+                    {remoteHelp ?? (snapshot.dshRemoteHost.registered
                       ? t.remote.modal.localStreamAuth
-                      : t.remote.modal.dshClientUnavailable}
+                      : t.remote.modal.dshClientUnavailable)}
                   </span>
                 </div>
               </SettingsEditor>
@@ -2487,7 +2538,8 @@ export function AgentRemoteSettingsPage({
                 variant="outline"
                 size="sm"
                 data-testid="add-shared-member-btn"
-                disabled={busy}
+                disabled={busy || localBusy || !canAddMember}
+                title={canAddMember ? undefined : remoteHelp ?? undefined}
                 onClick={() => {
                   setEditor({ kind: "member", member: null });
                 }}
@@ -2496,17 +2548,21 @@ export function AgentRemoteSettingsPage({
               </Button>
             </GroupSummary>
 
-            {editor?.kind === "member" && (
+            {editor?.kind === "member" && (editor.member || canAddMember) && (
               <div className="ar-settings-list">
                 <SharedMemberEditor
-                  key={editor.member?.id ?? (canShare ? `invite-${snapshot.dshRemoteHost.deviceId}` : "new")}
+                  key={editor.member?.id ?? `new-${localCfg.enabled}-${canShare && hostStatus.deviceId}`}
                   loadModels={api.listLocalAgentModels}
+                  directEnabled={localCfg.enabled}
                   inviteApi={canShare ? api : undefined}
                   initial={editor.member}
                   localAgents={localServer.agents}
                   t={t}
-                  busy={busy}
-                  onClose={() => setEditor(current => current === editor ? null : current)}
+                  busy={busy || localBusy}
+                  onClose={() => {
+                    setEditor(current => current === editor ? null : current);
+                    if (canShare && !editor.member) void api.getState().then(setSnapshot).catch(() => {});
+                  }}
                   onCreate={(input) => runAction(() => api.createSharedMember(input))}
                   onUpdate={(input) => runAction(() => api.updateSharedMember(input))}
                 />
@@ -2514,7 +2570,7 @@ export function AgentRemoteSettingsPage({
             )}
             {sharedMembers.length === 0 ? (
               <div style={{ ...styles.muted, marginTop: "10px" }} data-testid="shared-members-empty">
-                <span style={styles.muted}>{t.members.empty}</span>
+                <span style={styles.muted}>{canAddMember ? t.members.empty : remoteHelp}</span>
               </div>
             ) : (
               <div className="ar-settings-list ar-access-list">
@@ -2531,12 +2587,13 @@ export function AgentRemoteSettingsPage({
                       data-testid={`shared-member-row-${member.id}`}
                     >
                       <div className="ar-access-name">
-                        <StateDot state={member.banned ? "idle" : "done"} />
+                        <StateDot state={member.banned || member.pendingUntil ? "idle" : "done"} />
                         <div style={styles.row}>
                           <strong style={styles.rowTitle} title={member.deviceName ? member.username : undefined}>
                             {member.deviceName ?? member.username}
                           </strong>
                           <span className="ar-transport-tag">
+                            {member.pendingUntil && <Tag tone="outline">{t.remote.modal.pendingGrant} · {new Date(member.pendingUntil).toLocaleTimeString()}</Tag>}
                             <Tag tone={member.isDevice ? "info" : "neutral"}>
                               {member.isDevice ? t.remote.modal.transportP2p : t.remote.modal.transportDirect}
                             </Tag>
@@ -2688,6 +2745,7 @@ export function AgentRemoteSettingsPage({
                   ? t.remote.modal.probeInstallRemote
                   : t.remote.modal.probeUpdateRemote;
               }
+              if (failure?.includes("authentication methods failed")) return t.remote.modal.memberDenied;
               if (failure && !card.fingerprintMismatch) return t.remote.modal.probeHost;
             };
             const hint = probeHint();
@@ -2954,24 +3012,6 @@ export function AgentRemoteSettingsPage({
               </>
             )}
             {rowErrors.runtime && <span role="alert" style={styles.errorText}>{rowErrors.runtime}</span>}
-          </section>
-
-          <section data-testid="sandbox-feature-section" aria-busy={Boolean(pendingRows.sandbox)}>
-            <div className="ar-feature-header">
-              <h3 style={styles.itemTitle}>{t.sandbox.featureSectionTitle}</h3>
-              <span data-testid="sandbox-feature-switch">
-                <Switch
-                  checked={Boolean(settings.sandboxFeatureEnabled)}
-                  disabled={Boolean(pendingRows.sandbox)}
-                  label={t.sandbox.featureSectionTitle}
-                  onChange={(next) =>
-                    void runRowAction("sandbox", "toggle", () => api.setSandboxFeatureEnabled(next))
-                  }
-                />
-              </span>
-            </div>
-            <span style={styles.muted}>{t.sandbox.featureSectionDescription}</span>
-            {rowErrors.sandbox && <span role="alert" style={styles.errorText}>{rowErrors.sandbox}</span>}
           </section>
         </div>
       </SettingsGroup>

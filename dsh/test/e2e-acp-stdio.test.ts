@@ -4,10 +4,11 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
   ACP_ADAPTER_NAMESPACE,
   ACP_ADAPTER_PACKAGE,
+  DEFAULT_LOCAL_SERVER_CONFIG,
   PLUGIN_ID,
   buildManagedAcpEntries,
   createAgentRemotePlugin,
@@ -180,7 +181,12 @@ for await (const line of rl) {
     const suffix = promptText.startsWith("echo-config:")
       ? "[model=" + activeModel + ",effort=" + (activeEffort ?? "none") + "]"
       : "";
-    const reply = "dsh-acp-ok:" + promptText + suffix;
+    const reply = promptText.startsWith("inspect:")
+      ? JSON.stringify({
+          canReadHost: await Bun.file(promptText.slice(8)).exists(),
+          sessionKey: process.env.ANTHROPIC_API_KEY?.startsWith("ar_sess_") ?? false,
+        })
+      : "dsh-acp-ok:" + promptText + suffix;
     send({
       type: "assistant",
       session_id: sessionId,
@@ -405,7 +411,22 @@ async function runRawEntryAcpRoundTrip(
   }
 }
 
+// The compiled runtime reads credentials at startup. Keep every gateway,
+// local entry and subagent independent of the developer's Claude settings.
+const envKeys = ["HOME", "PATH", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY"] as const;
+let savedEnv: NodeJS.ProcessEnv;
+beforeEach(() => {
+  savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+  process.env.HOME = createTempDir("ar-stdio-home-");
+  delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.CLAUDE_API_KEY;
+});
+
 afterEach(() => {
+  for (const key of envKeys) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -462,6 +483,7 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
             cwd: spec.cwd,
             env: {
               ...spec.env,
+              HOME: process.env.HOME,
               PATH: `${fakeBinDir}${path.delimiter}${process.env.PATH ?? ""}`,
             },
             stdio: ["pipe", "pipe", "pipe"],
@@ -500,8 +522,6 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
           sshPort: 2222,
           webPort: 3000,
           exposeLocalRuntime: true,
-          localTools: "client",
-          preferSandboxPlacement: false,
         },
       },
       autoStart: false,
@@ -517,8 +537,6 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
           sshPort: 2222,
           webPort: 3000,
           exposeLocalRuntime: true,
-          localTools: "client",
-          preferSandboxPlacement: false,
         },
         localState: {
           status: "stopped",
@@ -528,7 +546,6 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
           sshFingerprint: null,
           initialAdminPassword: null,
           error: null,
-          sandboxAvailable: false,
           agents: [
             {
               id: "claude",
@@ -536,7 +553,6 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
               installed: true,
               via: "executable",
               version: "2.0.0",
-              agentPlacement: ["outside"],
             },
           ],
         },
@@ -601,8 +617,7 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
     const webPort = await getFreePort();
 
     // Start real compiled `agent-remote serve` with fake `claude` on PATH
-    const origPath = process.env.PATH ?? "";
-    process.env.PATH = `${fakeBinDir}${path.delimiter}${origPath}`;
+    process.env.PATH = `${fakeBinDir}${path.delimiter}${process.env.PATH ?? ""}`;
 
     const remoteServer = new LocalServerManager({
       dshHome: serverHome,
@@ -660,8 +675,6 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
           sshPort: 2222,
           webPort: 3000,
           exposeLocalRuntime: false,
-          localTools: "client",
-          preferSandboxPlacement: false,
         },
       },
       autoStart: true,
@@ -680,8 +693,6 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
         username: "admin",
         authMode: "password",
         password: adminPassword,
-        tools: "client",
-        placement: "outside",
       });
 
       // Saving an enabled connection must publish the discovered profiles.
@@ -738,9 +749,67 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
         "dsh-acp-ok:echo-config:hello-remote-ssh[model=opus,effort=max]",
       );
     } finally {
-      process.env.PATH = origPath;
       await plugin.dispose();
       await remoteServer.dispose();
     }
   }, 40_000);
 });
+
+// The fixture only reports whether it can see a host file and a proxy token.
+// Run the very same entries again after the host gains a static credential.
+it.skipIf(process.platform !== "linux")("uses live credentials for compiled borrower local and connect", async () => {
+  const home = process.env.HOME!;
+  const binDir = createTempDir("ar-borrower-bin-");
+  const workspace = createTempDir("ar-borrower-work-");
+  const clientHome = createTempDir("ar-borrower-client-");
+  const marker = path.join(home, "host-only");
+  fs.writeFileSync(marker, "fixture");
+  createFakeClaudeBin(binDir);
+  // Keep the interpreter alongside the executable so the isolated process
+  // has no dependency on the developer's Bun installation.
+  fs.copyFileSync(process.execPath, path.join(binDir, "bun"));
+  process.env.PATH = binDir + path.delimiter + process.env.PATH;
+  const server = new LocalServerManager({
+    dshHome: home,
+    ensureBinary: async () => process.env.TEST_GATEWAY_BIN || COMPILED_BIN,
+    config: { enabled: true, sshPort: await getFreePort(), webPort: await getFreePort() },
+  });
+  try {
+    await server.start();
+    const agent = { id: "claude", name: "Claude", via: "executable", version: "2.1.320" } as const;
+    const entries = buildManagedAcpEntries({
+      binaryPath: COMPILED_BIN,
+      localConfig: { ...DEFAULT_LOCAL_SERVER_CONFIG, exposeLocalRuntime: true, enabledLocalAgents: ["claude"] },
+      localState: { ...server.getState(), agents: [agent] },
+      localDataDir: path.join(home, "local"),
+      remoteCards: [{
+        id: "box", name: "Box", enabled: true, host: server.getState().sshAddress!,
+        username: "admin", authMode: "password", agents: [agent],
+      }],
+      getCardClientConfigPath: () => path.join(clientHome, "client.json"),
+    });
+    const local = entries["ar-local-claude"]!;
+    const remote = entries["ar-box-claude"]!;
+    remote.env = { ...remote.env, HOME: clientHome, AGENT_REMOTE_PASSWORD: (await server.getAdminPassword())! };
+    const inspect = async (entry: AcpAdapterAgentEntry) => {
+      const result = await runRawEntryAcpRoundTrip(entry, workspace, "inspect:" + marker);
+      return JSON.parse(result.text);
+    };
+    for (const entry of [local, remote]) {
+      expect(entry.args).not.toContain("--placement");
+      expect(await inspect(entry)).toEqual({ canReadHost: true, sessionKey: false });
+    }
+    fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({ primaryApiKey: "sk-ant-api03-fixture" }));
+    for (const entry of [local, remote]) {
+      expect(await inspect(entry)).toEqual({ canReadHost: false, sessionKey: true });
+      // Standalone CLI callers can select placement separately from workspace tools.
+      if (!process.env.TEST_GATEWAY_BIN) {
+        const args = entry.args.map(arg => arg === "borrower" ? "client" : arg);
+        expect(await inspect({ ...entry, args: [...args, "--placement", "auto"] }))
+          .toEqual({ canReadHost: false, sessionKey: true });
+      }
+    }
+  } finally {
+    await server.dispose();
+  }
+}, 90_000);

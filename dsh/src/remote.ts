@@ -20,9 +20,4 @@ export {
   type ProbedAgentInfo,
   type RemoteServerCard,
   type RemoteServerInput,
-  type SandboxCapabilitiesSummary,
-  type SandboxNetworkMode,
-  type SessionSandboxAuditEvent,
-  type SessionSandboxState,
-  type UpdateSessionSandboxInput,
 } from "./shared/types.ts";

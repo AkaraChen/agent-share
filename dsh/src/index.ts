@@ -1,3 +1,5 @@
+import { ShareInvites } from "./host/share-invites.ts";
+import { containsShareCode } from "./shared/share-uri.ts";
 import { MemberDevices } from "./host/member-devices.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -55,31 +57,19 @@ import {
 import {
   DshRemoteP2pBridgeManager,
   AgentShareStreamHost,
-  createAgentShareInvite,
-  acceptAgentShareInvite,
   getDshRemoteClientStatus,
   listDshRemoteDevices,
-  STREAM_UPGRADE,
 } from "./host/plugin-stream.ts";
+import { transportFor } from "./host/remote-transport.ts";
 import {
   RemoteServersManager,
   formatRemoteHostAddress,
   getRemotePasswordCredentialKey,
   parseFingerprintMismatch,
   resolveCredentialSecret,
-  resolveRemoteEffectivePlacement,
   sanitizeCardForStorage,
   unsetCredentialSecret,
 } from "./host/remote-servers.ts";
-import {
-  HOST_UNSANDBOXED_TOOLS,
-  SANDBOX_TOOL_NAMES,
-  SessionSandboxController,
-  getSessionSandboxesFilePath,
-  spawnNdjsonSandboxWorker,
-  type SandboxWorkerFactory,
-  type SandboxWorkerHandle,
-} from "./host/session-sandbox.ts";
 import {
   AGENT_REMOTE_MANAGE_TOOL_NAME,
   AGENT_REMOTE_SKILL_NAME,
@@ -116,10 +106,8 @@ import {
   type PluginStateSnapshot,
   type RemoteServerCard,
   type RemoteServerInput,
-  type SandboxCapabilitiesSummary,
   type SuggestLocalPortsInput,
   type SuggestedLocalPorts,
-  type UpdateSessionSandboxInput,
   type UpdateSharedMemberInput,
 } from "./shared/types.ts";
 import {
@@ -138,7 +126,6 @@ export {
   AcpAdapterSynchronizer,
   BinaryManager,
   DshRemoteP2pBridgeManager,
-  HOST_UNSANDBOXED_TOOLS,
   LOCAL_ADMIN_PASSWORD_CREDENTIAL_KEY,
   LocalMembersManager,
   LocalServerManager,
@@ -146,8 +133,6 @@ export {
   NPM_REGISTRY_ACP_URL,
   PluginSettingsStateSchema,
   RemoteServersManager,
-  SANDBOX_TOOL_NAMES,
-  SessionSandboxController,
   TYPERT,
   TYPERT_INVOCATIONS,
   TYPERT_REMOTE,
@@ -169,7 +154,6 @@ export {
   AgentShareStreamHost,
   getDshRemoteClientStatus,
   getRemotePasswordCredentialKey,
-  getSessionSandboxesFilePath,
   getSharedMemberSecretCredentialKey,
   isAgentRemoteShareUri,
   isPrivateLanIp,
@@ -189,18 +173,14 @@ export {
   resolveCredentialSecret,
   resolveDshHome,
   resolveRecommendedAcpAdapterSpec,
-  resolveRemoteEffectivePlacement,
   sanitizeCardForStorage,
   satisfiesSemverRange,
   selectMatchingAcpAdapterVersion,
-  spawnNdjsonSandboxWorker,
   suggestLocalPorts,
   unsetCredentialSecret,
   validateLocalServerConfig,
   validateSharedMemberUsername,
   type ParsedShareUri,
-  type SandboxWorkerFactory,
-  type SandboxWorkerHandle,
 };
 
 export const DSH_PLUGIN_PACKAGE = PLUGIN_ID;
@@ -223,8 +203,6 @@ export interface AgentRemotePluginOptions {
   env?: NodeJS.ProcessEnv;
   initialConfig?: Partial<PluginSettingsState>;
   autoStart?: boolean;
-  sandboxWorkerFactory?: SandboxWorkerFactory;
-  sandboxCapabilitiesOverride?: SandboxCapabilitiesSummary;
   detectNetworkInterfacesFn?: () => Promise<NetworkInterfaceOption[]>;
 }
 
@@ -236,7 +214,6 @@ export interface AgentRemotePluginController {
   readonly remoteServersManager: RemoteServersManager;
   readonly p2pBridgeManager: DshRemoteP2pBridgeManager;
   readonly acpSync: AcpAdapterSynchronizer;
-  readonly sessionSandbox: SessionSandboxController;
   readonly settingsFilePath: string;
   init(): Promise<PluginStateSnapshot>;
   syncNow(): Promise<PluginStateSnapshot>;
@@ -305,9 +282,12 @@ function readPluginSettingsFile(
     releaseBaseUrl: diskLegacyReleaseUrl
       ? DEFAULT_RELEASE_BASE_URL
       : (merged.releaseBaseUrl ?? DEFAULT_RELEASE_BASE_URL),
-    sandboxFeatureEnabled: merged.sandboxFeatureEnabled ?? false,
     localServer,
-    remoteServers: (merged.remoteServers ?? []).map(sanitizeCardForStorage),
+    // Older builds could save an invitation as a host. Never auto-start,
+    // materialize a client file or publish ACP entries for such a card.
+    remoteServers: (merged.remoteServers ?? [])
+      .filter(card => !Object.values(card).some(containsShareCode))
+      .map(sanitizeCardForStorage),
   };
 }
 
@@ -325,7 +305,6 @@ function writePluginSettingsFile(
     ...(settings.binaryPath ? { binaryPath: settings.binaryPath } : {}),
     ...(settings.binaryVersion ? { binaryVersion: settings.binaryVersion } : {}),
     ...(settings.releaseBaseUrl ? { releaseBaseUrl: settings.releaseBaseUrl } : {}),
-    sandboxFeatureEnabled: settings.sandboxFeatureEnabled ?? false,
     localServer: { ...settings.localServer },
     remoteServers: settings.remoteServers.map(sanitizeCardForStorage),
   };
@@ -381,9 +360,21 @@ export async function createAgentRemotePlugin(
     fetchImpl: options.fetchImpl,
   });
 
+  // A replaced executable can fail validation after providers were registered.
+  // Withdraw their commands before returning the error to the caller.
+  async function ensureBinary(): Promise<string> {
+    try {
+      return await binaryManager.ensureBinary();
+    } catch (error) {
+      localServerManager.clearProbedAgents();
+      if (acpSync.getSyncedEntryIds().length) await syncAcp();
+      throw error;
+    }
+  }
+
   const localServerManager = new LocalServerManager({
     dshHome,
-    ensureBinary: () => binaryManager.ensureBinary(),
+    ensureBinary,
     resolveExistingBinaryPath: () => binaryManager.resolveExistingBinaryPath(),
     credentials: credentialsSvc,
     config: settings.localServer,
@@ -402,11 +393,13 @@ export async function createAgentRemotePlugin(
     credentials: credentialsSvc,
   });
 
-  const memberDevices = new MemberDevices(path.join(path.dirname(settingsFilePath), "member-devices.json"));
-  const streamHost = new AgentShareStreamHost(ctx, () =>
-    localServerManager.getConfig().remoteEnabled && localServerManager.getState().status === "running"
+  const memberDevices = new MemberDevices(path.join(path.dirname(settingsFilePath), "member-devices.json"), localMembersManager.subjects);
+  const streamHost = new AgentShareStreamHost(ctx, () => {
+    const state = localServerManager.getState();
+    return localServerManager.getConfig().remoteEnabled && state.status === "running" && state.sshFingerprint
       ? localServerManager.deviceGateway
-      : null, memberDevices);
+      : null;
+  }, memberDevices);
 
   const acpSync = new AcpAdapterSynchronizer(ctx);
   const p2pBridgeManager = new DshRemoteP2pBridgeManager(ctx);
@@ -434,20 +427,6 @@ export async function createAgentRemotePlugin(
     }
     return cachedNetworkInterfaces;
   };
-
-  const getSandboxCapabilities = (): SandboxCapabilitiesSummary =>
-    options.sandboxCapabilitiesOverride ?? localServerManager.getSandboxCapabilities();
-
-  const sessionSandbox = new SessionSandboxController({
-    ctx,
-    dshHome,
-    ensureBinary: () => binaryManager.ensureBinary(),
-    resolveExistingBinaryPath: () => binaryManager.resolveExistingBinaryPath(),
-    getCapabilities: getSandboxCapabilities,
-    workerFactory: options.sandboxWorkerFactory,
-    initialFeatureEnabled: settings.sandboxFeatureEnabled ?? false,
-  });
-  sessionSandbox.init();
 
   let acpAdapterRecommendedSpec = ACP_ADAPTER_PACKAGE;
 
@@ -483,27 +462,6 @@ export async function createAgentRemotePlugin(
     }
   };
 
-  const triggerBackgroundBinaryEnsure = (): void => {
-    void binaryManager
-      .ensureBinary()
-      .then(async (binPath) => {
-        const cfg = localServerManager.getConfig();
-        if (sharingEnabled(cfg) || cfg.exposeLocalRuntime) {
-          await localServerManager.probeLocalAgents(binPath).catch(() => {});
-        } else if (
-          settings.sandboxFeatureEnabled &&
-          !options.sandboxCapabilitiesOverride &&
-          !localServerManager.hasProbedSandboxCapabilities()
-        ) {
-          await localServerManager
-            .probeSandboxCapabilities(binPath)
-            .catch(() => {});
-        }
-        await syncAcp().catch(() => {});
-      })
-      .catch(() => {});
-  };
-
   const persistSettings = async () => {
     settings = {
       ...settings,
@@ -515,48 +473,28 @@ export async function createAgentRemotePlugin(
 
   const syncAcp = async (): Promise<void> => {
     const entries = buildManagedAcpEntries({
-      binaryPath: binaryManager.getStatus().binaryPath,
+      binaryPath: binaryManager.resolveExistingBinaryPath(),
       localConfig: localServerManager.getConfig(),
       localState: localServerManager.getState(),
       localDataDir: localServerManager.getDataDir(),
       remoteCards: remoteServersManager.listCards(),
       getCardClientConfigPath: (id) =>
         remoteServersManager.getCardClientConfigPath(id),
-      resolveCardHost: (card) =>
-        card.transport === "dsh-remote-p2p"
-          ? p2pBridgeManager.getBridgeAddress(card.id)
-          : formatRemoteHostAddress(card.host, card.port),
+      resolveCardHost: card => transportFor(card).address(card, id => p2pBridgeManager.getBridgeAddress(id)),
     });
     await acpSync.sync(entries);
   };
 
   const remoteServersManager = new RemoteServersManager({
     dshHome,
-    ensureBinary: () => binaryManager.ensureBinary(),
+    ensureBinary,
     hasExistingBinary: () => Boolean(binaryManager.resolveExistingBinaryPath()),
     credentials: credentialsSvc,
     initialCards: settings.remoteServers,
     bridgeKey: (id) => p2pBridgeManager.getBridgeKey(id),
-    resolveCardHost: async (card, opts) => {
-      if (card.transport === "dsh-remote-p2p") {
-        if (card.dshRemoteWebPort !== undefined || !getDshRemoteClientStatus(ctx).available) {
-          if (opts?.forProbe) throw new Error(card.dshRemoteWebPort !== undefined
-            ? "Legacy Remote card. Authorize stream dsh-agent-share/sshDevice and save the card again."
-            : STREAM_UPGRADE);
-          return undefined;
-        }
-        if (!card.enabled && !opts?.forProbe) {
-          return undefined;
-        }
-        return await p2pBridgeManager.ensureBridge(card);
-      }
-      return formatRemoteHostAddress(card.host, card.port);
-    },
-    onProbeFinished: async (card) => {
-      if (card.transport === "dsh-remote-p2p" && !card.enabled) {
-        await p2pBridgeManager.closeBridge(card.id);
-      }
-    },
+    remoteAvailable: () => getDshRemoteClientStatus(ctx).available,
+    resolveCardHost: card => p2pBridgeManager.ensureBridge(card),
+    closeBridge: id => p2pBridgeManager.closeBridge(id),
     onChange: async (cards) => {
       await p2pBridgeManager.syncCards(cards);
       await remoteServersManager.materializeAllCardClientConfigs().catch(() => {});
@@ -583,10 +521,12 @@ export async function createAgentRemotePlugin(
       dshRemoteHost,
       dshRemoteClient: getDshRemoteClientStatus(ctx),
       networkInterfaces: cachedNetworkInterfaces.map((n) => ({ ...n })),
-      sandboxCapabilities: getSandboxCapabilities(),
       sharedMembers: members.map(member => memberDevices.describe(member)),
     };
   };
+
+  const invites = new ShareInvites(ctx, streamHost, localMembersManager, p2pBridgeManager,
+    ensureBinary, () => localServerManager.deviceGateway && localServerManager.getState().sshFingerprint);
 
   const rpc: AgentRemoteRpcApi = {
     async getState() {
@@ -604,24 +544,18 @@ export async function createAgentRemotePlugin(
       };
       binaryManager.configure({ binaryPath: trimmed });
       await persistSettings();
-      await binaryManager.ensureBinary().catch(() => {});
-      await syncAcp();
-      return getSnapshot();
+      localServerManager.clearProbedAgents();
+      return rpc.ensureBinary().catch(error => {
+        if (binaryManager.getStatus().state !== "error") throw error;
+        return getSnapshot();
+      });
     },
 
     async ensureBinary() {
-      const binPath = await binaryManager.ensureBinary();
+      const binPath = await ensureBinary();
       const cfg = localServerManager.getConfig();
       if (sharingEnabled(cfg) || cfg.exposeLocalRuntime) {
         await localServerManager.probeLocalAgents(binPath).catch(() => {});
-      } else if (
-        settings.sandboxFeatureEnabled &&
-        !options.sandboxCapabilitiesOverride &&
-        !localServerManager.hasProbedSandboxCapabilities()
-      ) {
-        await localServerManager
-          .probeSandboxCapabilities(binPath)
-          .catch(() => {});
       }
       await syncAcp();
       return getSnapshot();
@@ -639,12 +573,12 @@ export async function createAgentRemotePlugin(
         !binaryManager.resolveExistingBinaryPath()
       ) {
         if (Array.isArray(patch.enabledLocalAgents)) {
-          const binPath = await binaryManager.ensureBinary();
+          const binPath = await ensureBinary();
           if (localServerManager.getConfig().exposeLocalRuntime) {
             await localServerManager.probeLocalAgents(binPath);
           }
         } else {
-          triggerBackgroundBinaryEnsure();
+          void rpc.ensureBinary().catch(() => {});
         }
       }
       await refreshSharedMembers();
@@ -666,6 +600,10 @@ export async function createAgentRemotePlugin(
 
     async saveRemoteServer(input: RemoteServerInput) {
       const card = await remoteServersManager.saveCard(input);
+      if (card.enabled && card.agents.length && !binaryManager.resolveExistingBinaryPath()) {
+        await ensureBinary();
+        await syncAcp();
+      }
       // New connections default to enabled. Discover their Agents immediately
       // so the adapter can publish them without a separate Probe click.
       if (card.enabled && !card.agents.length) {
@@ -695,8 +633,8 @@ export async function createAgentRemotePlugin(
         const card = remoteServersManager.getCard(id);
         if (card && (!card.agents.length || card.fingerprintMismatch)) {
           await remoteServersManager.probeCard(id);
-        } else if (card && !binaryManager.getStatus().binaryPath) {
-          await binaryManager.ensureBinary();
+        } else if (card && !binaryManager.resolveExistingBinaryPath()) {
+          await ensureBinary();
         }
       }
       await remoteServersManager.toggleCard(id, enabled);
@@ -713,8 +651,8 @@ export async function createAgentRemotePlugin(
     },
 
 
-    createAgentShareInvite: () => createAgentShareInvite(ctx),
-    acceptAgentShareInvite: (code) => acceptAgentShareInvite(ctx, code),
+    createAgentShareInvite: input => invites.create(input),
+    acceptAgentShareInvite: code => invites.accept(code),
     async listDshRemoteDevices() {
       return await listDshRemoteDevices(ctx);
     },
@@ -735,68 +673,13 @@ export async function createAgentRemotePlugin(
       return getSnapshot();
     },
 
-    async setSandboxFeatureEnabled(enabled: boolean) {
-      const nextEnabled = Boolean(enabled);
-      settings = {
-        ...settings,
-        sandboxFeatureEnabled: nextEnabled,
-      };
-      await sessionSandbox.setFeatureEnabled(nextEnabled);
-      await persistSettings();
-      if (nextEnabled) {
-        const existingBinary = await binaryManager.restoreExistingBinary();
-        if (!existingBinary) {
-          triggerBackgroundBinaryEnsure();
-        } else if (
-          !options.sandboxCapabilitiesOverride &&
-          !localServerManager.hasProbedSandboxCapabilities()
-        ) {
-          await localServerManager
-            .probeSandboxCapabilities(existingBinary)
-            .catch(() => {});
-        }
-      }
-      return getSnapshot();
-    },
-
-    async getSessionSandbox(sessionId: string) {
-      if (
-        !options.sandboxCapabilitiesOverride &&
-        !localServerManager.hasProbedSandboxCapabilities()
-      ) {
-        const readyBinary = binaryManager.resolveExistingBinaryPath();
-        if (readyBinary) {
-          await localServerManager
-            .probeSandboxCapabilities(readyBinary)
-            .catch(() => {});
-        }
-      }
-      return sessionSandbox.getState(sessionId);
-    },
-
-    async setSessionSandbox(sessionId: string, patch: UpdateSessionSandboxInput) {
-      if (
-        !options.sandboxCapabilitiesOverride &&
-        !localServerManager.hasProbedSandboxCapabilities()
-      ) {
-        const existingBinary = binaryManager.resolveExistingBinaryPath();
-        if (existingBinary) {
-          await localServerManager
-            .probeSandboxCapabilities(existingBinary)
-            .catch(() => {});
-        }
-      }
-      return await sessionSandbox.setState(sessionId, patch);
-    },
-
-    async clearSessionSandboxAudit(sessionId: string) {
-      return sessionSandbox.clearAudit(sessionId);
-    },
-
     async listLocalAgentModels(agentId: string) {
       return localMembersManager.listAgentModels(agentId);
     },
     async createSharedMember(input: CreateSharedMemberInput) {
+      if (!localServerManager.getConfig().enabled || !localServerManager.getState().sshAddress) {
+        throw new Error("Enable direct IP sharing before adding a password member.");
+      }
       await localMembersManager.createMember(input);
       return getSnapshot();
     },
@@ -807,8 +690,9 @@ export async function createAgentRemotePlugin(
     },
 
     async deleteSharedMember(userId: string) {
+      const subject = memberDevices.subject(userId.trim());
       await localMembersManager.deleteMember(userId);
-      memberDevices.forget(userId.trim());
+      memberDevices.forget(subject);
       return getSnapshot();
     },
   };
@@ -923,7 +807,6 @@ export async function createAgentRemotePlugin(
       // Ignore
     }
     await acpSync.dispose();
-    await sessionSandbox.dispose();
     streamHost.dispose();
     await p2pBridgeManager.dispose();
     await localServerManager.dispose();
@@ -944,25 +827,18 @@ export async function createAgentRemotePlugin(
     const needsBinary =
       sharingEnabled(settings.localServer) ||
       settings.remoteServers.some((c: RemoteServerCard) => c.enabled) ||
-      ((Boolean(settings.localServer.exposeLocalRuntime) ||
-        Boolean(settings.sandboxFeatureEnabled)) &&
+      (settings.localServer.exposeLocalRuntime &&
         hasAnyCachedBinary(dshHome, options.platform));
 
     if (needsBinary) {
       try {
-        await binaryManager.ensureBinary();
+        await ensureBinary();
         if (sharingEnabled(settings.localServer)) {
           await localServerManager.start();
           await refreshSharedMembers();
         }
         if (sharingEnabled(settings.localServer) || settings.localServer.exposeLocalRuntime) {
           await localServerManager.probeLocalAgents().catch(() => {});
-        } else if (
-          settings.sandboxFeatureEnabled &&
-          !options.sandboxCapabilitiesOverride &&
-          !localServerManager.hasProbedSandboxCapabilities()
-        ) {
-          await localServerManager.probeSandboxCapabilities().catch(() => {});
         }
         if (settings.remoteServers.some((c: RemoteServerCard) => c.enabled)) {
           void remoteServersManager
@@ -974,22 +850,10 @@ export async function createAgentRemotePlugin(
           `[dsh-agent-share] Startup binary/local init warning: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-    } else {
+    } else if (settings.localServer.exposeLocalRuntime) {
       const readyBinary = await binaryManager.restoreExistingBinary();
       if (readyBinary) {
-        if (settings.localServer.exposeLocalRuntime) {
-          await localServerManager
-            .probeLocalAgents(readyBinary)
-            .catch(() => {});
-        } else if (
-          settings.sandboxFeatureEnabled &&
-          !options.sandboxCapabilitiesOverride &&
-          !localServerManager.hasProbedSandboxCapabilities()
-        ) {
-          await localServerManager
-            .probeSandboxCapabilities(readyBinary)
-            .catch(() => {});
-        }
+        await localServerManager.probeLocalAgents(readyBinary).catch(() => {});
       }
     }
 
@@ -1010,7 +874,6 @@ export async function createAgentRemotePlugin(
     remoteServersManager,
     p2pBridgeManager,
     acpSync,
-    sessionSandbox,
     settingsFilePath,
     init,
     syncNow: async () => {

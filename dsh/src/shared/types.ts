@@ -1,8 +1,5 @@
-export type AgentPlacement = "outside" | "inside";
-export type ToolsLocation = "client" | "sandbox";
 export type RemoteAuthMode = "password" | "identity" | "device";
 export type RemoteTransportMode = "direct" | "dsh-remote-p2p";
-export type SandboxNetworkMode = "public-only" | "none";
 export type NetworkInterfaceKind =
   | "loopback"
   | "any"
@@ -19,42 +16,10 @@ export interface NetworkInterfaceOption {
   dnsName?: string;
 }
 
-export type SessionSandboxAuditStatus = "ok" | "error" | "denied";
-
-export interface SessionSandboxAuditEvent {
-  id: string;
-  timestamp: string;
-  tool: string;
-  summary: string;
-  durationMs: number;
-  status: SessionSandboxAuditStatus;
-}
-
-export interface SessionSandboxState {
-  sessionId: string;
-  enabled: boolean;
-  binaryReady: boolean;
-  networkMode: SandboxNetworkMode;
-  effectiveNetworkMode: SandboxNetworkMode;
-  workspacePath: string | null;
-  workerStatus: "idle" | "starting" | "running" | "error";
-  workerError: string | null;
-  backend: string | null;
-  canEnforceNoneNetwork: boolean;
-  canEnforcePublicOnlyNetwork: boolean;
-  publicOnlyUnavailableReason: string | null;
-  auditEvents: SessionSandboxAuditEvent[];
-  updatedAt: string;
-}
-
-export interface UpdateSessionSandboxInput {
-  enabled?: boolean;
-  networkMode?: SandboxNetworkMode;
-}
-
 export interface DshRemoteHostStatus {
   installed: boolean;
   registered: boolean;
+  gatewayReady?: boolean;
   canInvite?: boolean;
   deviceId?: string;
 }
@@ -108,8 +73,6 @@ export interface LocalServerConfig {
   webPort: number;
   exposeLocalRuntime: boolean;
   enabledLocalAgents?: string[];
-  localTools: ToolsLocation;
-  preferSandboxPlacement: boolean;
 }
 
 export const DEFAULT_LOCAL_SERVER_CONFIG: LocalServerConfig = {
@@ -120,8 +83,6 @@ export const DEFAULT_LOCAL_SERVER_CONFIG: LocalServerConfig = {
   sshPort: 2222,
   webPort: 3000,
   exposeLocalRuntime: false,
-  localTools: "client",
-  preferSandboxPlacement: true,
 };
 
 export interface SuggestLocalPortsInput {
@@ -146,15 +107,7 @@ export interface ProbedAgentInfo {
   installed?: boolean;
   via: "executable" | "bundled" | null;
   version: string | null;
-  agentPlacement: AgentPlacement[];
   allowedModels?: string[];
-}
-
-export interface SandboxCapabilitiesSummary {
-  canEnforceNoneNetwork: boolean;
-  canEnforcePublicOnlyNetwork?: boolean;
-  backends?: Array<{ backend: string }>;
-  publicOnlyUnavailableReason?: string | null;
 }
 
 export interface LocalServerState {
@@ -166,7 +119,6 @@ export interface LocalServerState {
   initialAdminPassword: string | null;
   error: string | null;
   agents: ProbedAgentInfo[];
-  sandboxAvailable: boolean;
 }
 
 export interface FingerprintMismatchInfo {
@@ -188,8 +140,6 @@ export interface RemoteServerCard {
   authMode: RemoteAuthMode;
   identityPath?: string;
   fingerprint?: string;
-  tools: ToolsLocation;
-  placement: AgentPlacement;
   agents: ProbedAgentInfo[];
   lastProbedAt?: string;
   lastError?: string | null;
@@ -209,8 +159,6 @@ export interface RemoteServerInput {
   password?: string;
   identityPath?: string;
   fingerprint?: string;
-  tools: ToolsLocation;
-  placement: AgentPlacement;
 }
 
 export interface AcpAdapterAgentEntry {
@@ -225,7 +173,6 @@ export interface PluginSettingsState {
   binaryPath?: string;
   binaryVersion?: string;
   releaseBaseUrl?: string;
-  sandboxFeatureEnabled?: boolean;
   localServer: LocalServerConfig;
   remoteServers: RemoteServerCard[];
 }
@@ -237,10 +184,18 @@ export interface SharedAgentModel {
 
 export type AllowedModels = Record<string, string[]>;
 
+export const REMOTE_SOURCE = "ds-harness-remote";
+
+export interface InvitePermissions {
+  allowedAgents: string[];
+  allowedModels: AllowedModels;
+}
+
 export interface SharedMemberInfo {
   id: string;
   username: string;
   isDevice?: boolean;
+  pendingUntil?: number;
   deviceName?: string;
   devicePlatform?: string;
   banned: boolean;
@@ -274,7 +229,6 @@ export interface PluginStateSnapshot {
   dshRemoteHost: DshRemoteHostStatus;
   dshRemoteClient: DshRemoteClientStatus;
   networkInterfaces: NetworkInterfaceOption[];
-  sandboxCapabilities: SandboxCapabilitiesSummary;
   sharedMembers: SharedMemberInfo[];
 }
 
@@ -305,17 +259,10 @@ export interface AgentRemoteRpcApi {
   refreshRemoteServers?(
     options?: RefreshRemoteServersOptions,
   ): Promise<RefreshRemoteServersResult>;
-  createAgentShareInvite(): Promise<{ code: string; expiresAt: number }>;
-  acceptAgentShareInvite(code: string): Promise<{ hostDeviceId: string; hostName: string }>;
+  createAgentShareInvite(input: InvitePermissions): Promise<{ code: string; expiresAt: number }>;
+  acceptAgentShareInvite(code: string): Promise<{ hostDeviceId: string; hostName: string; fingerprint: string }>;
   listDshRemoteDevices(): Promise<DshRemoteDeviceInfo[]>;
   installAcpAdapter(): Promise<PluginStateSnapshot>;
-  setSandboxFeatureEnabled(enabled: boolean): Promise<PluginStateSnapshot>;
-  getSessionSandbox(sessionId: string): Promise<SessionSandboxState>;
-  setSessionSandbox(
-    sessionId: string,
-    patch: UpdateSessionSandboxInput,
-  ): Promise<SessionSandboxState>;
-  clearSessionSandboxAudit(sessionId: string): Promise<SessionSandboxState>;
   listLocalAgentModels(agentId: string): Promise<SharedAgentModel[]>;
   createSharedMember(input: CreateSharedMemberInput): Promise<PluginStateSnapshot>;
   updateSharedMember(input: UpdateSharedMemberInput): Promise<PluginStateSnapshot>;
@@ -494,72 +441,6 @@ export interface DshToolDefinition<TInput = Record<string, unknown>, TOutput = {
 
 export interface DshToolsService {
   register(definition: DshToolDefinition<any, any>): (() => void) | void;
-  restrict?(rule: {
-    deny?: readonly string[];
-    allow?: readonly string[];
-  }): (() => void) | void;
-}
-
-export interface DshSystemPromptService {
-  getContextOrder?(name: string): number;
-  context?(entry: {
-    name: string;
-    order: number;
-    text: string | (() => string);
-  }): (() => void) | void;
-}
-
-export interface DshAgentContextLike {
-  tools?: DshToolsService;
-  systemPrompt?: DshSystemPromptService;
-  get?(name: string): unknown;
-  on?(
-    event: string,
-    listener: (...args: unknown[]) => unknown,
-  ): (() => void) | void;
-}
-
-export interface DshAgentLike {
-  session: {
-    id: string;
-    header?: {
-      cwd?: string;
-    };
-  };
-  ctx: DshAgentContextLike;
-}
-
-export interface DshAgentsService {
-  list?(): Iterable<DshAgentLike> | DshAgentLike[];
-  get?(sessionId: string): DshAgentLike | undefined;
-}
-
-export interface DshWorkingDirectoryService {
-  get?(session: unknown): string | undefined;
-}
-
-export interface DshCommandResult {
-  kind: "success" | "error";
-  text: string;
-}
-
-export interface DshCommandInvocation {
-  commandId?: string;
-  agent?: DshAgentLike;
-  rawInput?: string;
-  attachments?: unknown[];
-  signal?: AbortSignal;
-}
-
-export interface DshCommandsService {
-  register?(command: {
-    name: string;
-    description: string;
-    input: { hint: string };
-    handler: (
-      invocation: DshCommandInvocation,
-    ) => Promise<DshCommandResult> | DshCommandResult;
-  }): (() => void) | void;
 }
 
 export interface DshSkillResourceBase {
@@ -616,9 +497,6 @@ export interface DshPluginContext {
   typert?: DshTypertService;
   pluginManager?: DshPluginManagerService;
   tools?: DshToolsService;
-  agents?: DshAgentsService;
-  workingDirectory?: DshWorkingDirectoryService;
-  commands?: DshCommandsService;
   skills?: DshSkillsService;
   agentRemote?: AgentRemoteRpcApi & {
     typertRemote?: Readonly<{
@@ -684,4 +562,4 @@ export const ACP_ENTRY_PREFIX = "ar-";
 export const ACP_AGENT_ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 export const DEFAULT_RELEASE_BASE_URL =
   "https://github.com/AkaraChen/agent-share/releases/latest/download";
-export const DEFAULT_BINARY_VERSION = "0.2.2";
+export const DEFAULT_BINARY_VERSION = "0.3.0-dev.0";

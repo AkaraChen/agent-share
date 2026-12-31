@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, randomBytes } from "node:crypto";
 import { defaultRuntimes, type Runtime } from "@botiverse/oar";
 import { zValidator } from "@hono/zod-validator";
+import { z } from "zod";
 import { APIError } from "better-auth/api";
 import { and, asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
@@ -26,7 +27,8 @@ import {
   toServerSettingsDto,
   updateServerSettings,
 } from "../../db/settings.ts";
-import { toSshKeyDto, toUserDto } from "../mappers.ts";
+import { disabledForMember, ExternalGrantSchema, issueExternalGrant, pruneExpiredGrants } from "../../db/members.ts";
+import { toSshKeyDto, toUserDto, type UserRow } from "../mappers.ts";
 import { requireAdminMiddleware, type AuthVariables } from "../middleware.ts";
 
 export interface AdminRoutesDeps {
@@ -51,11 +53,27 @@ function mapAuthError(err: unknown): { status: ContentfulStatusCode; message: st
   };
 }
 
+const issueSecret = z.strictObject({ generateSecret: z.literal(true) });
+const createMember = CreateUserInputSchema.omit({ password: true, role: true }).extend({
+  generateSecret: z.literal(true),
+  username: z.string().trim().regex(/^[a-zA-Z0-9_-]{2,32}$/).refine(name => name.toLowerCase() !== "admin"),
+}).strict();
+const generateSecret = () => randomBytes(18).toString("base64url");
+
 export function createAdminRoutes(deps: AdminRoutesDeps) {
   const { db, auth, probeAgents, resolveHostApiKey } = deps;
 
+  const runtimes = deps.runtimes ?? defaultRuntimes.list();
+  const memberDto = (row: UserRow) => ({
+    ...toUserDto(row),
+    disabledAgents: disabledForMember(row, runtimes),
+    ...(row.externalSource ? {
+      external: { source: row.externalSource, subject: row.externalSubject, expiresAt: row.claimExpiresAt },
+    } : {}),
+  });
+
   const modelsFor = async (agentId: string) => {
-    const runtime = (deps.runtimes ?? defaultRuntimes.list()).find((rt) => rt.id === agentId);
+    const runtime = runtimes.find((rt) => rt.id === agentId);
     return runtime ? discoverHostModels(runtime, deps.dataDir) : [];
   };
 
@@ -75,11 +93,25 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
   return new Hono<{ Variables: AuthVariables }>()
     .use("*", requireAdminMiddleware)
     .get("/users", (c) => {
+      pruneExpiredGrants(db);
       const rows = db.select().from(user).orderBy(asc(user.createdAt)).all();
-      return c.json({ users: rows.map(toUserDto) });
+      return c.json({ users: rows.map(memberDto), memberSecrets: true });
     })
-    .post("/users", zValidator("json", CreateUserInputSchema), async (c) => {
+    .post("/external-grants", zValidator("json", ExternalGrantSchema), (c) => {
+      if (!c.get("isControlTokenAuth")) return c.json({ error: "Local control token required" }, 403);
       const input = c.req.valid("json");
+      if (input.expiresAt <= Date.now()) return c.json({ error: "Invitation expired" }, 400);
+      if (input.allowedAgents.some(id => !runtimes.some(rt => rt.id === id))) {
+        return c.json({ error: "Unknown Agent" }, 400);
+      }
+      c.header("Cache-Control", "no-store");
+      return c.json(issueExternalGrant(db, input), 201);
+    })
+    .post("/users", zValidator("json", CreateUserInputSchema.or(createMember)), async (c) => {
+      const input = c.req.valid("json");
+      const password = "password" in input ? input.password : generateSecret();
+      const secret = "generateSecret" in input ? password : undefined;
+      if (secret) c.header("Cache-Control", "no-store");
       const normalizedUsername = input.username.toLowerCase();
       const email = (input.email ?? `${normalizedUsername}@agent-remote.local`).toLowerCase();
 
@@ -98,8 +130,8 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
           body: {
             name: input.name ?? input.username,
             email,
-            password: input.password,
-            role: input.role,
+            password,
+            role: "role" in input ? input.role : "user",
             data: {
               username: normalizedUsername,
               displayUsername: input.username,
@@ -113,7 +145,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
         if (!created) {
           return c.json({ error: "Failed to load created user" }, 500);
         }
-        return c.json({ user: toUserDto(created) }, 201);
+        return c.json({ user: memberDto(created), secret }, 201);
       } catch (err) {
         const mapped = mapAuthError(err);
         return c.json({ error: mapped.message }, mapped.status);
@@ -121,16 +153,22 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     })
     .post(
       "/users/:userId/password",
-      zValidator("json", ResetPasswordInputSchema),
+      zValidator("json", ResetPasswordInputSchema.or(issueSecret)),
       async (c) => {
         const userId = c.req.param("userId");
-        const { password } = c.req.valid("json");
+        const input = c.req.valid("json");
+        const password = "password" in input ? input.password : generateSecret();
+        const secret = "generateSecret" in input ? password : undefined;
+        if (secret) c.header("Cache-Control", "no-store");
 
-        const target = db.select({ id: user.id }).from(user).where(eq(user.id, userId)).get();
+        const target = db.select({ id: user.id, source: user.externalSource, role: user.role }).from(user).where(eq(user.id, userId)).get();
         if (!target) {
           return c.json({ error: "User not found" }, 404);
         }
 
+        if (target.source || (secret && target.role !== "user")) {
+          return c.json({ error: "Not a password member" }, 400);
+        }
         try {
           if (c.get("isControlTokenAuth")) {
             const hashed = await hashPassword(password);
@@ -172,7 +210,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
               },
             });
           }
-          return c.json({ ok: true });
+          return c.json({ ok: true, secret });
         } catch (err) {
           const mapped = mapAuthError(err);
           return c.json({ error: mapped.message }, mapped.status);
@@ -231,7 +269,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       if (!updated) {
         return c.json({ error: "User not found" }, 404);
       }
-      return c.json({ user: toUserDto(updated) });
+      return c.json({ user: memberDto(updated) });
     })
     .delete("/users/:userId", async (c) => {
       const userId = c.req.param("userId");
@@ -285,7 +323,9 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
 
         db.update(user)
           .set({
-            disabledAgents: disabledAgents && JSON.stringify([...new Set(disabledAgents)]),
+            ...(disabledAgents && (target.allowedAgents === null
+              ? { disabledAgents: JSON.stringify([...new Set(disabledAgents)]) }
+              : { allowedAgents: JSON.stringify(runtimes.map(rt => rt.id).filter(id => !disabledAgents.includes(id))) })),
             allowedModels: allowedModels && await serializeAllowedModels(
               allowedModels, previousAllowed,
             ),
@@ -298,7 +338,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
         if (!updated) {
           return c.json({ error: "User not found" }, 404);
         }
-        return c.json({ user: toUserDto(updated) });
+        return c.json({ user: memberDto(updated) });
       },
     )
     .get("/users/:userId/ssh-keys", (c) => {

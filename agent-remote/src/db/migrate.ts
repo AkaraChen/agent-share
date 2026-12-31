@@ -7,6 +7,7 @@ import migration0003 from "../../drizzle/0003_sharp_mandroid.sql" with { type: "
 import migration0004 from "../../drizzle/0004_workspace_tools_location.sql" with { type: "text" };
 import migration0005 from "../../drizzle/0005_pending_fork_seq.sql" with { type: "text" };
 import migration0006 from "../../drizzle/0006_member_allowed_models.sql" with { type: "text" };
+import migration0007 from "../../drizzle/0007_external_members.sql" with { type: "text" };
 import journal from "../../drizzle/meta/_journal.json" with { type: "json" };
 import type { AppDatabase } from "./index.ts";
 
@@ -18,6 +19,7 @@ const SQL_BY_TAG: Record<string, string> = {
   "0004_workspace_tools_location": migration0004,
   "0005_pending_fork_seq": migration0005,
   "0006_member_allowed_models": migration0006,
+  "0007_external_members": migration0007,
 };
 
 export const EMBEDDED_MIGRATIONS: MigrationMeta[] = journal.entries.map((entry) => {

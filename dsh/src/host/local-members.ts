@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { REMOTE_SOURCE, type InvitePermissions } from "../shared/types.ts";
 import type {
   CreateSharedMemberInput,
   DshCredentialsService,
@@ -50,6 +51,7 @@ export function generateShareSecret(): string {
 }
 
 interface AdminUserDto {
+  external?: { source: string; subject: string | null; expiresAt: number | null };
   id: string;
   username: string | null;
   name?: string;
@@ -90,6 +92,8 @@ export class LocalMembersManager {
   private readonly credentials?: DshCredentialsService;
   private readonly fetchImpl: typeof fetch;
 
+  private memberSecrets = false;
+  readonly subjects = new Map<string, string>();
   private cachedMembers: SharedMemberInfo[] = [];
   private fallbackCookie: string | null = null;
   private fallbackCookiePort: number | null = null;
@@ -108,6 +112,7 @@ export class LocalMembersManager {
 
   clearCache(): void {
     this.cachedMembers = [];
+    this.subjects.clear();
     this.fallbackCookie = null;
     this.fallbackCookiePort = null;
   }
@@ -162,6 +167,7 @@ export class LocalMembersManager {
     const doFetch = async (headers: Record<string, string>) =>
       await this.fetchImpl(url, {
         method,
+        redirect: "error",
         headers: {
           ...(bodyText !== undefined
             ? { "content-type": "application/json" }
@@ -175,7 +181,7 @@ export class LocalMembersManager {
     const controlToken = this.getControlToken();
     if (controlToken) {
       res = await doFetch({ authorization: `Bearer ${controlToken}` });
-      if (res.status === 401 && this.getAdminPassword) {
+      if (res.status === 401 && this.getAdminPassword && endpointPath !== "/api/admin/external-grants") {
         // Fallback for older v0.1.0 agent-remote binary that doesn't support control token
         const cookie = await this.signInLegacyCookie(baseUrl, webPort);
         if (cookie) {
@@ -217,8 +223,17 @@ export class LocalMembersManager {
   }
 
   private async readUsers(): Promise<AdminUserDto[]> {
-    const res = await this.requestAdminJson<{ users?: AdminUserDto[] }>("/api/admin/users");
+    const res = await this.requestAdminJson<{ users?: AdminUserDto[]; memberSecrets?: boolean }>("/api/admin/users");
+    this.memberSecrets = res.memberSecrets === true;
     return res.users ?? [];
+  }
+
+  async issueGrant(permissions: InvitePermissions, expiresAt: number) {
+    if (!this.getControlToken()) throw new Error("INVITE_UPGRADE");
+    return await this.requestAdminJson<{ id: string; token: string; expiresAt: number; fingerprint: string }>(
+      "/api/admin/external-grants",
+      { method: "POST", body: { ...permissions, source: REMOTE_SOURCE, expiresAt } },
+    );
   }
 
   // Pre-0006 servers silently strip allowedModels but still apply disabledAgents.
@@ -241,9 +256,12 @@ export class LocalMembersManager {
 
     const nonAdminUsers = (await this.readUsers()).filter((u) => u.role !== "admin");
     const members: SharedMemberInfo[] = [];
+    const subjects = new Map<string, string>();
 
     for (const u of nonAdminUsers) {
-      const isDevice = !u.username && u.id.startsWith("dsh-");
+      if (u.external && u.external.source !== REMOTE_SOURCE) continue;
+      const isDevice = !!u.external || !u.username;
+      if (u.external?.subject) subjects.set(u.id, u.external.subject);
       const displayUsername =
         (u.username && u.username.trim()) ||
         (u.name && u.name.trim()) ||
@@ -256,6 +274,7 @@ export class LocalMembersManager {
         id: u.id,
         username: displayUsername,
         ...(isDevice ? { isDevice: true } : {}),
+        ...(u.external?.expiresAt ? { pendingUntil: u.external.expiresAt } : {}),
         banned: Boolean(u.banned),
         allowedModels: u.allowedModels ?? {},
         disabledAgents: Array.isArray(u.disabledAgents)
@@ -265,6 +284,8 @@ export class LocalMembersManager {
       });
     }
 
+    this.subjects.clear();
+    for (const [id, subject] of subjects) this.subjects.set(id, subject);
     this.cachedMembers = members;
     return this.getCachedMembers();
   }
@@ -274,19 +295,21 @@ export class LocalMembersManager {
   ): Promise<SharedMemberInfo[]> {
     const username = validateSharedMemberUsername(input.username);
     if (hasModelRestrictions(input.allowedModels)) await this.requireModelSupport();
-    const secret = generateShareSecret();
+    else await this.readUsers();
+    if (this.memberSecrets && !this.credentials) throw new Error("Member credential storage unavailable.");
+    // Legacy direct-only servers require a client-generated password.
+    const legacySecret = this.memberSecrets ? undefined : generateShareSecret();
     const disabledAgents = Array.isArray(input.disabledAgents)
       ? [...new Set(input.disabledAgents)]
       : [];
 
-    const created = await this.requestAdminJson<{ user?: AdminUserDto }>(
+    const created = await this.requestAdminJson<{ user?: AdminUserDto; secret?: string }>(
       "/api/admin/users",
       {
         method: "POST",
         body: {
           username,
-          password: secret,
-          role: "user",
+          ...(legacySecret ? { password: legacySecret, role: "user" } : { generateSecret: true }),
           disabledAgents,
           allowedModels: input.allowedModels,
         },
@@ -308,9 +331,13 @@ export class LocalMembersManager {
       throw new Error(OUTDATED_MODEL_WHITELIST_BINARY_ERROR);
     }
 
-    if (userId && this.credentials) {
-      const credKey = getSharedMemberSecretCredentialKey(userId);
-      await this.credentials.set(credKey, secret);
+    const secret = created.secret ?? legacySecret;
+    if (!userId || !secret) throw new Error("Member secret was not issued.");
+    try {
+      await this.credentials?.set(getSharedMemberSecretCredentialKey(userId), secret);
+    } catch {
+      await this.requestAdminJson(`/api/admin/users/${encodeURIComponent(userId)}`, { method: "DELETE" });
+      throw new Error("Could not store the member secret. Member creation was cancelled.");
     }
 
     return await this.listMembers();
@@ -365,19 +392,22 @@ export class LocalMembersManager {
     }
 
     if (input.rotateSecret) {
-      const newSecret = generateShareSecret();
-      await this.requestAdminJson(
+      if (!this.credentials) throw new Error("Member credential storage unavailable.");
+      const member = (await this.readUsers()).find(u => u.id === userId);
+      if (!member?.username || member.role !== "user") throw new Error("Not a password member.");
+      const legacySecret = this.memberSecrets ? undefined : generateShareSecret();
+      const result = await this.requestAdminJson<{ secret?: string }>(
         `/api/admin/users/${encodeURIComponent(userId)}/password`,
-        {
-          method: "POST",
-          body: {
-            password: newSecret,
-          },
-        },
+        { method: "POST", body: legacySecret ? { password: legacySecret } : { generateSecret: true } },
       );
-      if (this.credentials) {
-        const credKey = getSharedMemberSecretCredentialKey(userId);
-        await this.credentials.set(credKey, newSecret);
+      const secret = result.secret ?? legacySecret;
+      const credKey = getSharedMemberSecretCredentialKey(userId);
+      try {
+        if (!secret) throw new Error();
+        await this.credentials.set(credKey, secret);
+      } catch {
+        await unsetCredentialSecret(this.credentials, credKey);
+        throw new Error("Password changed but could not be stored. Reset it again.");
       }
     }
 

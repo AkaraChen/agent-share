@@ -30,7 +30,7 @@ describe("BinaryManager", () => {
   it("downloads from mock GitHub Release, verifies SHA256SUMS, caches, and shares concurrent downloads", async () => {
     const dshHome = createTempDir("dsh-bin-ok-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
-    const payload = Buffer.from("#!/bin/sh\necho 0.1.0\n", "utf8");
+    const payload = Buffer.from("#!/bin/sh\necho 0.3.0\n", "utf8");
     const expectedSha = createHash("sha256").update(payload).digest("hex");
     const sumsBody = `${expectedSha}  ${assetName}\n`;
 
@@ -62,7 +62,7 @@ describe("BinaryManager", () => {
       const statuses: BinaryStatus[] = [];
       const manager = new BinaryManager({
         dshHome,
-        version: "v0.1.0",
+        version: "v0.3.0",
         releaseBaseUrl: `http://127.0.0.1:${server.port}`,
         env: {},
         onStatusChange: (s) => statuses.push(s),
@@ -75,7 +75,7 @@ describe("BinaryManager", () => {
         manager.ensureBinary(),
       ]);
 
-      const expectedCachePath = getCachedBinaryPath(dshHome, "v0.1.0", process.platform);
+      const expectedCachePath = getCachedBinaryPath(dshHome, "v0.3.0", process.platform);
       expect(p1).toBe(expectedCachePath);
       expect(p2).toBe(expectedCachePath);
       expect(p3).toBe(expectedCachePath);
@@ -166,7 +166,7 @@ describe("BinaryManager", () => {
     try {
       const manager = new BinaryManager({
         dshHome,
-        version: "v0.1.0",
+        version: "v0.3.0",
         releaseBaseUrl: `http://127.0.0.1:${server.port}`,
         env: {},
       });
@@ -174,7 +174,7 @@ describe("BinaryManager", () => {
       await expect(manager.ensureBinary()).rejects.toThrow(/SHA-256 checksum mismatch/);
       expect(manager.getStatus().state).toBe("error");
 
-      const cachePath = getCachedBinaryPath(dshHome, "v0.1.0", process.platform);
+      const cachePath = getCachedBinaryPath(dshHome, "v0.3.0", process.platform);
       expect(fs.existsSync(cachePath)).toBe(false);
 
       const cacheDir = path.dirname(cachePath);
@@ -187,12 +187,38 @@ describe("BinaryManager", () => {
     }
   });
 
+  it.each(["custom", "env"])("restores only a compatible %s binary without fallback", async (source) => {
+    const dshHome = createTempDir("dsh-bin-restore-");
+    const file = path.join(dshHome, "runtime");
+    const fallback = path.join(dshHome, "fallback");
+    fs.writeFileSync(fallback, "#!/bin/sh\necho 0.3.0\n", { mode: 0o755 });
+    const manager = new BinaryManager({
+      dshHome,
+      binaryPath: source === "custom" ? file : undefined,
+      env: { AGENT_REMOTE_BIN: source === "custom" ? fallback : file },
+      version: "0.2.1",
+    });
+    for (const version of ["0.2.2", "0.2.3-rc.1", "0.2.3", "unknown", ""]) {
+      fs.writeFileSync(file, `#!/bin/sh\necho "${version}"\n`, { mode: 0o755 });
+      expect(manager.resolveExistingBinaryPath()).toBeNull();
+      expect(await manager.restoreExistingBinary()).toBeNull();
+      expect(manager.getStatus()).toMatchObject({
+        state: "error", binaryPath: null, source, version: version || "unknown",
+      });
+      expect(manager.getStatus().error).toContain("Upgrade to 0.3.0-dev.0");
+    }
+    fs.writeFileSync(file, "#!/bin/sh\necho v0.3.0-dev.0\n", { mode: 0o755 });
+    expect(await manager.restoreExistingBinary()).toBe(file);
+    expect(manager.resolveExistingBinaryPath()).toBe(file);
+    expect(manager.getStatus()).toMatchObject({ state: "ready", version: "0.3.0-dev.0", source, error: null });
+  });
+
   it("resolves custom binaryPath before AGENT_REMOTE_BIN and cache", async () => {
     const dshHome = createTempDir("dsh-bin-prio-");
     const customBin = path.join(dshHome, "custom-agent-remote");
     const envBin = path.join(dshHome, "env-agent-remote");
-    fs.writeFileSync(customBin, "custom", { mode: 0o755 });
-    fs.writeFileSync(envBin, "env", { mode: 0o755 });
+    fs.writeFileSync(customBin, "#!/bin/sh\necho v0.3.0-dev.0\n", { mode: 0o755 });
+    fs.writeFileSync(envBin, "#!/bin/sh\necho 0.3.1\n", { mode: 0o755 });
 
     const m1 = new BinaryManager({
       dshHome,
@@ -214,7 +240,7 @@ describe("BinaryManager", () => {
     const dshHome = createTempDir("dsh-bin-zst-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
     const zstAssetName = `${assetName}.zst`;
-    const rawPayload = Buffer.from(`#!/bin/sh\necho 0.2.2\n# zstd-ok-${"x".repeat(4096)}\n`, "utf8");
+    const rawPayload = Buffer.from(`#!/bin/sh\necho 0.3.0-dev.0\n# zstd-ok-${"x".repeat(4096)}\n`, "utf8");
     const zstPayload = Buffer.from(Bun.zstdCompressSync(rawPayload));
     const rawSha = createHash("sha256").update(rawPayload).digest("hex");
     const zstSha = createHash("sha256").update(zstPayload).digest("hex");
@@ -249,13 +275,13 @@ describe("BinaryManager", () => {
     try {
       const manager = new BinaryManager({
         dshHome,
-        version: "0.2.2",
+        version: "0.3.0-dev.0",
         releaseBaseUrl: `http://127.0.0.1:${server.port}`,
         env: {},
       });
 
       const resolved = await manager.ensureBinary();
-      const expectedCachePath = getCachedBinaryPath(dshHome, "0.2.2", process.platform);
+      const expectedCachePath = getCachedBinaryPath(dshHome, "0.3.0-dev.0", process.platform);
       expect(resolved).toBe(expectedCachePath);
       expect(fs.readFileSync(expectedCachePath)).toEqual(rawPayload);
 
@@ -279,7 +305,7 @@ describe("BinaryManager", () => {
     const dshHome = createTempDir("dsh-bin-zst-fallback-");
     const assetName = mapPlatformAssetName(process.platform, process.arch);
     const zstAssetName = `${assetName}.zst`;
-    const rawPayload = Buffer.from("#!/bin/sh\necho 0.2.2\n", "utf8");
+    const rawPayload = Buffer.from("#!/bin/sh\necho 0.3.0-dev.0\n", "utf8");
     const rawSha = createHash("sha256").update(rawPayload).digest("hex");
     const dummyZstSha = "a".repeat(64);
     const sumsBody = `${rawSha}  ${assetName}\n${dummyZstSha}  ${zstAssetName}\n`;
@@ -311,7 +337,7 @@ describe("BinaryManager", () => {
     try {
       const manager = new BinaryManager({
         dshHome,
-        version: "0.2.2",
+        version: "0.3.0-dev.0",
         releaseBaseUrl: `http://127.0.0.1:${server.port}`,
         env: {},
       });
@@ -361,7 +387,7 @@ describe("BinaryManager", () => {
     try {
       const manager = new BinaryManager({
         dshHome,
-        version: "0.2.2",
+        version: "0.3.0-dev.0",
         releaseBaseUrl: `http://127.0.0.1:${server.port}`,
         env: {},
       });
@@ -369,7 +395,7 @@ describe("BinaryManager", () => {
       await expect(manager.ensureBinary()).rejects.toThrow();
       expect(manager.getStatus().state).toBe("error");
 
-      const cachePath = getCachedBinaryPath(dshHome, "0.2.2", process.platform);
+      const cachePath = getCachedBinaryPath(dshHome, "0.3.0-dev.0", process.platform);
       expect(fs.existsSync(cachePath)).toBe(false);
       const cacheDir = path.dirname(cachePath);
       if (fs.existsSync(cacheDir)) {
