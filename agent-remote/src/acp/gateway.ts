@@ -97,11 +97,7 @@ import {
   type ModelCatalogDiscoveryStatus,
 } from "./model-catalog.ts";
 import { forkHistory, withForkHistory } from "./fork-history.ts";
-import {
-  resolveSessionManager,
-  type AcpSessionManager,
-  type SessionLease,
-} from "./session-manager.ts";
+import type { AcpSessionManager, SessionLease } from "./session-manager.ts";
 import {
   appendAcpSessionEvent,
   copyAcpSessionEvents,
@@ -134,8 +130,8 @@ export type AcpChannelTransport =
 export interface AcpGatewayOptions {
   channel: AcpChannelTransport;
   db: AppDatabase;
-  /** Optional server-wide session manager for cross-connection ownership control. */
-  sessionManager?: AcpSessionManager;
+  /** All channels of the same server must share the same session manager. */
+  sessionManager: AcpSessionManager;
   user: AuthenticatedSshUser;
   execCommand: ParsedAcpExecCommand;
   dataDir: string;
@@ -407,8 +403,6 @@ function deriveSessionTitle(promptText: string): string {
  */
 export async function validateAcpExecAdmission(options: {
   db: AppDatabase;
-  /** Optional server-wide session manager for cross-connection ownership control. */
-  sessionManager?: AcpSessionManager;
   user: AuthenticatedSshUser;
   execCommand: ParsedAcpExecCommand;
   runtimes?: readonly Runtime[];
@@ -493,8 +487,8 @@ export async function serveAcpOverChannel(
   });
 
   const managedSessions = new Map<string, ActiveManagedSession>();
-  const connectionLeases = new Set<SessionLease>();
-  const sessionManager = resolveSessionManager(options.sessionManager, options.db);
+  const connectionLeases = new Map<string, SessionLease>();
+  const { sessionManager } = options;
   let connectionClosed = false;
   let isDshClient = false;
   let clientSupportsTerminal = false;
@@ -630,24 +624,20 @@ export async function serveAcpOverChannel(
     return issueSessionProxyToken(input);
   };
 
-  const claimConnectionLease = async (
+  const openSession = async <T>(
     sessionId: string,
-    busyMessage: string,
-  ) => {
-    if (connectionClosed) {
-      throw RequestError.invalidParams("Connection closed.");
-    }
-    const lease = await sessionManager.claim(sessionId, { busyMessage });
-    connectionLeases.add(lease);
-    if (connectionClosed) {
-      connectionLeases.delete(lease);
-      await lease.evict();
-      throw RequestError.invalidParams("Connection closed.");
-    }
-    return lease;
+    prepare: (lease: SessionLease) => Promise<T>,
+  ): Promise<T> => {
+    if (connectionClosed) throw RequestError.invalidParams("Connection closed.");
+    return sessionManager.claim(
+      sessionId,
+      `Session "${sessionId}" is currently busy on another connection.`,
+      prepare,
+      connectionLeases,
+    );
   };
 
-  const disposeManagedSessionBody = async (managed: ActiveManagedSession): Promise<void> => {
+  const stopManagedSession = async (managed: ActiveManagedSession): Promise<void> => {
     if (managed.disposed) return;
     managed.disposed = true;
     managedSessions.delete(managed.sessionId);
@@ -669,11 +659,9 @@ export async function serveAcpOverChannel(
         // Best-effort OAR disposal
       }
     }
+  };
 
-    // Wait for any in-flight turn/config/replay ops to observe eviction and
-    // clean up late-created resources before tearing down dirs or releasing the slot.
-    await managed.lease.drainInFlight();
-
+  const disposeSessionResources = async (managed: ActiveManagedSession): Promise<void> => {
     if (managed.clientMcpBridge) {
       await managed.clientMcpBridge.close().catch(() => {});
       managed.clientMcpBridge = undefined;
@@ -706,24 +694,18 @@ export async function serveAcpOverChannel(
     }
   };
 
-  const disposeManagedSession = async (managed: ActiveManagedSession): Promise<void> => {
-    connectionLeases.delete(managed.lease);
-    await managed.lease.evict();
-  };
-
   let disposeAllPromise: Promise<void> | null = null;
   const disposeAll = async (): Promise<void> => {
     if (disposeAllPromise) return disposeAllPromise;
     connectionClosed = true;
     disposeAllPromise = (async () => {
-      const leases = Array.from(connectionLeases);
-      connectionLeases.clear();
-      await Promise.all(leases.map((lease) => lease.evict()));
+      await Promise.allSettled(Array.from(connectionLeases.values(), (lease) => lease.evict()));
       options.onCleanupComplete?.();
     })();
     return disposeAllPromise;
   };
 
+  let warnedAboutHistory = false;
   const persistAndSendUpdate = (
     managed: ActiveManagedSession,
     client: AgentContext,
@@ -736,7 +718,11 @@ export async function serveAcpOverChannel(
         update,
       });
     } catch {
-      // Avoid crashing stream on transient DB write error
+      // Keep streaming, but do not silently lose history or log message content.
+      if (!warnedAboutHistory) {
+        warnedAboutHistory = true;
+        console.warn("[agent-remote] Failed to save an ACP event. Session history may be incomplete.");
+      }
     }
     managed.pendingUpdates = managed.pendingUpdates
       .then(() =>
@@ -1527,7 +1513,7 @@ export async function serveAcpOverChannel(
 
   const prepareManagedSession = async (params: {
     sessionId: string;
-    lease: Awaited<ReturnType<typeof claimConnectionLease>>;
+    lease: SessionLease;
     sessionCwd: string;
     selectedTools: "client" | "sandbox";
     client: AgentContext;
@@ -1684,12 +1670,8 @@ export async function serveAcpOverChannel(
       }
 
       params.lease.setHooks({
-        onAbort: () => {
-          managedSessions.delete(managed.sessionId);
-          managed.activeTurnAbort?.abort();
-          managed.clientMcpBridge?.abortInFlight();
-        },
-        onDispose: () => disposeManagedSessionBody(managed),
+        stop: () => stopManagedSession(managed),
+        dispose: () => disposeSessionResources(managed),
       });
       managedSessions.set(params.sessionId, managed);
       return managed;
@@ -1767,6 +1749,7 @@ export async function serveAcpOverChannel(
         sessionCwd,
         initialTools,
       );
+      if (connectionClosed) throw RequestError.invalidParams("Connection closed.");
       const builtConfig = buildSessionConfigOptions({
         usableModels: memberModels(catalog, catalogStatus),
         toolsConfig: buildToolsConfig(initialTools),
@@ -1783,37 +1766,33 @@ export async function serveAcpOverChannel(
         toolsLocation: initialTools,
       });
 
-      const lease = await claimConnectionLease(
-        sessionId,
-        `Session "${sessionId}" is currently busy on another connection.`,
-      );
-      try {
-        const managed = await prepareManagedSession({
-          sessionId,
-          lease,
-          sessionCwd,
-          selectedTools: initialTools,
-          client,
-          catalog,
-          catalogStatus,
-          selectedModel: builtConfig.selectedModel,
-          selectedEffort: builtConfig.selectedEffort,
-          hasCompletedTurn: false,
-        });
-        syncDshServers(managed, params.mcpServers);
-        notifyAvailableCommands(managed, client);
-        lease.markReady();
+      return openSession(sessionId, async (lease) => {
+        try {
+          const managed = await prepareManagedSession({
+            sessionId,
+            lease,
+            sessionCwd,
+            selectedTools: initialTools,
+            client,
+            catalog,
+            catalogStatus,
+            selectedModel: builtConfig.selectedModel,
+            selectedEffort: builtConfig.selectedEffort,
+            hasCompletedTurn: false,
+          });
+          lease.assertCurrent();
+          syncDshServers(managed, params.mcpServers);
+          notifyAvailableCommands(managed, client);
 
-        return {
-          sessionId,
-          ...(builtConfig.configOptions ? { configOptions: builtConfig.configOptions } : {}),
-        };
-      } catch (err) {
-        connectionLeases.delete(lease);
-        await lease.evict();
-        updateAcpSession(options.db, sessionId, { status: "error" });
-        throw err;
-      }
+          return {
+            sessionId,
+            ...(builtConfig.configOptions ? { configOptions: builtConfig.configOptions } : {}),
+          };
+        } catch (error) {
+          if (lease.isCurrent()) updateAcpSession(options.db, sessionId, { status: "error" });
+          throw error;
+        }
+      });
     })
     .onRequest("session/fork", async ({ params, client }) => {
       // DSH can also request a historical Codex message via metadata.
@@ -1829,8 +1808,9 @@ export async function serveAcpOverChannel(
       if (!source) throw RequestError.resourceNotFound(params.sessionId);
       requireDshWorkspace(source.toolsLocation);
 
-      return await sessionManager.withForkRead(
+      return await sessionManager.withIdleSession(
         source.id,
+        "fork",
         "Fork requires an idle session with saved native context.",
         async () => {
           const freshSource = getUserAcpSession(options.db, {
@@ -1865,13 +1845,8 @@ export async function serveAcpOverChannel(
             toolsConfig: buildToolsConfig(selectedTools),
           });
           const sessionId = crypto.randomUUID();
-          const lease = await claimConnectionLease(
-            sessionId,
-            `Session "${sessionId}" is currently busy on another connection.`,
-          );
-          let managed: ActiveManagedSession | undefined;
-          try {
-            managed = await prepareManagedSession({
+          return openSession(sessionId, async (lease) => {
+            const managed = await prepareManagedSession({
               sessionId,
               lease,
               sessionCwd,
@@ -1883,6 +1858,7 @@ export async function serveAcpOverChannel(
               selectedEffort: config.selectedEffort,
               hasCompletedTurn: true,
             });
+            lease.assertCurrent();
             syncDshServers(managed, params.mcpServers);
             let child: OarSession | undefined;
             if (nativeFork && nativeId) {
@@ -1956,21 +1932,12 @@ export async function serveAcpOverChannel(
               copyAcpSessionEvents(tx, freshSource.id, sessionId, { excludeUsageUpdates: !child });
             });
             notifyAvailableCommands(managed, client);
-            lease.markReady();
             return {
               sessionId,
               configOptions: config.configOptions,
               _meta: { "agent-share/forkMode": child ? "native" : "text" },
             };
-          } catch (error) {
-            if (managed) {
-              await disposeManagedSession(managed);
-            } else {
-              connectionLeases.delete(lease);
-              await lease.evict();
-            }
-            throw error;
-          }
+          });
         },
       );
     })
@@ -2211,6 +2178,7 @@ export async function serveAcpOverChannel(
       if (managed.activeTurnAbort) throw RequestError.invalidParams("Session already has an active turn.");
 
       return await managed.lease.runBusy(async () => {
+        if (signal.aborted) return { stopReason: "cancelled" as const };
         refreshMemberConfig(managed, client);
         const { text: promptText, images: rawPromptImages } = extractPromptBlocks(
           params.prompt,
@@ -2243,6 +2211,9 @@ export async function serveAcpOverChannel(
           managed.latestTurnTokens = null;
           const liveOarSession = await ensureLiveOarSession(managed, client);
           managed.lease.assertCurrent("Session closed.");
+          // promptAndWait submits input before observing abort. A cancel during
+          // startup must not write history, materialize images, or send the turn.
+          if (turnAbort.signal.aborted) return { stopReason: "cancelled" as const };
           // A slow runtime open may overlap an admin revocation.
           refreshMemberConfig(managed, client);
           if (managed.oarDirty) throw RequestError.invalidParams("Model access changed. Retry the prompt.");
@@ -2441,10 +2412,8 @@ export async function serveAcpOverChannel(
       if (!row) {
         throw RequestError.resourceNotFound(params.sessionId);
       }
-      const managed = managedSessions.get(row.id);
-      if (managed) {
-        await disposeManagedSession(managed);
-      }
+      // Includes an in-progress restore even before the runtime is attached.
+      await connectionLeases.get(row.id)?.evict();
       return {};
     })
     .onRequest("session/delete", async ({ params }) => {
@@ -2456,8 +2425,9 @@ export async function serveAcpOverChannel(
       if (!row) {
         throw RequestError.resourceNotFound(params.sessionId);
       }
-      await sessionManager.withExclusiveDelete(
+      await sessionManager.withIdleSession(
         row.id,
+        "delete",
         `Session "${row.id}" is currently busy.`,
         async () => {
           deleteUserAcpSession(options.db, {
@@ -2546,11 +2516,6 @@ export async function serveAcpOverChannel(
   }> {
     const existing = managedSessions.get(row.id);
     if (existing && !existing.disposed && existing.lease.isCurrent()) {
-      if (existing.lease.isBusy()) {
-        throw RequestError.invalidParams(
-          `Session "${row.id}" is currently busy.`,
-        );
-      }
       return await existing.lease.runBusy(async () => {
         if (opts.replayHistory) {
           await replaySessionHistory(row.id, client, () => existing.lease.isCurrent() && !connectionClosed);
@@ -2563,12 +2528,7 @@ export async function serveAcpOverChannel(
       }, `Session "${row.id}" is currently busy.`);
     }
 
-    const lease = await claimConnectionLease(
-      row.id,
-      `Session "${row.id}" is currently busy on another connection.`,
-    );
-    let managed: ActiveManagedSession | undefined;
-    try {
+    return openSession(row.id, async (lease) => {
       const freshRow = getUserAcpSession(options.db, {
         sessionId: row.id,
         userId: options.user.id,
@@ -2605,7 +2565,7 @@ export async function serveAcpOverChannel(
         preferredEffort: freshRow.effort,
         toolsConfig: buildToolsConfig(restoredTools),
       });
-      managed = await prepareManagedSession({
+      const managed = await prepareManagedSession({
         sessionId: freshRow.id,
         lease,
         sessionCwd,
@@ -2618,6 +2578,7 @@ export async function serveAcpOverChannel(
         selectedEffort: builtConfig.selectedEffort,
         hasCompletedTurn,
       });
+      lease.assertCurrent();
       if (builtConfig.selectedModel && freshRow.model !== builtConfig.selectedModel) {
         updateAcpSession(options.db, freshRow.id, {
           model: builtConfig.selectedModel,
@@ -2626,17 +2587,8 @@ export async function serveAcpOverChannel(
       }
       syncDshServers(managed, params.mcpServers);
       notifyAvailableCommands(managed, client);
-      lease.markReady();
       return { managed, configOptions: builtConfig.configOptions };
-    } catch (err) {
-      if (managed) {
-        await disposeManagedSession(managed);
-      } else {
-        connectionLeases.delete(lease);
-        await lease.evict();
-      }
-      throw err;
-    }
+    });
   }
 
   const isSplitTransport =

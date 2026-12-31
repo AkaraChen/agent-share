@@ -23,10 +23,9 @@ import {
   type AuthenticatedSshUser,
 } from "../src/acp/index.ts";
 import {
-  openDatabase,
   user as userTable,
-  type DatabaseContext,
 } from "../src/db/index.ts";
+import { createAcpTestContext, type AcpTestContext } from "./acp-test-context.ts";
 
 const ONE_PIXEL_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -46,8 +45,8 @@ afterEach(() => {
   }
 });
 
-function createTestDbAndUser(): { dbCtx: DatabaseContext; user: AuthenticatedSshUser } {
-  const dbCtx = openDatabase(":memory:");
+function createTestDbAndUser(): { dbCtx: AcpTestContext; user: AuthenticatedSshUser } {
+  const dbCtx = createAcpTestContext();
   const now = new Date();
   const testUser: AuthenticatedSshUser = {
     id: "user-image-prompt-test",
@@ -265,7 +264,7 @@ function createImageMockRuntime(params: {
 
 async function connectAcpClient(
   runtime: Runtime,
-  dbCtx: DatabaseContext,
+  dbCtx: AcpTestContext,
   user: AuthenticatedSshUser,
   dataDir: string,
   placement: "outside" | "inside" = "outside",
@@ -275,6 +274,7 @@ async function connectAcpClient(
   const gateway = await serveAcpOverChannel({
     channel: { readable: c2s as Readable, writable: s2c as Writable },
     db: dbCtx.db,
+    sessionManager: dbCtx.sessionManager,
     user,
     execCommand: {
       agentId: runtime.id,

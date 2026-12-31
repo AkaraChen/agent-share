@@ -124,19 +124,10 @@ export function appendAcpSessionEvent(
 ): number {
   const eventJson = JSON.stringify(input.update);
   const createdAt = new Date();
-  if (input.seq !== undefined) {
-    db.insert(acpSessionEvents)
-      .values({
-        sessionId: input.sessionId,
-        seq: input.seq,
-        eventJson,
-        createdAt,
-      })
-      .run();
-    return input.seq;
-  }
+  // Reserve the writer before reading MAX(seq), including on a second SQLite
+  // handle. A deferred read transaction can lose the race to upgrade its lock.
   return db.transaction((tx) => {
-    const seq = getNextSessionEventSeq(tx, input.sessionId);
+    const seq = input.seq ?? getNextSessionEventSeq(tx, input.sessionId);
     tx.insert(acpSessionEvents)
       .values({
         sessionId: input.sessionId,
@@ -146,7 +137,7 @@ export function appendAcpSessionEvent(
       })
       .run();
     return seq;
-  });
+  }, { behavior: "immediate" });
 }
 
 export function listUserAcpSessions(

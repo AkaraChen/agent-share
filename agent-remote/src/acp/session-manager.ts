@@ -1,257 +1,144 @@
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import type { AppDatabase } from "../db/index.ts";
-
-export interface SessionLease {
-  readonly sessionId: string;
-  /** True while this lease still owns the session slot and has not been evicted. */
-  isCurrent(): boolean;
-  /** Throws invalidParams if this lease has been evicted or closed. */
-  assertCurrent(message?: string): void;
-  /** True while setup is pending, an operation is in flight, or a fork is reading the session. */
-  isBusy(): boolean;
-  /** Marks initial session setup complete so idle cross-connection handoff is allowed. */
-  markReady(): void;
-  /**
-   * Runs an async session operation while marking the lease busy and registering
-   * it for teardown draining. Rejects immediately if the lease is stale or a fork
-   * is currently reading this session.
-   */
-  runBusy<T>(fn: () => Promise<T>, busyMessage?: string): Promise<T>;
-  /**
-   * Awaits all currently tracked `runBusy` operations to settle. Called during
-   * teardown after aborting active runtimes so late callbacks cannot mutate DB
-   * or leak resources after the slot is released.
-   */
-  drainInFlight(): Promise<void>;
-  /** Idempotently evicts this lease, runs its teardown once, and releases the slot. */
-  evict(): Promise<void>;
-}
-
-export interface ClaimSessionOptions {
-  busyMessage: string;
-  onAbort?: () => void;
-  onDispose?: (lease: SessionLease) => Promise<void>;
-}
-
-interface InternalLease extends SessionLease {
-  setHooks(hooks: {
-    onAbort?: () => void;
-    onDispose?: (lease: SessionLease) => Promise<void>;
-  }): void;
-}
 
 interface SessionSlot {
-  active: InternalLease | null;
-  activeForks: number;
-  disposing: Promise<void> | null;
+  owner?: SessionLease;
+  exclusive?: "fork" | "delete";
 }
 
-/**
- * Server-wide coordinator for ACP session ownership across connections.
- *
- * Enforces single-owner execution per `sessionId`, idle handoff with complete
- * teardown serialization, fork read guards, and in-flight operation draining.
- */
+interface SessionHooks {
+  /** Stop the runtime first so a blocked turn can settle. */
+  stop(): Promise<void>;
+  /** Release paths and bridges only after the operation has settled. */
+  dispose(): Promise<void>;
+}
+
+export class SessionLease {
+  private operation?: Promise<void>;
+  private closing?: Promise<void>;
+  private hooks?: SessionHooks;
+
+  constructor(
+    readonly sessionId: string,
+    private readonly slot: SessionSlot,
+    private readonly release: () => void,
+  ) {}
+
+  setHooks(hooks: SessionHooks): void {
+    this.assertCurrent();
+    this.hooks = hooks;
+  }
+
+  isCurrent(): boolean {
+    return !this.closing && this.slot.owner === this;
+  }
+
+  assertCurrent(message = "Session closed."): void {
+    if (!this.isCurrent()) throw RequestError.invalidParams(message);
+  }
+
+  isBusy(): boolean {
+    // A closing owner may be replaced, but its successor must await evict().
+    return !this.closing && !!this.operation;
+  }
+
+  async runBusy<T>(fn: () => Promise<T>, busyMessage?: string): Promise<T> {
+    this.assertCurrent();
+    if (this.slot.exclusive || this.operation) {
+      throw RequestError.invalidParams(busyMessage ?? `Session "${this.sessionId}" is currently busy.`);
+    }
+    // Reserve before invoking user code, including its synchronous prefix.
+    const done = Promise.withResolvers<void>();
+    this.operation = done.promise;
+    try {
+      return await fn();
+    } finally {
+      this.operation = undefined;
+      done.resolve();
+    }
+  }
+
+  evict(): Promise<void> {
+    // Invalidate synchronously. A later owner can chain onto this same teardown
+    // even if the current owner is itself still waiting for its predecessor.
+    return this.closing ??= Promise.resolve().then(async () => {
+      try {
+        await this.hooks?.stop();
+      } finally {
+        await this.operation;
+        await this.hooks?.dispose();
+      }
+    }).finally(this.release);
+  }
+}
+
+/** One owner per session, shared by every ACP channel on this server. */
 export class AcpSessionManager {
   private readonly slots = new Map<string, SessionSlot>();
 
-  private getOrCreateSlot(sessionId: string): SessionSlot {
-    let slot = this.slots.get(sessionId);
-    if (!slot) {
-      slot = { active: null, activeForks: 0, disposing: null };
-      this.slots.set(sessionId, slot);
+  private slotFor(sessionId: string, busyMessage: string): SessionSlot {
+    const slot = this.slots.get(sessionId) ?? {};
+    if (slot.exclusive || slot.owner?.isBusy()) {
+      throw RequestError.invalidParams(busyMessage);
     }
+    this.slots.set(sessionId, slot);
     return slot;
   }
 
-  private pruneSlot(sessionId: string, slot: SessionSlot): void {
-    if (
-      slot.active === null &&
-      slot.activeForks === 0 &&
-      slot.disposing === null &&
-      this.slots.get(sessionId) === slot
-    ) {
-      this.slots.delete(sessionId);
-    }
+  private prune(sessionId: string, slot: SessionSlot): void {
+    if (!slot.owner && !slot.exclusive) this.slots.delete(sessionId);
   }
 
-  isBusy(sessionId: string): boolean {
-    const slot = this.slots.get(sessionId);
-    if (!slot) return false;
-    return slot.activeForks > 0 || (slot.active?.isBusy() ?? false);
-  }
-
-  hasActiveFork(sessionId: string): boolean {
-    return (this.slots.get(sessionId)?.activeForks ?? 0) > 0;
-  }
-
-  async claim(
+  /** Claim and prepare as one exclusive operation. On failure, drain outside
+   * runBusy so teardown never waits on the operation that requested it. */
+  async claim<T>(
     sessionId: string,
-    options: ClaimSessionOptions,
-  ): Promise<InternalLease> {
-    const slot = this.getOrCreateSlot(sessionId);
-    if (slot.activeForks > 0 || slot.active?.isBusy()) {
-      throw RequestError.invalidParams(options.busyMessage);
-    }
-
-    const previous = slot.active;
-    const priorDisposal = slot.disposing;
-
-    let pending = true;
-    let evicted = false;
-    let busyCount = 0;
-    let disposePromise: Promise<void> | null = null;
-    const inFlight = new Set<Promise<void>>();
-    let onAbort = options.onAbort;
-    let onDispose = options.onDispose;
-
-    const lease: InternalLease = {
-      sessionId,
-      setHooks: (hooks) => {
-        if (hooks.onAbort) onAbort = hooks.onAbort;
-        if (hooks.onDispose) onDispose = hooks.onDispose;
-      },
-      isCurrent: () => !evicted && slot.active === lease,
-      assertCurrent: (message = "Session closed.") => {
-        if (evicted || slot.active !== lease) {
-          throw RequestError.invalidParams(message);
-        }
-      },
-      isBusy: () => {
-        if (evicted) return false;
-        return pending || busyCount > 0;
-      },
-      markReady: () => {
-        pending = false;
-      },
-      runBusy: async <T>(fn: () => Promise<T>, busyMessage?: string): Promise<T> => {
+    busyMessage: string,
+    prepare: (lease: SessionLease) => Promise<T>,
+    channel: Map<string, SessionLease>,
+  ): Promise<T> {
+    const slot = this.slotFor(sessionId, busyMessage);
+    const previous = slot.owner;
+    const lease = new SessionLease(sessionId, slot, () => {
+      if (channel.get(sessionId) === lease) channel.delete(sessionId);
+      if (slot.owner === lease) slot.owner = undefined;
+      this.prune(sessionId, slot);
+    });
+    // Both indexes must see the pending owner before the first await. This
+    // includes close/disconnect while an idle predecessor is shutting down.
+    slot.owner = lease;
+    channel.set(sessionId, lease);
+    try {
+      return await lease.runBusy(async () => {
+        if (previous) await previous.evict();
         lease.assertCurrent();
-        if (slot.activeForks > 0) {
-          throw RequestError.invalidParams(
-            busyMessage ?? `Session "${sessionId}" is currently busy.`,
-          );
-        }
-        busyCount += 1;
-        const op = fn();
-        const settled = op.then(
-          () => undefined,
-          () => undefined,
-        );
-        inFlight.add(settled);
-        try {
-          return await op;
-        } finally {
-          inFlight.delete(settled);
-          busyCount -= 1;
-        }
-      },
-      drainInFlight: async () => {
-        while (inFlight.size > 0) {
-          await Promise.allSettled(Array.from(inFlight));
-        }
-      },
-      evict: () => {
-        if (disposePromise) return disposePromise;
-        evicted = true;
-        pending = false;
-        onAbort?.();
-
-        let run!: Promise<void>;
-        run = (async () => {
-          try {
-            if (onDispose) {
-              await onDispose(lease);
-            } else {
-              await lease.drainInFlight();
-            }
-          } finally {
-            if (slot.active === lease) {
-              slot.active = null;
-            }
-            if (slot.disposing === run) {
-              slot.disposing = null;
-            }
-            this.pruneSlot(sessionId, slot);
-          }
-        })();
-
-        disposePromise = run;
-        slot.disposing = run;
-        return run;
-      },
-    };
-
-    // Synchronously install the pending lease before awaiting prior teardown so
-    // concurrent callers immediately observe the session as busy.
-    slot.active = lease;
-
-    try {
-      if (previous) {
-        await previous.evict();
-      } else if (priorDisposal) {
-        await priorDisposal;
-      }
-    } catch (err) {
+        const result = await prepare(lease);
+        lease.assertCurrent();
+        return result;
+      });
+    } catch (error) {
       await lease.evict();
-      throw err;
+      throw error;
     }
-
-    return lease;
   }
 
-  async withForkRead<T>(
+  /** Fork reads a stable parent, delete first detaches the idle owner. Both
+   * reserve the slot even when no channel is currently attached. */
+  async withIdleSession<T>(
     sessionId: string,
+    operation: "fork" | "delete",
     busyMessage: string,
     fn: () => Promise<T>,
   ): Promise<T> {
-    const slot = this.getOrCreateSlot(sessionId);
-    if (slot.active?.isBusy()) {
-      throw RequestError.invalidParams(busyMessage);
-    }
-    slot.activeForks += 1;
+    const slot = this.slotFor(sessionId, busyMessage);
+    slot.exclusive = operation;
     try {
-      if (slot.disposing) {
-        await slot.disposing;
-      }
-      if (slot.active?.isBusy()) {
-        throw RequestError.invalidParams(busyMessage);
+      if (slot.owner && (operation === "delete" || !slot.owner.isCurrent())) {
+        await slot.owner.evict();
       }
       return await fn();
     } finally {
-      slot.activeForks -= 1;
-      this.pruneSlot(sessionId, slot);
+      slot.exclusive = undefined;
+      this.prune(sessionId, slot);
     }
   }
-
-  async withExclusiveDelete<T>(
-    sessionId: string,
-    busyMessage: string,
-    fn: () => Promise<T>,
-  ): Promise<T> {
-    const lease = await this.claim(sessionId, { busyMessage });
-    try {
-      return await fn();
-    } finally {
-      await lease.evict();
-    }
-  }
-}
-
-const defaultManagersByDb = new WeakMap<AppDatabase, AcpSessionManager>();
-
-/**
- * Uses the explicitly injected `AcpSessionManager` when provided, falling back
- * to a per-database default instance for direct callers and unit tests.
- */
-export function resolveSessionManager(
-  explicit: AcpSessionManager | undefined,
-  db: AppDatabase,
-): AcpSessionManager {
-  if (explicit) return explicit;
-  let manager = defaultManagersByDb.get(db);
-  if (!manager) {
-    manager = new AcpSessionManager();
-    defaultManagersByDb.set(db, manager);
-  }
-  return manager;
 }

@@ -7,6 +7,7 @@ import {
   client as createAcpClientApp,
   ndJsonStream,
   PROTOCOL_VERSION,
+  type PromptRequest,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/unstable";
 import {
@@ -21,6 +22,7 @@ import {
 import { asc, eq } from "drizzle-orm";
 import {
   AcpSessionManager,
+  type SessionLease,
   appendAcpSessionEvent,
   clearModelCatalogCache,
   getUserAcpSession,
@@ -740,5 +742,202 @@ describe("ACP cross-connection session concurrency control", () => {
 
     expect([s0, s1, s2]).toEqual([0, 1, 2]);
     expect(h.seqs(sessionId)).toEqual([0, 1, 2]);
+  });
+});
+
+describe("ACP session handoff and operation exclusion", () => {
+  const prompt = (sessionId: string, text: string): PromptRequest => ({
+    sessionId,
+    prompt: [{ type: "text", text }],
+  });
+
+  it("rejects prompt and another model change while configure is in flight on the same connection", async () => {
+    const entered = deferred();
+    const release = deferred();
+    let opens = 0;
+    let disposals = 0;
+    const h = createHarness({
+      onConfigure: async () => { entered.resolve(); await release.promise; },
+      onSessionOpen: () => { opens++; },
+      onSessionDispose: () => { disposals++; },
+    });
+    const { rpc } = await h.connect();
+    const { sessionId } = await rpc.request("session/new", { cwd: h.cwd, mcpServers: [] });
+    await rpc.request("session/prompt", prompt(sessionId, "first"));
+    const seqs = h.seqs(sessionId);
+    const change = (value: string) => rpc.request("session/set_config_option", {
+      sessionId, configId: "model", value,
+    });
+    const config = change("model-b");
+    await entered.promise;
+    try {
+      await expectInvalidParams(rpc.request("session/prompt", prompt(sessionId, "second")), /busy/i);
+      await expectInvalidParams(change("model-c"), /busy/i);
+      expect([opens, disposals]).toEqual([1, 0]);
+      expect(h.seqs(sessionId)).toEqual(seqs);
+    } finally {
+      release.resolve();
+      await config;
+    }
+    expect((await rpc.request("session/prompt", prompt(sessionId, "retry"))).stopReason).toBe("end_turn");
+  });
+
+  it("waits for partial setup cleanup before the next owner can reuse the same directory", async () => {
+    const manager = new AcpSessionManager();
+    const h = createHarness();
+    const dir = path.join(h.dataDir, "stub");
+    const release = deferred();
+    const a = new Map<string, SessionLease>();
+    const b = new Map<string, SessionLease>();
+    // Stop before setup can register its disposal hooks, just like a pending MCP listener.
+    const first = manager.claim("s", "busy", async (lease) => {
+      fs.mkdirSync(dir);
+      try {
+        await release.promise;
+        lease.assertCurrent();
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }, a);
+    const closed = a.get("s")!.evict();
+    const next = manager.claim("s", "busy", async () => {
+      expect(fs.existsSync(dir)).toBe(false);
+      fs.mkdirSync(dir);
+    }, b);
+    release.resolve();
+    await expectRejects(first);
+    await Promise.all([closed, next]);
+    expect(a.size).toBe(0);
+    expect(fs.existsSync(dir)).toBe(true);
+    await b.get("s")!.evict();
+  });
+
+  it("cancels a pending resume on close and allows a clean retry", async () => {
+    clearModelCatalogCache();
+    const entered = deferred();
+    const release = deferred();
+    let blocked = false;
+    const h = createHarness({
+      onListModels: async () => {
+        if (blocked) { entered.resolve(); await release.promise; }
+      },
+    });
+    const { rpc } = await h.connect();
+    const { sessionId } = await rpc.request("session/new", { cwd: h.cwd, mcpServers: [] });
+    await rpc.request("session/close", { sessionId });
+    clearModelCatalogCache();
+    blocked = true;
+    const resume = () => rpc.request("session/resume", { sessionId, cwd: h.cwd, mcpServers: [] });
+    const pending = expectInvalidParams(resume(), /closed/i);
+    await entered.promise;
+    const closing = rpc.request("session/close", { sessionId });
+    // The following request on the same transport is a barrier for close dispatch.
+    await rpc.request("session/list", {});
+    release.resolve();
+    await Promise.all([pending, closing]);
+    await expectInvalidParams(rpc.request("session/prompt", prompt(sessionId, "stale")), /not loaded/i);
+    await resume();
+    expect((await rpc.request("session/prompt", prompt(sessionId, "retry"))).stopReason).toBe("end_turn");
+  });
+
+  it("drops stale channel references after each takeover and after deletion", async () => {
+    const manager = new AcpSessionManager();
+    const a = new Map<string, SessionLease>();
+    const b = new Map<string, SessionLease>();
+    for (let i = 0; i < 20; i++) {
+      const current = i % 2 ? a : b;
+      await manager.claim("s", "busy", async () => {}, current);
+      expect(current.size).toBe(1);
+      expect(a.size + b.size).toBe(1);
+    }
+    await manager.withIdleSession("s", "delete", "busy", async () => {});
+    expect(a.size + b.size).toBe(0);
+  });
+
+  it("cannot skip the first owner's teardown if its successor also disconnects", async () => {
+    const manager = new AcpSessionManager();
+    const a = new Map<string, SessionLease>();
+    const b = new Map<string, SessionLease>();
+    const c = new Map<string, SessionLease>();
+    const release = deferred();
+    const stopped = deferred();
+    const events: string[] = [];
+    await manager.claim("s", "busy", async (lease) => {
+      lease.setHooks({
+        stop: async () => { stopped.resolve(); await release.promise; },
+        dispose: async () => { events.push("disposed A"); },
+      });
+    }, a);
+    const second = manager.claim("s", "busy", async () => { events.push("opened B"); }, b);
+    await stopped.promise;
+    const closeB = b.get("s")!.evict();
+    const third = manager.claim("s", "busy", async () => { events.push("opened C"); }, c);
+    release.resolve();
+    await expectRejects(second);
+    await Promise.all([closeB, third]);
+    expect(events).toEqual(["disposed A", "opened C"]);
+    expect(a.size + b.size).toBe(0);
+    await c.get("s")!.evict();
+  });
+
+  it("refuses a second native fork of the same parent until the first finishes", async () => {
+    const entered = deferred();
+    const release = deferred();
+    let forks = 0;
+    const h = createHarness({
+      onSessionOpen: async (opts) => {
+        if (opts.fork !== undefined) {
+          forks++;
+          entered.resolve();
+          await release.promise;
+        }
+      },
+    });
+    const owner = await h.connect();
+    const other = await h.connect();
+    const { sessionId } = await owner.rpc.request("session/new", { cwd: h.cwd, mcpServers: [] });
+    await owner.rpc.request("session/prompt", prompt(sessionId, "seed"));
+    const first = owner.rpc.request("session/fork", { sessionId, cwd: h.cwd });
+    await entered.promise;
+    try {
+      await expectInvalidParams(other.rpc.request("session/fork", { sessionId, cwd: h.cwd }), /idle|busy/i);
+      expect(forks).toBe(1);
+    } finally {
+      release.resolve();
+      await first;
+    }
+    await other.rpc.request("session/fork", { sessionId, cwd: h.cwd });
+    expect(forks).toBe(2);
+  });
+
+  it("accepts cancel during startup without sending the cancelled input or blocking another session", async () => {
+    const entered = deferred();
+    const release = deferred();
+    const sent: string[] = [];
+    let first = true;
+    const h = createHarness({
+      onSessionOpen: async () => {
+        if (!first) return;
+        first = false;
+        entered.resolve();
+        await release.promise;
+      },
+      onPrompt: async ({ input }) => { sent.push(input); },
+    });
+    const { rpc } = await h.connect();
+    const a = await rpc.request("session/new", { cwd: h.cwd, mcpServers: [] });
+    const b = await rpc.request("session/new", { cwd: h.cwd, mcpServers: [] });
+    const pending = rpc.request("session/prompt", prompt(a.sessionId, "cancel me"));
+    await entered.promise;
+    try {
+      await rpc.notify("session/cancel", { sessionId: a.sessionId });
+      expect((await rpc.request("session/prompt", prompt(b.sessionId, "other"))).stopReason).toBe("end_turn");
+    } finally {
+      release.resolve();
+    }
+    expect((await pending).stopReason).toBe("cancelled");
+    expect(h.seqs(a.sessionId)).toEqual([]);
+    await rpc.request("session/prompt", prompt(a.sessionId, "retry"));
+    expect(sent).toEqual(["other", "retry"]);
   });
 });

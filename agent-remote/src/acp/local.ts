@@ -19,6 +19,7 @@ import {
   type AcpChannelTransport,
   type AuthenticatedSshUser,
 } from "./gateway.ts";
+import { AcpSessionManager } from "./session-manager.ts";
 
 export interface LocalAcpOptions {
   agentId: string;
@@ -144,6 +145,7 @@ export async function startLocalAcpSession(
   try {
     const gateway = await serveAcpOverChannel({
       channel: options.channel,
+      sessionManager: new AcpSessionManager(),
       db: dbCtx.db,
       user: LOCAL_USER,
       execCommand: {

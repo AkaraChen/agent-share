@@ -34,7 +34,8 @@ import {
   warmModelCatalogsInBackground,
   type AuthenticatedSshUser,
 } from "../src/acp/index.ts";
-import { acpSessions, openDatabase, user as userTable, type DatabaseContext } from "../src/db/index.ts";
+import { acpSessions, user as userTable } from "../src/db/index.ts";
+import { createAcpTestContext, type AcpTestContext } from "./acp-test-context.ts";
 import { parseAllowedModels } from "../src/db/settings.ts";
 import { createAuth } from "../src/auth/index.ts";
 import { createWebApp } from "../src/web/index.ts";
@@ -57,8 +58,8 @@ afterEach(() => {
   }
 });
 
-function createTestDbAndUser(): { dbCtx: DatabaseContext; user: AuthenticatedSshUser } {
-  const dbCtx = openDatabase(":memory:");
+function createTestDbAndUser(): { dbCtx: AcpTestContext; user: AuthenticatedSshUser } {
+  const dbCtx = createAcpTestContext();
   const now = new Date();
   const testUser: AuthenticatedSshUser = {
     id: "user-model-test",
@@ -347,7 +348,7 @@ function createCatalogTestRuntime(params: {
 
 async function connectAcpClient(
   runtime: Runtime,
-  dbCtx: DatabaseContext,
+  dbCtx: AcpTestContext,
   user: AuthenticatedSshUser,
   dataDir: string,
   extraOpts?: {
@@ -360,6 +361,7 @@ async function connectAcpClient(
   const gateway = await serveAcpOverChannel({
     channel: serverChannel,
     db: dbCtx.db,
+    sessionManager: dbCtx.sessionManager,
     user,
     execCommand: {
       agentId: runtime.id,
@@ -1151,6 +1153,7 @@ describe("ACP gateway configOptions & session/set_config_option E2E", () => {
     const gw = await serveAcpOverChannel({
       channel: serverChannel,
       db: dbCtx.db,
+      sessionManager: dbCtx.sessionManager,
       user,
       execCommand: { agentId: guardRuntime.id, placement: "outside", tools: "client" },
       dataDir,
