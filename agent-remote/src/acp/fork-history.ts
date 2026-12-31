@@ -4,15 +4,17 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk";
 // never raw events, tool payloads, hidden thoughts or attachment contents.
 const MAX_HISTORY_CHARS = 24_000;
 
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 function sliceTail(text: string, maxUnits: number): string {
   if (maxUnits <= 0) return "";
   if (text.length <= maxUnits) return text;
-  let start = text.length - maxUnits;
-  const prev = text.charCodeAt(start - 1);
-  const curr = text.charCodeAt(start);
-  if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
-    start += 1;
-  }
+  const targetStart = text.length - maxUnits;
+  const containing = graphemeSegmenter.segment(text).containing(targetStart);
+  if (!containing) return "";
+  const start = containing.index < targetStart
+    ? containing.index + containing.segment.length
+    : containing.index;
   return text.slice(start);
 }
 

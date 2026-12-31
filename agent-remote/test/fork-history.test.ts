@@ -124,3 +124,16 @@ it("handles surrogate pairs safely across message and chunk boundaries", () => {
     { sessionUpdate: "user_message_chunk", content: { type: "text", text: "a".repeat(23999) } },
   ])).toBeUndefined();
 });
+
+it("does not split multi-code-point grapheme clusters (ZWJ, flags, combining marks)", () => {
+  for (const cluster of ["👨‍👩‍👧‍👦", "🇨🇳", "e\u0301"]) {
+    const history = JSON.parse(forkHistory([
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: cluster + "a".repeat(23999) } },
+    ])!);
+    expect(history).toEqual({
+      truncated: true,
+      messages: [{ role: "assistant", text: "a".repeat(23999) }],
+    });
+    expect(history.messages[0].text.isWellFormed()).toBe(true);
+  }
+});
