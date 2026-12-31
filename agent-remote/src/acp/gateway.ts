@@ -105,6 +105,7 @@ import {
   getAcpSessionEvents,
   getNextSessionEventSeq,
   getUserAcpSession,
+  hasAcpSessionHistory,
   listUserAcpSessions,
   updateAcpSession,
   type StoredAcpSessionRow,
@@ -2298,10 +2299,7 @@ export async function serveAcpOverChannel(
 
       requireDshWorkspace(row.toolsLocation);
       const hasHistory =
-        row.pendingForkSeq === null &&
-        getAcpSessionEvents(options.db, row.id).some(
-          (u) => u.sessionUpdate !== "usage_update",
-        );
+        row.pendingForkSeq === null && hasAcpSessionHistory(options.db, row.id);
       const restored = await restoreManagedSession(
         row,
         { cwd: params.cwd, mcpServers: params.mcpServers },

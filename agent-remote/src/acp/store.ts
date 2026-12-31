@@ -212,6 +212,22 @@ export function deleteUserAcpSession(
   return true;
 }
 
+export function hasAcpSessionHistory(db: AppDatabase, sessionId: string): boolean {
+  const row = db
+    .select({ seq: acpSessionEvents.seq })
+    .from(acpSessionEvents)
+    .where(
+      and(
+        eq(acpSessionEvents.sessionId, sessionId),
+        sql`json_valid(${acpSessionEvents.eventJson}) AND json_type(${acpSessionEvents.eventJson}) = 'object' AND COALESCE(json_extract(${acpSessionEvents.eventJson}, '$.sessionUpdate'), '') != 'usage_update'`,
+      ),
+    )
+    .orderBy(asc(acpSessionEvents.seq))
+    .limit(1)
+    .get();
+  return row !== undefined;
+}
+
 export function getAcpSessionEvents(db: AppDatabase, sessionId: string, beforeSeq?: number): SessionUpdate[] {
   const rows = db
     .select()
