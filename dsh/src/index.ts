@@ -1,7 +1,6 @@
 import { ShareInvites } from "./host/share-invites.ts";
-import { containsShareCode } from "./shared/share-uri.ts";
+import { openPluginSettings } from "./host/settings/index.ts";
 import { MemberDevices } from "./host/member-devices.ts";
-import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -87,9 +86,6 @@ import {
 } from "./shared/share-uri.ts";
 import {
   ACP_ADAPTER_PACKAGE,
-  DEFAULT_BINARY_VERSION,
-  DEFAULT_LOCAL_SERVER_CONFIG,
-  DEFAULT_RELEASE_BASE_URL,
   PLUGIN_ID,
   TYPERT_NAMESPACE,
   readCtxService,
@@ -224,112 +220,6 @@ export function getPluginSettingsFilePath(dshHome: string): string {
   return path.join(dshHome, "agent-remote", "plugin-settings.json");
 }
 
-function readPluginSettingsFile(
-  settingsFilePath: string,
-  fallback?: Partial<PluginSettingsState>,
-): PluginSettingsState {
-  let fromDisk: Partial<PluginSettingsState> | undefined;
-  try {
-    if (fs.existsSync(settingsFilePath)) {
-      const raw = fs.readFileSync(settingsFilePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<PluginSettingsState>;
-      if (parsed && typeof parsed === "object") {
-        fromDisk = parsed;
-      }
-    }
-  } catch {
-    // Corrupted or unreadable file falls back to defaults/initialConfig
-  }
-
-  const merged = {
-    ...fallback,
-    ...fromDisk,
-  };
-
-  const localServer: LocalServerConfig = {
-    ...DEFAULT_LOCAL_SERVER_CONFIG,
-    ...fallback?.localServer,
-    ...fromDisk?.localServer,
-  };
-  if (
-    fromDisk?.localServer?.enabled === true &&
-    fromDisk?.localServer?.configured === undefined
-  ) {
-    localServer.configured = true;
-  }
-
-  const diskVersion = fromDisk?.binaryVersion;
-  const parsedDiskVersion =
-    typeof diskVersion === "string" ? parseSemver(diskVersion) : null;
-  const parsedDefaultVersion = parseSemver(DEFAULT_BINARY_VERSION);
-  const diskLegacyVersion =
-    fallback?.binaryVersion === undefined &&
-    !merged.binaryPath &&
-    (diskVersion === "latest" ||
-      (parsedDiskVersion !== null &&
-        parsedDefaultVersion !== null &&
-        compareSemver(parsedDiskVersion, parsedDefaultVersion) < 0));
-  const diskLegacyReleaseUrl =
-    fallback?.releaseBaseUrl === undefined &&
-    typeof fromDisk?.releaseBaseUrl === "string" &&
-    fromDisk.releaseBaseUrl.includes("github.com/AkaraChen/agent-remote/");
-
-  return {
-    ...(merged.binaryPath ? { binaryPath: merged.binaryPath } : {}),
-    binaryVersion: diskLegacyVersion
-      ? DEFAULT_BINARY_VERSION
-      : (merged.binaryVersion ?? DEFAULT_BINARY_VERSION),
-    releaseBaseUrl: diskLegacyReleaseUrl
-      ? DEFAULT_RELEASE_BASE_URL
-      : (merged.releaseBaseUrl ?? DEFAULT_RELEASE_BASE_URL),
-    localServer,
-    // Older builds could save an invitation as a host. Never auto-start,
-    // materialize a client file or publish ACP entries for such a card.
-    remoteServers: (merged.remoteServers ?? [])
-      .filter(card => !Object.values(card).some(containsShareCode))
-      .map(sanitizeCardForStorage),
-  };
-}
-
-/**
- * Atomically persists own plugin settings to `$DSH_HOME/agent-remote/plugin-settings.json`
- * (`0700` parent dir, `0600` file, zero plaintext passwords).
- * Avoids touching `cordis.patch.yml` and avoids editing own Cordis entry (which would
- * trigger Cordis HMR self-restart and kill a running local `agent-remote serve`).
- */
-function writePluginSettingsFile(
-  settingsFilePath: string,
-  settings: PluginSettingsState,
-): void {
-  const clean: PluginSettingsState = {
-    ...(settings.binaryPath ? { binaryPath: settings.binaryPath } : {}),
-    ...(settings.binaryVersion ? { binaryVersion: settings.binaryVersion } : {}),
-    ...(settings.releaseBaseUrl ? { releaseBaseUrl: settings.releaseBaseUrl } : {}),
-    localServer: { ...settings.localServer },
-    remoteServers: settings.remoteServers.map(sanitizeCardForStorage),
-  };
-
-  const dir = path.dirname(settingsFilePath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") {
-    try {
-      fs.chmodSync(dir, 0o700);
-    } catch {
-      // Best effort
-    }
-  }
-
-  const tmpPath = `${settingsFilePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(clean, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  if (process.platform !== "win32") {
-    fs.chmodSync(tmpPath, 0o600);
-  }
-  fs.renameSync(tmpPath, settingsFilePath);
-}
-
 export async function createAgentRemotePlugin(
   ctx: DshPluginContext,
   options: AgentRemotePluginOptions = {},
@@ -347,7 +237,8 @@ export async function createAgentRemotePlugin(
   const dshHome = resolveDshHome(resolvedHomeHint, options.env);
   const settingsFilePath = getPluginSettingsFilePath(dshHome);
 
-  let settings = readPluginSettingsFile(settingsFilePath, options.initialConfig);
+  const settingsFile = openPluginSettings(settingsFilePath, options.initialConfig);
+  let settings = settingsFile.initial;
 
   const binaryManager = new BinaryManager({
     dshHome,
@@ -468,7 +359,7 @@ export async function createAgentRemotePlugin(
       localServer: localServerManager.getConfig(),
       remoteServers: remoteServersManager.listCards(),
     };
-    writePluginSettingsFile(settingsFilePath, settings);
+    settingsFile.save(settings);
   };
 
   const syncAcp = async (): Promise<void> => {
@@ -895,5 +786,8 @@ export function apply(
   void createAgentRemotePlugin(ctx, {
     initialConfig: config,
     autoStart: true,
+  }).catch(error => {
+    // A newer or unreadable settings file must leave this plugin inactive.
+    (ctx.logger ?? console).error(`[dsh-agent-share] Startup failed: ${error instanceof Error ? error.message : String(error)}`);
   });
 }

@@ -5,15 +5,17 @@
   "workspaces": [
     "agent-remote",
     "agent-remote/web",
-    "dsh"
+    "dsh",
+    "packages/migrator"
   ],
   "scripts": {
     "dev": "bun run --cwd agent-remote dev",
     "web:build": "bun run --cwd agent-remote web:build",
     "compile": "bun run --cwd agent-remote compile && bun run --cwd dsh build",
-    "typecheck": "bun run --cwd agent-remote typecheck && bun run --cwd dsh typecheck",
-    "lint": "oxlint agent-remote/src agent-remote/test agent-remote/web/src dsh/src",
+    "typecheck": "bun run --cwd packages/migrator typecheck && bun run --cwd agent-remote typecheck && bun run --cwd dsh typecheck",
+    "lint": "oxlint agent-remote/src agent-remote/test agent-remote/web/src dsh/src packages/migrator",
     "test": "bun test",
+    "test:migrations": "MIGRATOR_TAGS=1 bun test packages/migrator/test settings-migrations.test.ts",
     "db:generate": "bun run --cwd agent-remote db:generate"
   },
   "devDependencies": {
