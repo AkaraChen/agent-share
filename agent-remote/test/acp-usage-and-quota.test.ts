@@ -31,6 +31,8 @@ import {
   copyAcpSessionEvents,
   createAcpSession,
   getAcpSessionEvents,
+  getUserAcpSession,
+  hasAcpSessionHistory,
   serveAcpOverChannel,
   type AuthenticatedSshUser,
 } from "../src/acp/index.ts";
@@ -1183,6 +1185,127 @@ describe("gateway E2E: usage and quota", () => {
     } finally {
       await textConn.close();
       await nativeConn.close();
+      dbCtx.sqlite.close();
+    }
+  });
+
+  it("checks session/resume history via hasAcpSessionHistory without parsing persisted session events", async () => {
+    const { dbCtx, user } = createTestDbAndUser();
+    const base = { userId: user.id, agentId: "claude", cwd: "/tmp", placement: "outside" as const };
+    createAcpSession(dbCtx.db, { id: "empty", ...base });
+    createAcpSession(dbCtx.db, { id: "usage-only", ...base });
+    createAcpSession(dbCtx.db, { id: "corrupt-only", ...base });
+    createAcpSession(dbCtx.db, { id: "mixed", ...base });
+
+    appendAcpSessionEvent(dbCtx.db, {
+      sessionId: "usage-only",
+      seq: 0,
+      update: { sessionUpdate: "usage_update", used: 100, size: 1000 },
+    });
+
+    for (const [seq, raw] of ["{not-valid-json", "null", "123", "[1]"].entries()) {
+      dbCtx.db
+        .insert(acpSessionEvents)
+        .values({ sessionId: "corrupt-only", seq, eventJson: raw, createdAt: new Date() })
+        .run();
+    }
+
+    appendAcpSessionEvent(dbCtx.db, {
+      sessionId: "mixed",
+      seq: 0,
+      update: { sessionUpdate: "usage_update", used: 100, size: 1000 },
+    });
+    dbCtx.db
+      .insert(acpSessionEvents)
+      .values({ sessionId: "mixed", seq: 1, eventJson: "{broken", createdAt: new Date() })
+      .run();
+    appendAcpSessionEvent(dbCtx.db, {
+      sessionId: "mixed",
+      seq: 2,
+      update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hi" } },
+    });
+
+    expect(hasAcpSessionHistory(dbCtx.db, "empty")).toBe(false);
+    expect(hasAcpSessionHistory(dbCtx.db, "usage-only")).toBe(false);
+    expect(hasAcpSessionHistory(dbCtx.db, "corrupt-only")).toBe(false);
+    expect(hasAcpSessionHistory(dbCtx.db, "mixed")).toBe(true);
+
+    // Gateway E2E: session/resume must not JSON.parse historical event payloads
+    const dataDir = createTempDir("ar-resume-exists-");
+    const openCalls: Array<{ resume?: string }> = [];
+    const runtime = createUsageQuotaMockRuntime({
+      id: "resume-exists-agent",
+      onPrompt: () => ({
+        events: [{ kind: "text_delta", text: "ok" }],
+        outcome: { kind: "completed" },
+      }),
+    });
+    const origSession = runtime.session.bind(runtime);
+    const wrappedRuntime: Runtime = {
+      ...runtime,
+      session: async (inst, opts) => {
+        openCalls.push({ resume: opts.resume });
+        return origSession(inst, opts);
+      },
+    };
+
+    const conn1 = await connectAcpClient(wrappedRuntime, dbCtx, user, dataDir);
+    const conn2 = await connectAcpClient(wrappedRuntime, dbCtx, user, dataDir);
+    const origJsonParse = JSON.parse;
+    try {
+      const created = await conn1.clientConn.request("session/new", {
+        cwd: dataDir,
+        mcpServers: [],
+      });
+      await conn1.clientConn.request("session/prompt", {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "seed" }],
+      });
+      for (let seq = 10; seq < 60; seq++) {
+        appendAcpSessionEvent(dbCtx.db, {
+          sessionId: created.sessionId,
+          seq,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `SENTINEL_HISTORY_${seq}` },
+          },
+        });
+      }
+      await conn1.clientConn.request("session/close", { sessionId: created.sessionId });
+
+      const parsedSentinels: string[] = [];
+      JSON.parse = ((text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown) => {
+        if (typeof text === "string" && text.includes("SENTINEL_HISTORY_")) {
+          parsedSentinels.push(text);
+        }
+        return origJsonParse(text, reviver);
+      }) as typeof JSON.parse;
+
+      await conn2.clientConn.request("session/resume", {
+        sessionId: created.sessionId,
+        cwd: dataDir,
+      });
+      JSON.parse = origJsonParse;
+
+      expect(parsedSentinels).toHaveLength(0);
+
+      // Resumed session still continues with saved nativeSessionId on the next prompt
+      const savedNativeId = getUserAcpSession(dbCtx.db, {
+        sessionId: created.sessionId,
+        userId: user.id,
+        agentId: runtime.id,
+      })?.nativeSessionId;
+      expect(savedNativeId).toBeTruthy();
+      await conn2.clientConn.request("session/prompt", {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "follow-up" }],
+      });
+      expect(openCalls).toHaveLength(2);
+      expect(openCalls[1]?.resume).toBe(savedNativeId!);
+    } finally {
+      JSON.parse = origJsonParse;
+      await conn1.close();
+      await conn2.close();
       dbCtx.sqlite.close();
     }
   });
