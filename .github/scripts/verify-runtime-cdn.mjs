@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BinaryManager, mapPlatformAssetName, parseSha256Sums } from "../../release/dsh/src/host/binary-manager.ts";
@@ -55,9 +55,11 @@ try {
   assert.equal(digest.digest("hex"), hashes.get(asset + ".zst"));
   // A new connection can land at a different edge. Report hit rate separately from correctness.
   console.log("Repeat GET", edge.headers.get("cf-cache-status"), edge.headers.get("cf-ray"));
-  execFileSync(process.execPath, ["release/agent-remote/scripts/smoke-binary.mjs", executable], {
-    stdio: "inherit", timeout: 180_000,
-  });
+  assert.equal(execFileSync(executable, ["--version"], { encoding: "utf8", timeout: 15_000 }).trim(), tag.slice(1));
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `executable=${executable}\n`);
+  }
 } finally {
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  // Hosted runners need the file for the next step and are discarded after the job.
+  if (!process.env.GITHUB_OUTPUT) rmSync(home, { recursive: true, force: true, maxRetries: 5 });
 }

@@ -66,5 +66,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern SHA256SUMS
-      - name: Verify the CDN download, local cache and standalone runtime
+      - name: Verify the CDN download, local cache and version
+        id: download
         run: node .github/scripts/verify-runtime-cdn.mjs ${{ matrix.target }}
+
+      - name: Smoke test installed runtime
+        id: smoke
+        shell: bash
+        env:
+          EXE: ${{ steps.download.outputs.executable }}
+        run: node release/agent-remote/scripts/smoke-binary.mjs "$EXE"
+
+      # Keep the failing check. Compare against GitHub to distinguish packaging from delivery.
+      - name: Fetch raw release asset for diagnosis
+        if: failure() && steps.smoke.outcome == 'failure'
+        id: raw
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "agent-remote-${{ matrix.target }}" -D direct
+      - name: Compare bytes and run the same test from GitHub
+        if: failure() && steps.raw.outcome == 'success'
+        shell: bash
+        env:
+          EXE: ${{ steps.download.outputs.executable }}
+        run: |
+          raw="direct/agent-remote-${{ matrix.target }}"
+          cmp "$EXE" "$raw"
+          echo "GitHub raw asset and installed executable are byte-for-byte identical"
+          chmod +x "$raw"
+          node release/agent-remote/scripts/smoke-binary.mjs "$raw"
