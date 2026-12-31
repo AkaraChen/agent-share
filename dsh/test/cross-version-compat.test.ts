@@ -224,6 +224,11 @@ describe("Cross-version & in-place upgrade compatibility", () => {
       expect(snap.binary.version).toBe(DEFAULT_BINARY_VERSION);
       expect(upgradeCalls.some((u) => u.endsWith(`/${assetName}`))).toBe(true);
       expect(snap.syncedEntryIds).toContain("ar-local-claude");
+      const command = getCachedBinaryPath(upgradeHome, "current");
+      expect(acpEntry.options.config).toMatchObject({
+        agents: { "ar-local-claude": { command } },
+      });
+      expect(fs.realpathSync(command)).toBe(fs.realpathSync(snap.binary.binaryPath!));
     } finally {
       await upgradePlugin.dispose();
     }

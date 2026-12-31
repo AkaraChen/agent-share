@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -69,6 +69,48 @@ export function getCachedBinaryPath(
   const safeVersion = version.trim().replace(/[^a-zA-Z0-9._-]+/g, "_") || DEFAULT_BINARY_VERSION;
   const filename = platform === "win32" ? "agent-remote.exe" : "agent-remote";
   return path.join(dshHome, "cache", "agent-remote", safeVersion, filename);
+}
+
+// The ACP adapter fingerprints the command string. Publish a directory alias
+// only after version verification, leaving the versioned download untouched.
+function publishAcpCommand(file: string): string {
+  const target = path.dirname(file);
+  const current = path.join(path.dirname(target), "current");
+  const command = path.join(current, path.basename(file));
+  const previous = fs.lstatSync(current, { throwIfNoEntry: false });
+  if (previous) {
+    if (!previous.isSymbolicLink()) {
+      throw new Error(`Cannot update ACP command: ${current} is not a cache link`);
+    }
+    if (path.resolve(path.dirname(current), fs.readlinkSync(current)) === target) return command;
+  }
+
+  const staged = `${current}.${randomUUID()}`;
+  const windows = process.platform === "win32";
+  fs.symlinkSync(target, staged, windows ? "junction" : "dir");
+  try {
+    if (windows && previous) {
+      // Windows cannot rename over a directory junction. Preserve the old
+      // junction until the new one is in place, and roll back on failure.
+      const backup = `${staged}.previous`;
+      fs.renameSync(current, backup);
+      try {
+        fs.renameSync(staged, current);
+      } catch (error) {
+        fs.renameSync(backup, current);
+        throw error;
+      }
+      fs.unlinkSync(backup);
+    } else {
+      fs.renameSync(staged, current);
+    }
+  } catch (error) {
+    // If a Windows backup could not be removed, the staged link
+    // has already moved. Preserve the original filesystem error.
+    fs.rmSync(staged, { force: true });
+    throw error;
+  }
+  return command;
 }
 
 export function hasAnyCachedBinary(
@@ -262,6 +304,12 @@ export class BinaryManager {
     const file = override?.file ?? getCachedBinaryPath(this.dshHome, this.version, this.platform);
     const verified = override ? this.verifiedOverride?.identity : this.verifiedCache;
     return verified && file === this.status.binaryPath && fileIdentity(file) === verified ? file : null;
+  }
+
+  /** ACP registrations use a stable path. Explicit user commands stay verbatim. */
+  activateAcpBinary(): string | null {
+    const file = this.resolveExistingBinaryPath();
+    return file && !this.override() ? publishAcpCommand(file) : file;
   }
 
   /** Restore a local binary without triggering any network call. */
