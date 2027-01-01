@@ -32,7 +32,7 @@ node .github/scripts/sync-runtime-r2.mjs --dry-run v0.2.4 "$work/input" "$work/m
 cmp "$work/input/SHA256SUMS" "$work/mirror/agent-remote/v0.2.4/SHA256SUMS"
 ```
 
-预期第一次创建 5 个对象，再次运行 0 个新增、5 个不变。只在模拟目录中移走一份压缩包，重跑应只补这一份。破坏一个已存在对象后重跑应报冲突。以下测试使用临时文件和模拟请求，覆盖事件限制、账户拒绝、摘要损坏、冲突、补传和读回失败。
+预期第一次创建 5 个对象，再次运行 0 个新增、5 个不变。只在模拟目录中移走一份压缩包，重跑应只补这一份。破坏一个已存在对象后重跑应报冲突。以下测试使用临时文件、合成账户和模拟请求，覆盖事件限制、完整显示名与 ID 核验、签名写入、摘要损坏、冲突、补传和读回失败。
 
 ```sh
 npm ci --prefix .github/scripts --ignore-scripts --no-audit --no-fund
@@ -53,7 +53,7 @@ gh workflow run verify-runtime-cdn.yml --ref main -f tag=v0.2.4
 
 默认关闭。仅经维护者授权后配置。不要从开发机导出登录、复用全局 API Key、打印请求头或将凭据放在命令行、仓库或产物中。
 
-1. 由维护者在 Cloudflare 核对指定个人账户的**账户名**和 32 位小写十六进制 ID。仅登录邮箱相同不足以选择账户。若账户名与约定邮箱不能忽略大小写精确匹配，或存在组织归属，保持关闭并核实。脚本固定小写邮箱的 SHA-256，拒绝前后空格、前后缀和组织。
+1. 由维护者核对 Cloudflare 个人账户的**完整显示名**和 32 位小写十六进制 ID。登录邮箱标识用户，账户详情中的 `name` 才标识要核验的账户。指定个人账户的显示名由约定邮箱和字面后缀 `'s Account` 组成。脚本固定整个显示名转小写后的 SHA-256，忽略大小写精确匹配。裸邮箱、额外空格、其他前后缀和组织账户一律拒绝。若显示名变更，保持关闭并重新复核，环境变量不能替换显示名指纹。
 2. 在 GitHub Actions Secret `CLOUDFLARE_ACCOUNT_ID` 固定该 ID。在独立 Variable `CLOUDFLARE_ACCOUNT_ID_SHA256` 固定复核过的 ID 文本的 SHA-256（无换行、小写十六进制）。更换密钥时保留该固定值。不枚举账户，不自动选默认账户。
 3. Secret `RUNTIME_CF_ACCOUNT_READ_TOKEN` 只给该个人账户的 [Account Settings Read](https://developers.cloudflare.com/api/accounts/methods/get/)，用于核对该 ID 返回的真实账户名、ID 与归属。Secret `RUNTIME_R2_ACCESS_KEY_ID` 与 `RUNTIME_R2_SECRET_ACCESS_KEY` 使用仅限该账户 `agent-share-cdn` 桶的 [S3 Object Read & Write](https://developers.cloudflare.com/r2/api/tokens/) 凭据。两种权限分开，均不需要管理权限。
 4. 最后将 Variable `RUNTIME_R2_SYNC` 设为 `true`。缺项时正式发布的 R2 步骤会输出 **R2 NOT SYNCED** 警告和作业摘要，显式补传缺配置则失败。ID、账户名、权限或读回校验错误均停止。
