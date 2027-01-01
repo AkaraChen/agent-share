@@ -125,6 +125,10 @@ test("exact personal display name permits signed, create-only S3 writes and read
     assert.equal(req.redirect, "error");
     assert.ok(req.headers.get("authorization")?.startsWith("AWS4-HMAC-SHA256 "));
     if (req.method === "GET") {
+      // R2 can gzip the text manifest when fetch negotiates compression.
+      if (key.endsWith("/SHA256SUMS") && objects.has(key) && req.headers.get("accept-encoding") !== "identity") {
+        return new Response(objects.get(key), { headers: { "content-encoding": "gzip" } });
+      }
       return objects.has(key) ? new Response(objects.get(key)) : new Response(null, { status: 404 });
     }
     assert.equal(req.method, "PUT");

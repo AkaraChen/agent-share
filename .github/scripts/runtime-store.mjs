@@ -44,11 +44,11 @@ export async function r2Store(env) {
     try {
       response = await client.fetch(base + key, {
         method, body, redirect: "error", signal: AbortSignal.timeout(120_000),
-        headers: body && {
+        headers: body ? {
           "If-None-Match": "*",
           "X-Amz-Content-Sha256": crypto.hash("sha256", body),
           "Content-Type": key.endsWith(".zst") ? "application/zstd" : "text/plain",
-        },
+        } : { "Accept-Encoding": "identity" },
       });
       if (method === "GET" && response.status === 404) return null;
       if (response.status === 200 && !response.headers.has("content-encoding")) {
