@@ -5,10 +5,13 @@ on:
     paths:
       - ".github/workflows/sandbox.yml"
       - "agent-remote/src/sandbox/**"
+      - "agent-remote/src/acp/gateway.ts"
+      - "agent-remote/src/cli/index.ts"
       - "agent-remote/src/runtime/**"
       - "agent-remote/native/sandbox-relay/**"
       - "agent-remote/test/*sandbox*"
       - "agent-remote/test/oar-launch-fixture.ts"
+      - "dsh/test/e2e-acp-stdio.test.ts"
       - "agent-remote/scripts/compile.ts"
       - "agent-remote/package.json"
       - "patches/**"
@@ -68,6 +71,9 @@ jobs:
         run: bun test agent-remote/test/sandbox-platform.test.ts --timeout 60000
       - name: Check host control directory boundaries
         run: bun test agent-remote/test/sandbox.test.ts -t "bindSandboxedExecutable refuses|reject sandbox-writable roots"
+      - name: Check Seatbelt public-only execution
+        if: runner.os == 'macOS'
+        run: bun test agent-remote/test/sandbox.test.ts -t "managed Seatbelt proxy"
       - name: Exercise the compiled local and SSH clients
-        if: runner.os == 'Linux'
+        if: runner.os != 'Windows'
         run: bun test dsh/test/e2e-acp-stdio.test.ts -t "uses live credentials" --timeout 120000

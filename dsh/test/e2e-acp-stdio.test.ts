@@ -201,7 +201,7 @@ for await (const line of rl) {
       reply = JSON.stringify({ sessionId, resumed, fork: args.includes("--fork-session") });
     } else if (promptText.startsWith("inspect:")) {
       reply = JSON.stringify({
-        canReadHost: await Bun.file(promptText.slice(8)).exists(),
+        canReadHost: await Bun.file(promptText.slice(8)).text().then(() => true, () => false),
         sessionKey: process.env.ANTHROPIC_API_KEY?.startsWith("ar_sess_") ?? false,
       });
     }
@@ -760,7 +760,7 @@ describe("Synced ACP entry & SubagentProvider stdio E2E", () => {
 
 // The fixture only reports whether it can see a host file and a proxy token.
 // Run the very same entries again after the host gains a static credential.
-it.skipIf(process.platform !== "linux")("uses live credentials for compiled borrower local and connect", async () => {
+it.skipIf(process.platform === "win32")("uses live credentials for compiled borrower local and connect", async () => {
   const home = process.env.HOME!;
   const binDir = createTempDir("ar-borrower-bin-");
   const workspace = createTempDir("ar-borrower-work-");

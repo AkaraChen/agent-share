@@ -8,6 +8,7 @@ import {
   resolveSafeReadonlyExecutablePaths,
   runInSandbox,
 } from "../src/sandbox/index.ts";
+import { startSeatbeltRelay } from "../src/sandbox/seatbelt.ts";
 import { createSandboxSession } from "../src/sandbox/session.ts";
 import { createSessionProxyTokenStore } from "../src/proxy/index.ts";
 import { runOarCommand } from "./oar-launch-fixture.ts";
@@ -63,7 +64,6 @@ if (noPsec) {
 }
 
 nativeTest("offline MXC command writes workspace, cannot read host file, and returns both pipes and status", async () => {
-
   const options = fixture(`
     const fs = require("node:fs");
     fs.writeFileSync("result", "sandbox-ok");
@@ -163,3 +163,37 @@ nativeTest("OAR preserves argv and stdin, reaches only session API and MCP, and 
     await Promise.all([api.stop(true), mcp.stop(true), unrelated.stop(true)]);
   }
 }, 60_000);
+
+test("Seatbelt route grants expire with the workspace and reject unrelated API and MCP requests", async () => {
+  const calls: string[] = [];
+  const host = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      calls.push(url.pathname);
+      if (url.pathname.endsWith("/redirect")) return Response.redirect(url.origin + "/");
+      return new Response(await request.text());
+    },
+  });
+  const relay = startSeatbeltRelay({
+    apiPort: host.port!, token: "ar_sess_a", mcp: { url: host.url.href, token: "a" },
+  });
+  try {
+    expect((await fetch(relay.url + "/api/proxy/ar_sess_b")).status).toBe(403);
+    expect((await fetch(relay.url + "/mcp")).status).toBe(403);
+    expect((await fetch(relay.url + "/other")).status).toBe(403);
+    expect(calls).toEqual([]);
+    const route = "/dsh/" + "a".repeat(64);
+    const response = await fetch(relay.url + route, {
+      method: "POST", headers: { authorization: "Bearer a" }, body: "payload",
+    });
+    expect(await response.text()).toBe("payload");
+    const api = "/api/proxy/ar_sess_a/redirect";
+    expect((await fetch(relay.url + api, { redirect: "manual" })).status).toBe(302);
+    expect(calls).toEqual([route, api]);
+  } finally {
+    await relay.close();
+    await host.stop(true);
+  }
+  await expect(fetch(relay.url + "/mcp")).rejects.toThrow();
+});

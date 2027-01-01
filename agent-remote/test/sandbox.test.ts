@@ -227,7 +227,7 @@ describe("sandbox placement & network policy invariants", () => {
     const nestedSession = path.join(parentOfSession, "sess");
     fs.mkdirSync(nestedSession, { recursive: true });
     const symlinkToSession = path.join(makeTempDir("ar-ctrl-link-"), "sess-link");
-    fs.symlinkSync(sessionTempDir, symlinkToSession);
+    fs.symlinkSync(sessionTempDir, symlinkToSession, process.platform === "win32" ? "junction" : "dir");
 
     const spec = {
       proxySocketPath: path.join(sessionTempDir, "proxy.sock"),
