@@ -11,6 +11,7 @@ import {
 import {
   createSandboxedExecutableWrapper,
   runCommandInsideSandboxWithRelays,
+  spawnCommandInsideSandboxWithRelays,
   startHostUnixRelay,
 } from "../src/engine/sandbox-relay.ts";
 import {
@@ -217,6 +218,64 @@ describe("sandbox placement & network policy invariants", () => {
         spec,
       }),
     ).toThrow(/broad host directory/i);
+  });
+
+  test("runInSandbox, runCommandInsideSandboxWithRelays, and spawnCommandInsideSandboxWithRelays reject sandbox-writable roots overlapping os.tmpdir()", async () => {
+    const tmpRoot = os.tmpdir();
+    const safeDir = makeTempDir("ar-tmp-overlap-safe-");
+    const listTmpControlDirs = () =>
+      fs
+        .readdirSync(tmpRoot)
+        .filter((name) => name.startsWith("agent-remote-exec-") || name.startsWith("agent-remote-relay-"))
+        .sort();
+    const before = listTmpControlDirs();
+
+    const spec = {
+      proxySocketPath: path.join(safeDir, "proxy.sock"),
+      proxySessionToken: "ar_sess_overlap_test",
+      agentId: "codex",
+      provider: "openai",
+    };
+
+    await expect(
+      runInSandbox({
+        command: "echo should-not-run",
+        workspaceRoot: tmpRoot,
+        sessionTempDir: safeDir,
+        networkMode: "none",
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow(/overlap/i);
+
+    await expect(
+      runInSandbox({
+        command: "echo should-not-run",
+        workspaceRoot: safeDir,
+        sessionTempDir: tmpRoot,
+        networkMode: "none",
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow(/overlap/i);
+
+    await expect(
+      runCommandInsideSandboxWithRelays({
+        workspaceRoot: tmpRoot,
+        sessionTempDir: safeDir,
+        spec,
+        targetArgv: ["/bin/sh", "-c", "echo should-not-run"],
+      }),
+    ).rejects.toThrow(/overlap/i);
+
+    await expect(
+      spawnCommandInsideSandboxWithRelays({
+        workspaceRoot: safeDir,
+        sessionTempDir: tmpRoot,
+        spec,
+        targetArgv: ["/bin/sh", "-c", "echo should-not-run"],
+      }),
+    ).rejects.toThrow(/overlap/i);
+
+    expect(listTmpControlDirs()).toEqual(before);
   });
 });
 
@@ -542,6 +601,42 @@ cat "${configPath}" 2>/dev/null && echo "CONFIG_READABLE" || echo "CONFIG_HIDDEN
     expect(res2.exitCode).toBe(0);
     expect(res1.stdout.trim()).toBe("");
     expect(res2.stdout.trim()).toBe("");
+    expect(fs.readdirSync(sessionTempDir)).toEqual([]);
+  });
+
+  test("runInSandbox cleans up host control directory when AbortSignal actually aborts", async () => {
+    const caps = probeSandboxCapabilities();
+    expect(caps.support.isSupported).toBe(true);
+    expect(caps.support.availableMethods).toContain("bubblewrap");
+
+    const workspaceRoot = makeTempDir("ar-abort-ctrl-ws-");
+    const sessionTempDir = makeTempDir("ar-abort-ctrl-sess-");
+    const readyFile = path.join(workspaceRoot, "ready.txt");
+    const listExecDirs = () =>
+      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("agent-remote-exec-"));
+    const before = new Set(listExecDirs());
+
+    const controller = new AbortController();
+    const runPromise = runInSandbox({
+      command: `echo ready > "${readyFile}" && sleep 10`,
+      workspaceRoot,
+      sessionTempDir,
+      networkMode: "none",
+      signal: controller.signal,
+      timeoutMs: 10_000,
+    });
+
+    const deadline = Date.now() + 5_000;
+    while (!fs.existsSync(readyFile) && Date.now() < deadline) {
+      await Bun.sleep(20);
+    }
+    expect(fs.existsSync(readyFile)).toBe(true);
+
+    controller.abort();
+    await expect(runPromise).rejects.toThrow(/aborted/i);
+
+    const leaked = listExecDirs().filter((name) => !before.has(name));
+    expect(leaked).toEqual([]);
     expect(fs.readdirSync(sessionTempDir)).toEqual([]);
   });
 

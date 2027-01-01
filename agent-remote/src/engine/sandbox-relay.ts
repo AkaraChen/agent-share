@@ -2,13 +2,14 @@ import { spawnSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { ExecutionResult } from "@microsoft/mxc-sdk/v1";
 import { buildSandboxProxyEnv } from "../proxy/index.ts";
 import { getNativeCacheDir } from "../runtime/native-assets.ts";
 import { buildSelfCliInvocation } from "../runtime/self-cli.ts";
 import {
+  assertHostControlDirIsolated,
+  createIsolatedHostControlDir,
   isBroadHostDirectory,
   resolveSafeReadonlyExecutablePaths,
   runInSandbox,
@@ -190,67 +191,6 @@ export interface InsideSandboxRelayBridgeSpec {
   mcpToken?: string;
 }
 
-function canonicalizeForOverlapCheck(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  const trailing: string[] = [];
-  let cursor = resolved;
-  while (true) {
-    try {
-      const realAncestor = fs.realpathSync(cursor);
-      return trailing.length > 0
-        ? path.join(realAncestor, ...trailing.reverse())
-        : realAncestor;
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) return resolved;
-      trailing.push(path.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-function pathsOverlap(a: string, b: string): boolean {
-  const check = (ancestor: string, descendant: string) =>
-    ancestor === descendant ||
-    descendant.startsWith(ancestor.endsWith(path.sep) ? ancestor : `${ancestor}${path.sep}`);
-  return check(a, b) || check(b, a);
-}
-
-function createHostControlDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  if (process.platform !== "win32") {
-    fs.chmodSync(dir, 0o700);
-  }
-  return dir;
-}
-
-function assertControlDirIsolated(
-  controlDir: string,
-  forbiddenRoots: readonly string[],
-): string {
-  const resolvedControl = path.resolve(controlDir);
-  if (isBroadHostDirectory(resolvedControl)) {
-    throw new Error(
-      `Host sandbox controlDir "${resolvedControl}" must not be a broad host directory.`,
-    );
-  }
-  const realControl = canonicalizeForOverlapCheck(resolvedControl);
-  for (const root of forbiddenRoots) {
-    const resolvedRoot = path.resolve(root);
-    const realRoot = canonicalizeForOverlapCheck(resolvedRoot);
-    if (pathsOverlap(resolvedControl, resolvedRoot) || pathsOverlap(realControl, realRoot)) {
-      throw new Error(
-        `Host sandbox controlDir "${resolvedControl}" must not overlap sandbox-writable path "${resolvedRoot}".`,
-      );
-    }
-  }
-  fs.mkdirSync(resolvedControl, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") {
-    fs.chmodSync(resolvedControl, 0o700);
-  }
-  return resolvedControl;
-}
-
 /**
  * Writes the JSON relay specification for the standalone Rust `sandbox-relay`
  * helper binary (which runs inside the sandbox's private network namespace
@@ -332,7 +272,10 @@ export async function spawnCommandInsideSandboxWithRelays(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<SpawnedSandboxProcess> {
-  const hostSpecDir = createHostControlDir("agent-remote-relay-");
+  const hostSpecDir = createIsolatedHostControlDir("agent-remote-relay-", [
+    options.workspaceRoot,
+    options.sessionTempDir,
+  ]);
   try {
     const relaySpecPath = writeSandboxRelaySpec({
       outputDir: hostSpecDir,
@@ -398,7 +341,10 @@ export async function runCommandInsideSandboxWithRelays(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<ExecutionResult> {
-  const hostSpecDir = createHostControlDir("agent-remote-relay-");
+  const hostSpecDir = createIsolatedHostControlDir("agent-remote-relay-", [
+    options.workspaceRoot,
+    options.sessionTempDir,
+  ]);
   try {
     const relaySpecPath = writeSandboxRelaySpec({
       outputDir: hostSpecDir,
@@ -456,7 +402,7 @@ export function createSandboxedExecutableWrapper(options: {
   extraReadonlyPaths?: readonly string[];
   extraDeniedPaths?: readonly string[];
 }): string {
-  const controlDir = assertControlDirIsolated(options.controlDir, [
+  const controlDir = assertHostControlDirIsolated(options.controlDir, [
     options.sessionTempDir,
     options.workspaceRoot,
   ]);

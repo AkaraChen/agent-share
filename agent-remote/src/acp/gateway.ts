@@ -663,6 +663,15 @@ export async function serveAcpOverChannel(
     }
   };
 
+  const safeRmDir = (dir?: string): void => {
+    if (!dir) return;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup so one directory failure never skips remaining dirs.
+    }
+  };
+
   const disposeSessionResources = async (managed: ActiveManagedSession): Promise<void> => {
     if (managed.clientMcpBridge) {
       await managed.clientMcpBridge.close().catch(() => {});
@@ -686,18 +695,17 @@ export async function serveAcpOverChannel(
       managed.proxyToken = undefined;
     }
 
-    if (managed.sessionTempDir) {
-      fs.rmSync(managed.sessionTempDir, { recursive: true, force: true });
-      managed.sessionTempDir = undefined;
-    }
-    if (managed.hostControlDir) {
-      fs.rmSync(managed.hostControlDir, { recursive: true, force: true });
-      managed.hostControlDir = undefined;
-    }
-    if (managed.clientStubDir) {
-      fs.rmSync(managed.clientStubDir, { recursive: true, force: true });
-      managed.clientStubDir = undefined;
-    }
+    const sessionTempDir = managed.sessionTempDir;
+    managed.sessionTempDir = undefined;
+    safeRmDir(sessionTempDir);
+
+    const hostControlDir = managed.hostControlDir;
+    managed.hostControlDir = undefined;
+    safeRmDir(hostControlDir);
+
+    const clientStubDir = managed.clientStubDir;
+    managed.clientStubDir = undefined;
+    safeRmDir(clientStubDir);
   };
 
   let disposeAllPromise: Promise<void> | null = null;
@@ -1460,56 +1468,61 @@ export async function serveAcpOverChannel(
       });
     }
 
-    const relaySpec = {
-      proxySocketPath: params.proxySocketPath,
-      proxySessionToken: params.proxyToken,
-      agentId: options.execCommand.agentId,
-      provider: params.proxyProvider,
-      ...(mcpSocketPath ? { mcpSocketPath } : {}),
-      ...(params.mcpPortForRelay !== undefined ? { mcpPort: params.mcpPortForRelay } : {}),
-      ...(params.mcpEndpoint ? { mcpToken: params.mcpEndpoint.token } : {}),
-    };
+    try {
+      const relaySpec = {
+        proxySocketPath: params.proxySocketPath,
+        proxySessionToken: params.proxyToken,
+        agentId: options.execCommand.agentId,
+        provider: params.proxyProvider,
+        ...(mcpSocketPath ? { mcpSocketPath } : {}),
+        ...(params.mcpPortForRelay !== undefined ? { mcpPort: params.mcpPortForRelay } : {}),
+        ...(params.mcpEndpoint ? { mcpToken: params.mcpEndpoint.token } : {}),
+      };
 
-    if (admission.installation.via === "executable") {
-      if (!params.hostControlDir) {
-        throw new Error("Missing hostControlDir for inside sandbox executable wrapper.");
+      if (admission.installation.via === "executable") {
+        if (!params.hostControlDir) {
+          throw new Error("Missing hostControlDir for inside sandbox executable wrapper.");
+        }
+        const wrapperPath = createSandboxedExecutableWrapper({
+          sessionTempDir: params.sessionTempDir,
+          controlDir: params.hostControlDir,
+          workspaceRoot: params.workspaceRoot,
+          realCommand: admission.installation.command,
+          spec: relaySpec,
+          extraDeniedPaths: options.extraDeniedPaths,
+        });
+        return {
+          mcpRelay,
+          effectiveInstallation: {
+            ...admission.installation,
+            command: wrapperPath,
+          },
+        };
       }
-      const wrapperPath = createSandboxedExecutableWrapper({
-        sessionTempDir: params.sessionTempDir,
-        controlDir: params.hostControlDir,
-        workspaceRoot: params.workspaceRoot,
-        realCommand: admission.installation.command,
-        spec: relaySpec,
-        extraDeniedPaths: options.extraDeniedPaths,
-      });
+
+      // Bundled / in-process runtime: expose ONLY the UDS relay & ar_sess_* token
+      // (never the real API key) so the runtime runs its child inside MXC bubblewrap.
       return {
         mcpRelay,
-        effectiveInstallation: {
-          ...admission.installation,
-          command: wrapperPath,
+        effectiveInstallation: admission.installation,
+        extraEnv: {
+          AGENT_REMOTE_PLACEMENT: "inside",
+          AGENT_REMOTE_SANDBOX_TEMP_DIR: params.sessionTempDir,
+          AGENT_REMOTE_WORKSPACE_ROOT: params.workspaceRoot,
+          AGENT_REMOTE_PROXY_SOCKET: params.proxySocketPath,
+          AGENT_REMOTE_PROXY_TOKEN: params.proxyToken,
+          AGENT_REMOTE_PROXY_PROVIDER: params.proxyProvider,
+          ...(mcpSocketPath ? { AGENT_REMOTE_MCP_SOCKET: mcpSocketPath } : {}),
+          ...(params.mcpPortForRelay !== undefined
+            ? { AGENT_REMOTE_MCP_PORT: String(params.mcpPortForRelay) }
+            : {}),
+          ...(params.mcpEndpoint ? { AGENT_REMOTE_MCP_TOKEN: params.mcpEndpoint.token } : {}),
         },
       };
+    } catch (err) {
+      if (mcpRelay) await mcpRelay.close().catch(() => {});
+      throw err;
     }
-
-    // Bundled / in-process runtime: expose ONLY the UDS relay & ar_sess_* token
-    // (never the real API key) so the runtime runs its child inside MXC bubblewrap.
-    return {
-      mcpRelay,
-      effectiveInstallation: admission.installation,
-      extraEnv: {
-        AGENT_REMOTE_PLACEMENT: "inside",
-        AGENT_REMOTE_SANDBOX_TEMP_DIR: params.sessionTempDir,
-        AGENT_REMOTE_WORKSPACE_ROOT: params.workspaceRoot,
-        AGENT_REMOTE_PROXY_SOCKET: params.proxySocketPath,
-        AGENT_REMOTE_PROXY_TOKEN: params.proxyToken,
-        AGENT_REMOTE_PROXY_PROVIDER: params.proxyProvider,
-        ...(mcpSocketPath ? { AGENT_REMOTE_MCP_SOCKET: mcpSocketPath } : {}),
-        ...(params.mcpPortForRelay !== undefined
-          ? { AGENT_REMOTE_MCP_PORT: String(params.mcpPortForRelay) }
-          : {}),
-        ...(params.mcpEndpoint ? { AGENT_REMOTE_MCP_TOKEN: params.mcpEndpoint.token } : {}),
-      },
-    };
   };
 
   function syncDshServers(managed: ActiveManagedSession, servers: unknown) {
@@ -1561,22 +1574,6 @@ export async function serveAcpOverChannel(
           (options.execCommand.mcpPort !== undefined &&
             Boolean(options.execCommand.mcpToken) &&
             Boolean(options.openReverseStream))));
-    if (needsTempDir) {
-      sessionTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-sess-"));
-      if (process.platform !== "win32") {
-        fs.chmodSync(sessionTempDir, 0o700);
-      }
-    }
-    if (options.execCommand.placement === "inside" && admission.installation.via === "executable") {
-      hostControlDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-ctrl-"));
-      if (process.platform !== "win32") {
-        fs.chmodSync(hostControlDir, 0o700);
-      }
-    }
-
-    const sandboxExtraDeniedPaths = hostControlDir
-      ? [...(options.extraDeniedPaths ?? []), hostControlDir]
-      : options.extraDeniedPaths;
 
     let workspaceRoot: string;
     let clientStubDir: string | undefined;
@@ -1584,6 +1581,23 @@ export async function serveAcpOverChannel(
     let mcpPortForRelay: number | undefined;
 
     try {
+      if (needsTempDir) {
+        sessionTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-sess-"));
+        if (process.platform !== "win32") {
+          fs.chmodSync(sessionTempDir, 0o700);
+        }
+      }
+      if (options.execCommand.placement === "inside" && admission.installation.via === "executable") {
+        hostControlDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-ctrl-"));
+        if (process.platform !== "win32") {
+          fs.chmodSync(hostControlDir, 0o700);
+        }
+      }
+
+      const sandboxExtraDeniedPaths = hostControlDir
+        ? [...(options.extraDeniedPaths ?? []), hostControlDir]
+        : options.extraDeniedPaths;
+
       const executeBash = buildTerminalBashExecutor(
         params.sessionId,
         params.sessionCwd,
@@ -1707,9 +1721,9 @@ export async function serveAcpOverChannel(
       if (mcpRelay) await mcpRelay.close().catch(() => {});
       if (proxyRelay) await proxyRelay.close().catch(() => {});
       if (proxyToken) revokeToken(proxyToken);
-      if (sessionTempDir) fs.rmSync(sessionTempDir, { recursive: true, force: true });
-      if (hostControlDir) fs.rmSync(hostControlDir, { recursive: true, force: true });
-      if (clientStubDir) fs.rmSync(clientStubDir, { recursive: true, force: true });
+      safeRmDir(sessionTempDir);
+      safeRmDir(hostControlDir);
+      safeRmDir(clientStubDir);
       throw err;
     }
   };

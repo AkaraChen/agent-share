@@ -254,10 +254,33 @@ function safeRealpath(targetPath: string): string {
   }
 }
 
+function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const trailing: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const realAncestor = fs.realpathSync(cursor);
+      return trailing.length > 0
+        ? path.join(realAncestor, ...trailing.reverse())
+        : realAncestor;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      trailing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 function isSameOrAncestorPath(ancestor: string, descendant: string): boolean {
   if (ancestor === descendant) return true;
   const prefix = ancestor.endsWith(path.sep) ? ancestor : `${ancestor}${path.sep}`;
   return descendant.startsWith(prefix);
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  return isSameOrAncestorPath(a, b) || isSameOrAncestorPath(b, a);
 }
 
 function getEffectiveHomeDirs(): string[] {
@@ -313,6 +336,69 @@ export function isBroadHostDirectory(candidate: string): boolean {
   }
 
   return false;
+}
+
+/**
+ * Ensures `controlDir` is not a broad host directory and does not overlap
+ * (directly or via symlinks) any sandbox-writable root, then creates it `0o700`.
+ */
+export function assertHostControlDirIsolated(
+  controlDir: string,
+  forbiddenRoots: readonly string[],
+): string {
+  const resolvedControl = path.resolve(controlDir);
+  if (isBroadHostDirectory(resolvedControl)) {
+    throw new Error(
+      `Host sandbox controlDir "${resolvedControl}" must not be a broad host directory.`,
+    );
+  }
+  const realControl = canonicalizePath(resolvedControl);
+  for (const root of forbiddenRoots) {
+    const resolvedRoot = path.resolve(root);
+    const realRoot = canonicalizePath(resolvedRoot);
+    if (pathsOverlap(resolvedControl, resolvedRoot) || pathsOverlap(realControl, realRoot)) {
+      throw new Error(
+        `Host sandbox controlDir "${resolvedControl}" must not overlap sandbox-writable path "${resolvedRoot}".`,
+      );
+    }
+  }
+  fs.mkdirSync(resolvedControl, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    fs.chmodSync(resolvedControl, 0o700);
+  }
+  return resolvedControl;
+}
+
+/**
+ * Creates a `0o700` host-only control directory under `os.tmpdir()` and verifies
+ * it cannot fall inside any sandbox-writable root (e.g. when `workspaceRoot` or
+ * `sessionTempDir` is or encloses `os.tmpdir()`).
+ */
+export function createIsolatedHostControlDir(
+  prefix: string,
+  forbiddenRoots: readonly string[],
+): string {
+  const resolvedTmp = path.resolve(os.tmpdir());
+  const realTmp = canonicalizePath(resolvedTmp);
+  for (const root of forbiddenRoots) {
+    const resolvedRoot = path.resolve(root);
+    const realRoot = canonicalizePath(resolvedRoot);
+    if (
+      isSameOrAncestorPath(resolvedRoot, resolvedTmp) ||
+      isSameOrAncestorPath(realRoot, realTmp)
+    ) {
+      throw new Error(
+        `Host sandbox control directory under "${resolvedTmp}" would overlap sandbox-writable path "${resolvedRoot}".`,
+      );
+    }
+  }
+  const dir = fs.mkdtempSync(path.join(resolvedTmp, prefix));
+  try {
+    return assertHostControlDirIsolated(dir, forbiddenRoots);
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 /**
@@ -732,10 +818,10 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
     // Keep the host-read config file outside `sessionTempDir` (which is mounted
     // read-write as $HOME/$TMPDIR inside the sandbox) so a concurrent sandboxed
     // process cannot read, tamper with, or collide on the config file.
-    hostConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-exec-"));
-    if (process.platform !== "win32") {
-      fs.chmodSync(hostConfigDir, 0o700);
-    }
+    hostConfigDir = createIsolatedHostControlDir("agent-remote-exec-", [
+      options.workspaceRoot,
+      sessionTempDir,
+    ]);
     const configPath = path.join(hostConfigDir, "config.json");
     fs.writeFileSync(
       configPath,

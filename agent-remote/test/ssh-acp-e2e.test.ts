@@ -36,6 +36,8 @@ import {
   type HostApiKeyResolverFn,
 } from "../src/credentials/index.ts";
 import { openDatabase, user, userSshKeys, type DatabaseContext } from "../src/db/index.ts";
+import { serveAcpOverChannel } from "../src/acp/gateway.ts";
+import { AcpSessionManager } from "../src/acp/session-manager.ts";
 import {
   runCommandInsideSandboxWithRelays,
   startHostUnixRelay,
@@ -2548,6 +2550,182 @@ echo "BASE=$OPENAI_BASE_URL"
     } finally {
       await relay.close();
       mockServer.stop();
+    }
+  });
+
+  it("cleans up relays, proxy token, and temp/control directories when executable wrapper setup fails", async () => {
+    const caps = probeSandboxCapabilities();
+    if (!caps.canEnforceNoneNetwork) {
+      return;
+    }
+
+    const rootDir = createTempDir("agent-remote-wrap-fail-");
+    const dbCtx = openDatabase(path.join(rootDir, "test.db"));
+    const now = new Date();
+    dbCtx.db
+      .insert(user)
+      .values({
+        id: "local-fail-user",
+        name: "Local Fail User",
+        email: "local-fail@agent-remote.local",
+        emailVerified: true,
+        createdAt: now,
+        updatedAt: now,
+        username: "local-fail",
+        displayUsername: "local-fail",
+        role: "admin",
+        banned: false,
+        disabledAgents: "[]",
+      })
+      .run();
+
+    const proxyTokenStore = createSessionProxyTokenStore();
+    const issuedTokens: string[] = [];
+    const trackedTokenStore: typeof proxyTokenStore = {
+      issue(input) {
+        const res = proxyTokenStore.issue(input);
+        issuedTokens.push(res.token);
+        return res;
+      },
+      get: (token) => proxyTokenStore.get(token),
+      revoke: (token) => proxyTokenStore.revoke(token),
+      clear: () => proxyTokenStore.clear(),
+      get size() {
+        return proxyTokenStore.size;
+      },
+    };
+
+    const proxyApp = createStaticApiKeyProxyApp({
+      store: trackedTokenStore,
+      allowInternalUpstreamForTests: true,
+    });
+    const proxyServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: proxyApp.fetch,
+    });
+
+    const execRuntime = defineRuntime({
+      id: "fail-wrap-agent",
+      installation: async () => ({
+        kind: "available" as const,
+        via: "executable" as const,
+        command: "/bin/sh",
+        version: "1.0.0",
+      }),
+      session: async () => {
+        throw new Error("should not open session");
+      },
+    });
+
+    const listSessionDirs = () =>
+      fs
+        .readdirSync(os.tmpdir())
+        .filter((name) => name.startsWith("agent-remote-sess-") || name.startsWith("agent-remote-ctrl-"));
+    const beforeDirs = new Set(listSessionDirs());
+
+    const c2s = new Readable({ read() {} });
+    const s2c = new Readable({ read() {} });
+    const clientChannel = {
+      readable: s2c,
+      writable: new Writable({
+        write(chunk, _enc, cb) {
+          c2s.push(chunk);
+          cb();
+        },
+        final(cb) {
+          c2s.push(null);
+          cb();
+        },
+      }),
+    };
+    const serverChannel = {
+      readable: c2s,
+      writable: new Writable({
+        write(chunk, _enc, cb) {
+          s2c.push(chunk);
+          cb();
+        },
+        final(cb) {
+          s2c.push(null);
+          cb();
+        },
+      }),
+    };
+
+    const gateway = await serveAcpOverChannel({
+      channel: serverChannel,
+      db: dbCtx.db,
+      sessionManager: new AcpSessionManager(),
+      user: {
+        id: "local-fail-user",
+        username: "local-fail",
+        name: "Local Fail User",
+        role: "admin",
+        disabledAgents: [],
+      },
+      execCommand: {
+        agentId: "fail-wrap-agent",
+        placement: "inside",
+        tools: "client",
+      },
+      dataDir: path.join(rootDir, "data"),
+      localMode: {
+        ephemeral: true,
+        allowHome: true,
+      },
+      runtimes: [execRuntime],
+      probeAgents: async () => [
+        {
+          id: "fail-wrap-agent",
+          name: "Fail Wrap Agent",
+          installed: true,
+          installationKind: "available",
+          via: "executable",
+          command: "/bin/sh",
+          version: "1.0.0",
+          reason: null,
+        },
+      ],
+      resolveHostApiKey: () => ({
+        provider: "openai",
+        apiKey: "sk-wrap-fail-secret",
+        upstreamBaseUrl: "https://api.openai.com",
+        source: "test",
+      }),
+      proxyServerPort: proxyServer.port,
+      proxyTokenStore: trackedTokenStore,
+    });
+
+    const client = createAcpClientApp({ name: "wrap-fail-client" }).connect(
+      ndJsonStream(
+        Writable.toWeb(clientChannel.writable) as unknown as WritableStream<Uint8Array>,
+        Readable.toWeb(clientChannel.readable) as unknown as ReadableStream<Uint8Array>,
+      ),
+    );
+
+    try {
+      await client.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION });
+      // Using os.tmpdir() as workspaceRoot overlaps the hostControlDir created under os.tmpdir(),
+      // forcing createSandboxedExecutableWrapper to fail AFTER proxyRelay and mcpRelay have started.
+      await expect(
+        client.agent.request("session/new", {
+          cwd: os.tmpdir(),
+          mcpServers: [],
+        }),
+      ).rejects.toThrow();
+
+      expect(issuedTokens.length).toBe(1);
+      expect(proxyTokenStore.get(issuedTokens[0]!)).toBeUndefined();
+      expect(proxyTokenStore.size).toBe(0);
+
+      const leakedDirs = listSessionDirs().filter((name) => !beforeDirs.has(name));
+      expect(leakedDirs).toEqual([]);
+    } finally {
+      client.close();
+      await gateway.dispose();
+      proxyServer.stop();
+      dbCtx.close();
     }
   });
 });
