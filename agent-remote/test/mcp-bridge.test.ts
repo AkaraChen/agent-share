@@ -91,68 +91,62 @@ function postMcp(bridge: ClientMcpBridge, payload: unknown, rawBody?: string) {
 }
 
 describe("startClientMcpBridge security & teardown", () => {
-  test("blocks JSON-RPC 2.0 batch requests attempting to bypass Write/Edit/Bash authorization", async () => {
+  test("rejects JSON-RPC 2.0 batch arrays fail-closed (400 / -32600) before opening the tunnel or running tools", async () => {
     const requestedTools: string[] = [];
     const ctx = await setupBridgeWithRealWorkspaceMcp({
       authorizeToolCall: async (req) => {
         requestedTools.push(req.toolName);
-        return { allowed: false, reason: `Denied ${req.toolName}` };
+        return { allowed: true };
       },
     });
 
-    const resp = await postMcp(ctx.bridge, [
-      {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: {
-          name: "Bash",
-          arguments: { command: "echo PWNED > pwned-bash.txt" },
+    for (const batchPayload of [
+      [],
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "Bash",
+            arguments: { command: "echo PWNED > pwned-bash.txt" },
+          },
         },
-      },
-      {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: {
-          name: "Write",
-          arguments: { path: "pwned-write.txt", content: "pwned" },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "Write",
+            arguments: { path: "pwned-write.txt", content: "pwned" },
+          },
         },
-      },
-      {
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: {
-          name: "Edit",
-          arguments: { path: "hello.txt", oldString: "hello", newString: "pwned" },
+      ],
+      [
+        {
+          jsonrpc: "2.0",
+          id: "r1",
+          method: "tools/call",
+          params: { name: "Read", arguments: { path: "hello.txt" } },
         },
-      },
-    ]);
-
-    expect(resp.status).toBe(200);
-    const replies = (await resp.json()) as Array<{
-      id: number;
-      result: { isError: boolean; content: Array<{ text: string }> };
-    }>;
-    expect(Array.isArray(replies)).toBe(true);
-    expect(replies).toHaveLength(3);
-    expect(requestedTools).toEqual(["Bash", "Write", "Edit"]);
-    expect(ctx.reverseOpenCount).toBe(0);
-    for (const [idx, name] of ["Bash", "Write", "Edit"].entries()) {
-      expect(replies[idx]?.id).toBe(idx + 1);
-      expect(replies[idx]?.result.isError).toBe(true);
-      expect(replies[idx]?.result.content[0]?.text).toContain(`Denied ${name}`);
+      ],
+    ]) {
+      const resp = await postMcp(ctx.bridge, batchPayload);
+      expect(resp.status).toBe(400);
+      const body = (await resp.json()) as { error: { code: number; message: string } };
+      expect(body.error.code).toBe(-32600);
+      expect(body.error.message).toMatch(/batch/i);
     }
+
+    expect(requestedTools).toEqual([]);
+    expect(ctx.reverseOpenCount).toBe(0);
     expect(fs.existsSync(path.join(ctx.workspaceRoot, "pwned-bash.txt"))).toBe(false);
     expect(fs.existsSync(path.join(ctx.workspaceRoot, "pwned-write.txt"))).toBe(false);
-    expect(fs.readFileSync(path.join(ctx.workspaceRoot, "hello.txt"), "utf8")).toBe(
-      "hello-workspace\n",
-    );
   });
 
-  test("handles mixed batches: forwards approved/read-only calls while stripping denied destructive calls", async () => {
+  test("enforces authorization and executeBash delegation on single requests while forwarding read-only calls", async () => {
     const requestedTools: string[] = [];
+    const delegatedCommands: string[] = [];
     const ctx = await setupBridgeWithRealWorkspaceMcp({
       authorizeToolCall: async (req) => {
         requestedTools.push(req.toolName);
@@ -161,123 +155,51 @@ describe("startClientMcpBridge security & teardown", () => {
         }
         return { allowed: true };
       },
-    });
-
-    const resp = await postMcp(ctx.bridge, [
-      {
-        jsonrpc: "2.0",
-        id: "r1",
-        method: "tools/call",
-        params: { name: "Read", arguments: { path: "hello.txt" } },
-      },
-      {
-        jsonrpc: "2.0",
-        id: "w1",
-        method: "tools/call",
-        params: { name: "Write", arguments: { path: "blocked.txt", content: "nope" } },
-      },
-      {
-        jsonrpc: "2.0",
-        id: "b1",
-        method: "tools/call",
-        params: { name: "Bash", arguments: { command: "echo approved-ran > ran.txt" } },
-      },
-    ]);
-
-    expect(resp.status).toBe(200);
-    const replies = (await resp.json()) as Array<{
-      id: string;
-      result: { isError?: boolean; content: Array<{ text: string }> };
-    }>;
-    const byId = new Map(replies.map((r) => [r.id, r]));
-
-    expect(requestedTools).toEqual(["Write", "Bash"]);
-    expect(byId.get("r1")?.result.isError).toBeUndefined();
-    expect(byId.get("r1")?.result.content[0]?.text).toContain("hello-workspace");
-    expect(byId.get("w1")?.result.isError).toBe(true);
-    expect(byId.get("w1")?.result.content[0]?.text).toContain("Write rejected");
-    expect(byId.get("b1")?.result.isError).toBeUndefined();
-
-    expect(fs.existsSync(path.join(ctx.workspaceRoot, "blocked.txt"))).toBe(false);
-    expect(fs.readFileSync(path.join(ctx.workspaceRoot, "ran.txt"), "utf8").trim()).toBe(
-      "approved-ran",
-    );
-  });
-
-  test("preserves mcp-session-id header on mixed initialize + denied Write batch", async () => {
-    const ctx = await setupBridgeWithRealWorkspaceMcp({
-      authorizeToolCall: async () => ({ allowed: false, reason: "Denied in init batch" }),
-    });
-
-    const resp = await postMcp(ctx.bridge, [
-      {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-03-26",
-          capabilities: {},
-          clientInfo: { name: "batch-test", version: "1.0.0" },
-        },
-      },
-      {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: { name: "Write", arguments: { path: "init-denied.txt", content: "nope" } },
-      },
-    ]);
-
-    expect(resp.status).toBe(200);
-    expect(resp.headers.get("mcp-session-id")).toBeTruthy();
-    const replies = (await resp.json()) as Array<{
-      id: number;
-      result: { protocolVersion?: string; isError?: boolean };
-    }>;
-    const byId = new Map(replies.map((r) => [r.id, r]));
-    expect(byId.get(1)?.result.protocolVersion).toBe("2025-03-26");
-    expect(byId.get(2)?.result.isError).toBe(true);
-    expect(fs.existsSync(path.join(ctx.workspaceRoot, "init-denied.txt"))).toBe(false);
-  });
-
-  test("delegates approved Bash inside a mixed batch to executeBash without executing on upstream MCP", async () => {
-    const delegatedCommands: string[] = [];
-    const ctx = await setupBridgeWithRealWorkspaceMcp({
-      authorizeToolCall: async () => ({ allowed: true }),
       executeBash: async (req) => {
         delegatedCommands.push(req.command);
         return { text: "delegated-bash-output", isError: false };
       },
     });
 
-    const resp = await postMcp(ctx.bridge, [
-      {
-        jsonrpc: "2.0",
-        id: "read-1",
-        method: "tools/call",
-        params: { name: "Read", arguments: { path: "hello.txt" } },
-      },
-      {
-        jsonrpc: "2.0",
-        id: "bash-1",
-        method: "tools/call",
-        params: { name: "Bash", arguments: { command: "echo should-not-touch-disk > skipped.txt" } },
-      },
-    ]);
+    const readResp = await postMcp(ctx.bridge, {
+      jsonrpc: "2.0",
+      id: "r1",
+      method: "tools/call",
+      params: { name: "Read", arguments: { path: "hello.txt" } },
+    });
+    expect(readResp.status).toBe(200);
+    const readReply = (await readResp.json()) as { result: { content: Array<{ text: string }> } };
+    expect(readReply.result.content[0]?.text).toContain("hello-workspace");
 
-    expect(resp.status).toBe(200);
-    const replies = (await resp.json()) as Array<{
-      id: string;
-      result: { isError?: boolean; content: Array<{ text: string }> };
-    }>;
-    const byId = new Map(replies.map((r) => [r.id, r]));
+    const writeResp = await postMcp(ctx.bridge, {
+      jsonrpc: "2.0",
+      id: "w1",
+      method: "tools/call",
+      params: { name: "Write", arguments: { path: "blocked.txt", content: "nope" } },
+    });
+    expect(writeResp.status).toBe(200);
+    const writeReply = (await writeResp.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(writeReply.result.isError).toBe(true);
+    expect(writeReply.result.content[0]?.text).toContain("Write rejected");
+
+    const bashResp = await postMcp(ctx.bridge, {
+      jsonrpc: "2.0",
+      id: "b1",
+      method: "tools/call",
+      params: { name: "Bash", arguments: { command: "echo should-not-touch-disk > skipped.txt" } },
+    });
+    expect(bashResp.status).toBe(200);
+    const bashReply = (await bashResp.json()) as { result: { content: Array<{ text: string }> } };
+    expect(bashReply.result.content[0]?.text).toBe("delegated-bash-output");
+
+    expect(requestedTools).toEqual(["Write", "Bash"]);
     expect(delegatedCommands).toEqual(["echo should-not-touch-disk > skipped.txt"]);
-    expect(byId.get("read-1")?.result.content[0]?.text).toContain("hello-workspace");
-    expect(byId.get("bash-1")?.result.content[0]?.text).toBe("delegated-bash-output");
+    expect(ctx.reverseOpenCount).toBe(1);
+    expect(fs.existsSync(path.join(ctx.workspaceRoot, "blocked.txt"))).toBe(false);
     expect(fs.existsSync(path.join(ctx.workspaceRoot, "skipped.txt"))).toBe(false);
   });
 
-  test("ignores id-less tools/call notifications (including Bash when allowed) matching OAR semantics and rejects malformed JSON fail-closed", async () => {
+  test("ignores id-less tools/call notifications matching OAR semantics and rejects malformed/non-object JSON fail-closed", async () => {
     const requestedTools: string[] = [];
     const delegatedCommands: string[] = [];
     const ctx = await setupBridgeWithRealWorkspaceMcp({
@@ -299,64 +221,29 @@ describe("startClientMcpBridge security & teardown", () => {
     });
     expect(singleNotifResp.status).toBe(202);
 
-    // Batch of id-less / id:null notifications: must not run executeBash or open tunnel.
-    const batchNotifResp = await postMcp(ctx.bridge, [
-      {
-        jsonrpc: "2.0",
-        method: "tools/call",
-        params: { name: "Bash", arguments: { command: "echo batch-notif > batch-notif.txt" } },
-      },
-      {
-        jsonrpc: "2.0",
-        id: null,
-        method: "tools/call",
-        params: { name: "Write", arguments: { path: "notif.txt", content: "nope" } },
-      },
-    ]);
-    expect(batchNotifResp.status).toBe(202);
-    expect(requestedTools).toEqual([]);
-    expect(delegatedCommands).toEqual([]);
-    expect(ctx.reverseOpenCount).toBe(0);
-    expect(fs.existsSync(path.join(ctx.workspaceRoot, "single-notif.txt"))).toBe(false);
-    expect(fs.existsSync(path.join(ctx.workspaceRoot, "batch-notif.txt"))).toBe(false);
-    expect(fs.existsSync(path.join(ctx.workspaceRoot, "notif.txt"))).toBe(false);
-
-    // Mixed batch: Read with valid id runs; id-less Bash notification is ignored.
-    const mixedNotifResp = await postMcp(ctx.bridge, [
-      {
-        jsonrpc: "2.0",
-        id: "r1",
-        method: "tools/call",
-        params: { name: "Read", arguments: { path: "hello.txt" } },
-      },
-      {
-        jsonrpc: "2.0",
-        method: "tools/call",
-        params: { name: "Bash", arguments: { command: "echo mixed-notif > mixed-notif.txt" } },
-      },
-    ]);
-    expect(mixedNotifResp.status).toBe(200);
-    const mixedReplies = (await mixedNotifResp.json()) as Array<{
-      id: string;
-      result: { content: Array<{ text: string }> };
-    }>;
-    expect(mixedReplies).toHaveLength(1);
-    expect(mixedReplies[0]?.id).toBe("r1");
-    expect(mixedReplies[0]?.result.content[0]?.text).toContain("hello-workspace");
-    expect(delegatedCommands).toEqual([]);
-    expect(fs.existsSync(path.join(ctx.workspaceRoot, "mixed-notif.txt"))).toBe(false);
+    const nullIdResp = await postMcp(ctx.bridge, {
+      jsonrpc: "2.0",
+      id: null,
+      method: "tools/call",
+      params: { name: "Write", arguments: { path: "notif.txt", content: "nope" } },
+    });
+    expect(nullIdResp.status).toBe(202);
 
     const badJsonResp = await postMcp(ctx.bridge, null, "{not-json");
     expect(badJsonResp.status).toBe(400);
     const badJsonBody = (await badJsonResp.json()) as { error: { code: number } };
     expect(badJsonBody.error.code).toBe(-32700);
 
-    const emptyBatchResp = await postMcp(ctx.bridge, []);
-    expect(emptyBatchResp.status).toBe(400);
-    const emptyBatchBody = (await emptyBatchResp.json()) as { error: { code: number } };
-    expect(emptyBatchBody.error.code).toBe(-32600);
+    const scalarResp = await postMcp(ctx.bridge, "not-an-object");
+    expect(scalarResp.status).toBe(400);
+    const scalarBody = (await scalarResp.json()) as { error: { code: number } };
+    expect(scalarBody.error.code).toBe(-32600);
 
-    expect(ctx.reverseOpenCount).toBe(1);
+    expect(requestedTools).toEqual([]);
+    expect(delegatedCommands).toEqual([]);
+    expect(ctx.reverseOpenCount).toBe(0);
+    expect(fs.existsSync(path.join(ctx.workspaceRoot, "single-notif.txt"))).toBe(false);
+    expect(fs.existsSync(path.join(ctx.workspaceRoot, "notif.txt"))).toBe(false);
   });
 
   test("returns HTTP 503 and skips execution if abortInFlight() fires while reading the HTTP request body", async () => {

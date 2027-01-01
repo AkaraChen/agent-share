@@ -112,14 +112,12 @@ function sendJsonRpc(
   res: http.ServerResponse,
   statusCode: number,
   payload: unknown,
-  extraHeaders?: Record<string, string>,
 ): void {
   if (res.writableEnded || res.destroyed) return;
   const encoded = JSON.stringify(payload);
   res.writeHead(statusCode, {
     "content-type": "application/json",
     "content-length": String(Buffer.byteLength(encoded, "utf8")),
-    ...extraHeaders,
   });
   res.end(encoded);
 }
@@ -127,9 +125,9 @@ function sendJsonRpc(
 /**
  * Starts a session-scoped loopback HTTP MCP bridge on `127.0.0.1:0` that:
  * 1. Authenticates local agent requests with a fresh per-session bridge Bearer token.
- * 2. Intercepts JSON-RPC `tools/call` (both single requests and JSON-RPC 2.0 batch arrays)
- *    for destructive tools (`Write`, `Edit`, `Bash`) and asks `authorizeToolCall`
- *    (ACP `session/request_permission`) BEFORE touching the SSH reverse tunnel.
+ * 2. Rejects JSON-RPC 2.0 batch arrays (removed in MCP 2025-06-18) fail-closed, and
+ *    intercepts single `tools/call` requests for destructive tools (`Write`, `Edit`, `Bash`)
+ *    via `authorizeToolCall` (ACP `session/request_permission`) BEFORE touching the SSH tunnel.
  * 3. Forwards authorized MCP HTTP traffic over `sshConnection.forwardOut(...)` to
  *    the client's local `serveWorkspaceMcp`.
  */
@@ -185,11 +183,8 @@ export async function startClientMcpBridge(
         return;
       }
 
-      let forwardBody = body;
-      let isBatch = false;
-      const localReplies: Array<Record<string, unknown>> = [];
-
-      // Intercept destructive tools/call (single or JSON-RPC 2.0 batch) before touching the SSH tunnel.
+      // Intercept destructive tools/call and reject JSON-RPC 2.0 batch arrays
+      // (removed in MCP 2025-06-18) fail-closed before touching the SSH tunnel.
       if (!dsh && req.method === "POST" && (options.authorizeToolCall || options.executeBash)) {
         let parsed: unknown;
         try {
@@ -203,9 +198,16 @@ export async function startClientMcpBridge(
           return;
         }
 
-        isBatch = Array.isArray(parsed);
-        const entries: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
-        if (entries.length === 0 || !entries.every(isPlainObject)) {
+        if (Array.isArray(parsed)) {
+          sendJsonRpc(res, 400, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "JSON-RPC batch requests are not supported" },
+          });
+          return;
+        }
+
+        if (!isPlainObject(parsed)) {
           sendJsonRpc(res, 400, {
             jsonrpc: "2.0",
             id: null,
@@ -214,24 +216,15 @@ export async function startClientMcpBridge(
           return;
         }
 
-        const forwardedEntries: unknown[] = [];
-
-        for (const entry of entries) {
-          if (signal.aborted || closed) {
-            sendJsonRpc(res, 503, { error: "MCP request aborted" });
-            return;
-          }
-
-          const toolCall = extractToolCall(entry);
-          if (!toolCall) {
-            forwardedEntries.push(entry);
-            continue;
-          }
-
+        const toolCall = extractToolCall(parsed);
+        if (toolCall) {
           // Match @botiverse/oar serveMcpTools semantics: tools/call notifications
           // without a string or number JSON-RPC id are ignored and must not run tools.
           if (!toolCall.hasId) {
-            continue;
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(202).end();
+            }
+            return;
           }
 
           if (options.authorizeToolCall && isDestructiveWorkspaceTool(toolCall.toolName)) {
@@ -258,7 +251,7 @@ export async function startClientMcpBridge(
             if (!decision.allowed) {
               const denialText =
                 decision.reason || `Tool "${toolCall.toolName}" was rejected by the user.`;
-              localReplies.push({
+              sendJsonRpc(res, 200, {
                 jsonrpc: "2.0",
                 id: toolCall.id,
                 result: {
@@ -266,7 +259,7 @@ export async function startClientMcpBridge(
                   content: [{ type: "text", text: denialText }],
                 },
               });
-              continue;
+              return;
             }
           }
 
@@ -296,7 +289,7 @@ export async function startClientMcpBridge(
               return;
             }
             if (delegated !== null) {
-              localReplies.push({
+              sendJsonRpc(res, 200, {
                 jsonrpc: "2.0",
                 id: toolCall.id,
                 result: {
@@ -304,26 +297,9 @@ export async function startClientMcpBridge(
                   content: [{ type: "text", text: delegated.text }],
                 },
               });
-              continue;
+              return;
             }
           }
-
-          forwardedEntries.push(entry);
-        }
-
-        if (forwardedEntries.length === 0) {
-          if (localReplies.length === 0) {
-            if (!res.writableEnded && !res.destroyed) {
-              res.writeHead(202).end();
-            }
-            return;
-          }
-          sendJsonRpc(res, 200, isBatch ? localReplies : localReplies[0]);
-          return;
-        }
-
-        if (forwardedEntries.length !== entries.length) {
-          forwardBody = Buffer.from(JSON.stringify(isBatch ? forwardedEntries : forwardedEntries[0]), "utf8");
         }
       }
 
@@ -380,11 +356,10 @@ export async function startClientMcpBridge(
       if (dsh && options.localTargets) forwardHeaders.host = `127.0.0.1:${dsh.port}`;
       else forwardHeaders.authorization = `Bearer ${options.clientMcpToken}`;
       forwardHeaders.connection = "close";
-      if (forwardBody.byteLength > 0) {
-        forwardHeaders["content-length"] = String(forwardBody.byteLength);
+      if (body.byteLength > 0) {
+        forwardHeaders["content-length"] = String(body.byteLength);
       }
 
-      const mergeBatchReplies = isBatch && localReplies.length > 0;
       const upstreamReq = http.request(
         {
           method: req.method ?? "POST",
@@ -393,55 +368,10 @@ export async function startClientMcpBridge(
           createConnection: () => tunnelStream as unknown as import("node:net").Socket,
         },
         (upstreamRes) => {
-          if (!mergeBatchReplies) {
-            const responseHeaders = { ...upstreamRes.headers };
-            delete responseHeaders["transfer-encoding"];
-            res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders);
-            upstreamRes.pipe(res);
-            return;
-          }
-
-          void (async () => {
-            try {
-              const upstreamBody = await readRequestBody(upstreamRes);
-              const status = upstreamRes.statusCode ?? 502;
-              const sessionHeader = upstreamRes.headers["mcp-session-id"];
-              const extraHeaders =
-                typeof sessionHeader === "string" && sessionHeader.length > 0
-                  ? { "mcp-session-id": sessionHeader }
-                  : undefined;
-
-              if (status === 202) {
-                sendJsonRpc(res, 200, localReplies, extraHeaders);
-                return;
-              }
-              if (status !== 200) {
-                if (res.writableEnded || res.destroyed) return;
-                const responseHeaders = { ...upstreamRes.headers };
-                delete responseHeaders["transfer-encoding"];
-                delete responseHeaders["content-length"];
-                if (upstreamBody.byteLength > 0) {
-                  responseHeaders["content-length"] = String(upstreamBody.byteLength);
-                }
-                res.writeHead(status, responseHeaders);
-                res.end(upstreamBody);
-                return;
-              }
-              const parsedUpstream = JSON.parse(upstreamBody.toString("utf8")) as unknown;
-              const upstreamReplies = Array.isArray(parsedUpstream)
-                ? parsedUpstream
-                : [parsedUpstream];
-              sendJsonRpc(res, 200, [...upstreamReplies, ...localReplies], extraHeaders);
-            } catch (err) {
-              if (!res.headersSent) {
-                sendJsonRpc(res, 502, {
-                  error: `MCP batch response error: ${err instanceof Error ? err.message : String(err)}`,
-                });
-              } else {
-                res.destroy(err instanceof Error ? err : new Error(String(err)));
-              }
-            }
-          })();
+          const responseHeaders = { ...upstreamRes.headers };
+          delete responseHeaders["transfer-encoding"];
+          res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders);
+          upstreamRes.pipe(res);
         },
       );
 
@@ -468,8 +398,8 @@ export async function startClientMcpBridge(
         }
       });
 
-      if (forwardBody.byteLength > 0) {
-        upstreamReq.write(forwardBody);
+      if (body.byteLength > 0) {
+        upstreamReq.write(body);
       }
       upstreamReq.end();
     })();
