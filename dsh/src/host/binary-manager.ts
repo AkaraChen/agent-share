@@ -130,9 +130,9 @@ function targetVersion(version?: string): string {
   return !value || value === "latest" ? DEFAULT_BINARY_VERSION : value;
 }
 
-// First runtime supporting the borrower workspace used by managed ACP entries.
+// First stable runtime supporting the borrower workspace used by managed ACP entries.
 // The release pin can advance without raising this compatibility floor.
-const MIN_RUNTIME_VERSION = "0.3.0-dev.0";
+const MIN_RUNTIME_VERSION = "0.3.0";
 const minimumVersion = parseSemver(MIN_RUNTIME_VERSION)!;
 
 function assertCompatible(version: string, source: string): void {

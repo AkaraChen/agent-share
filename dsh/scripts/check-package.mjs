@@ -17,6 +17,7 @@ assert.match(read(pkg.dsh.bundle.patch), /name: 'dsh-agent-share'/);
 assert.match(read(pkg.exports["./client"]), /id: "dsh-agent-share"/);
 const host = await import(pathToFileURL(resolve(root, pkg.main)));
 assert.equal(typeof host.apply, "function");
+assert.equal(host.DEFAULT_BINARY_VERSION, pkg.version);
 for (const entry of ["./remote", "./typert"]) await import(pathToFileURL(resolve(root, pkg.exports[entry])));
 for (const lang of ["en", "zh"]) {
   JSON.parse(read(pkg.exports["./locale/*.json"].replace("*", lang)));

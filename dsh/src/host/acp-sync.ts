@@ -1,3 +1,4 @@
+import pkg from "../../package.json" with { type: "json" };
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -527,7 +528,7 @@ function createAcpSubagentProvider(
           const { agent } = connection;
           await agent.request("initialize", {
             protocolVersion: PROTOCOL_VERSION,
-            clientInfo: { name: "dsh-agent-share", version: "0.3.0-dev.0" },
+            clientInfo: { name: "dsh-agent-share", version: pkg.version },
             clientCapabilities: {},
           });
           const { sessionId } = await agent.request("session/new", { cwd, mcpServers: [] });

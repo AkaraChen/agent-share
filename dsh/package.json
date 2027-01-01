@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-share",
-  "version": "0.3.0-dev.0",
+  "version": "0.3.0",
   "private": false,
   "license": "MIT",
   "type": "module",

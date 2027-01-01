@@ -32,6 +32,7 @@ import {
   user as userTable,
 } from "../src/db/index.ts";
 import { createAcpTestContext, type AcpTestContext } from "./acp-test-context.ts";
+import pkg from "../package.json" with { type: "json" };
 
 const tempDirs: string[] = [];
 
@@ -438,6 +439,7 @@ describe("ACP v1 extended capabilities", () => {
     });
 
     try {
+      expect(client.initRes.agentInfo).toEqual({ name: pkg.name, version: pkg.version });
       expect(client.initRes.agentCapabilities?.promptCapabilities?.embeddedContext).toBe(true);
       expect(client.initRes.agentCapabilities?.sessionCapabilities?.resume).toEqual({});
       expect(client.initRes.agentCapabilities?.sessionCapabilities?.close).toEqual({});

@@ -1,3 +1,4 @@
+import pkg from "../../package.json" with { type: "json" };
 export type RemoteAuthMode = "password" | "identity" | "device";
 export type RemoteTransportMode = "direct" | "dsh-remote-p2p";
 export type NetworkInterfaceKind =
@@ -562,4 +563,4 @@ export const ACP_ENTRY_PREFIX = "ar-";
 export const ACP_AGENT_ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 export const DEFAULT_RELEASE_BASE_URL =
   "https://github.com/AkaraChen/agent-share/releases/latest/download";
-export const DEFAULT_BINARY_VERSION = "0.3.0-dev.0";
+export const DEFAULT_BINARY_VERSION = pkg.version;

@@ -11,7 +11,7 @@
     },
     "agent-remote": {
       "name": "agent-remote",
-      "version": "0.3.0-dev.0",
+      "version": "0.3.0",
       "bin": {
         "agent-remote": "./src/cli/index.ts",
       },
@@ -88,7 +88,7 @@
     },
     "dsh": {
       "name": "dsh-agent-share",
-      "version": "0.3.0-dev.0",
+      "version": "0.3.0",
       "devDependencies": {
         "@agent-share/migrator": "workspace:*",
         "@agentclientprotocol/sdk": "^2.15.0",
