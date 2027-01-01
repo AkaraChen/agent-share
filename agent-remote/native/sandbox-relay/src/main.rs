@@ -21,6 +21,7 @@ static ACTIVE_BRIDGES: AtomicUsize = AtomicUsize::new(0);
 struct SandboxRelaySpec {
     argv: Vec<String>,
     proxy_socket_path: String,
+    seatbelt_proxy_url: Option<String>,
     mcp_socket_path: Option<String>,
     #[serde(default)]
     mcp_port: u16,
@@ -197,9 +198,13 @@ mod platform_exec {
 
 fn run(spec: SandboxRelaySpec) -> Result<i32, String> {
     let (program, args) = spec.argv.split_first().ok_or("Missing target command")?;
-    let proxy_port = start_tcp_to_unix_relay(spec.proxy_socket_path, 0)
-        .map_err(|e| format!("Failed to start proxy relay: {e}"))?;
-    let proxy_base_url = format!("http://127.0.0.1:{proxy_port}");
+    let proxy_base_url = if let Some(url) = spec.seatbelt_proxy_url {
+        url
+    } else {
+        let proxy_port = start_tcp_to_unix_relay(spec.proxy_socket_path, 0)
+            .map_err(|e| format!("Failed to start proxy relay: {e}"))?;
+        format!("http://127.0.0.1:{proxy_port}")
+    };
 
     let mut cmd = Command::new(program);
     cmd.args(args)

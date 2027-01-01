@@ -7,6 +7,7 @@ import {
   revokeSessionProxyToken,
   type SessionProxyTokenStore,
 } from "../proxy/index.ts";
+import { startSeatbeltRelay } from "./seatbelt.ts";
 import { assertHostControlDirIsolated, createIsolatedHostControlDir } from "./index.ts";
 import {
   bindSandboxedExecutable,
@@ -31,6 +32,7 @@ interface Workspace {
 }
 
 interface SandboxLaunch {
+  mcpEndpoint?: Workspace["mcpEndpoint"];
   effectiveInstallation: AvailableInstallation;
   extraEnv?: Record<string, string | null>;
 }
@@ -53,6 +55,7 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
   let controlDir: string | undefined;
   let executable: ReturnType<typeof bindSandboxedExecutable> | undefined;
   let mcpRelay: HostUnixRelay | undefined;
+  let seatbelt: ReturnType<typeof startSeatbeltRelay> | undefined;
 
   // The actual workspace is known only after the tools backend has selected it.
   // Recheck the new root before exposing it to tools on every switch.
@@ -79,11 +82,14 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
   async function releaseWorkspace() {
     const current = mcpRelay;
     mcpRelay = undefined;
+    const listener = seatbelt;
+    seatbelt = undefined;
     const previous = executable;
     executable = undefined;
     try {
       previous?.dispose();
     } finally {
+      await listener?.close();
       await current?.close();
     }
   }
@@ -98,8 +104,11 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
     resources.defer(() => { store.revoke(token); });
 
     const proxySocketPath = path.join(sessionTempDir, "proxy.sock");
-    const proxy = await startHostUnixRelay({ socketPath: proxySocketPath, targetPort: proxyServerPort });
-    resources.defer(() => proxy.close());
+    const useSeatbelt = process.platform === "darwin" && installation.via === "executable";
+    if (!useSeatbelt) {
+      const proxy = await startHostUnixRelay({ socketPath: proxySocketPath, targetPort: proxyServerPort });
+      resources.defer(() => proxy.close());
+    }
     resources.defer(releaseWorkspace);
 
     // The session lease serializes workspace changes and drains callers before disposal.
@@ -107,7 +116,9 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
       if (resources.disposed) throw new Error("Sandbox session closed.");
       if (executable || mcpRelay) throw new Error("Previous workspace is still bound.");
       const mcpPort = mcpEndpoint && Number(new URL(mcpEndpoint.url).port);
-      if (mcpPort) {
+      if (useSeatbelt) {
+        seatbelt = startSeatbeltRelay({ apiPort: proxyServerPort!, token, mcp: mcpEndpoint });
+      } else if (mcpPort) {
         mcpRelay = await startHostUnixRelay({
           socketPath: path.join(sessionTempDir, "mcp.sock"),
           targetPort: mcpPort,
@@ -123,10 +134,14 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
             extraDeniedPaths,
             spec: {
               proxySocketPath, proxySessionToken: token, agentId, provider,
+              seatbeltProxyUrl: seatbelt?.url,
               mcpSocketPath: mcpRelay?.socketPath, mcpPort, mcpToken: mcpEndpoint?.token,
             },
           });
-          return { effectiveInstallation: { ...installation, command: executable.command } };
+          return {
+            effectiveInstallation: { ...installation, command: executable.command },
+            mcpEndpoint: seatbelt?.mcpEndpoint,
+          };
         }
         // Bundled runtimes start their own child. Never pass the host key to it.
         return {

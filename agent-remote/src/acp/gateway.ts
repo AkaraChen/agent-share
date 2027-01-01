@@ -1466,7 +1466,7 @@ export async function serveAcpOverChannel(
         selectedTools: params.selectedTools,
         workspaceRoot: backend.workspaceRoot,
         effectiveInstallation: launch?.effectiveInstallation ?? admission.installation,
-        mcpEndpoint: backend.mcpEndpoint,
+        mcpEndpoint: launch?.mcpEndpoint ?? backend.mcpEndpoint,
         extraEnv: launch?.extraEnv,
         oarSession: null,
         oarDirty: true,
@@ -1873,7 +1873,7 @@ export async function serveAcpOverChannel(
             managed.clientStubDir = nextBackend.clientStubDir;
             managed.clientMcpBridge = nextBackend.clientMcpBridge;
             managed.sandboxMcpServer = nextBackend.sandboxMcpServer;
-            managed.mcpEndpoint = nextBackend.mcpEndpoint;
+            managed.mcpEndpoint = launch?.mcpEndpoint ?? nextBackend.mcpEndpoint;
             managed.effectiveInstallation = launch?.effectiveInstallation ?? admission.installation;
             managed.extraEnv = launch?.extraEnv;
             managed.oarDirty = true;

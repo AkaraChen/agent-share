@@ -47,12 +47,27 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap
+          # Ubuntu 24.04 ARM may restrict unprivileged user namespaces.
+          # Only the distro's bwrap gets the permission on this ephemeral VM.
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            cat > "$RUNNER_TEMP/ar-ci-bwrap" <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile ar-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            sudo apparmor_parser -r "$RUNNER_TEMP/ar-ci-bwrap"
+            bwrap --unshare-all --ro-bind / / true
+          fi
       - run: bun install --frozen-lockfile
       - run: bun run --cwd agent-remote compile
       - name: Probe the bundled MXC backend
         run: ./agent-remote/dist/agent-remote probe
       - name: Exercise native execution, cancellation, isolation and OAR relay
         run: bun test agent-remote/test/sandbox-platform.test.ts --timeout 60000
+      - name: Check host control directory boundaries
+        run: bun test agent-remote/test/sandbox.test.ts -t "bindSandboxedExecutable refuses|reject sandbox-writable roots"
       - name: Exercise the compiled local and SSH clients
         if: runner.os == 'Linux'
         run: bun test dsh/test/e2e-acp-stdio.test.ts -t "uses live credentials" --timeout 120000

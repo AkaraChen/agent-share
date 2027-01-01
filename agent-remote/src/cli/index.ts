@@ -113,6 +113,13 @@ const serveCommand = defineCommand({
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
 
+    // Windows may advertise WSLC/Hyperlight without the ProcessContainer
+    // backend required by this gateway. Prime the placement cache before SSH.
+    if (process.platform === "win32") {
+      const { probeSandboxCapabilities } = await import("../sandbox/index.ts");
+      probeSandboxCapabilities();
+    }
+
     const key = process.env.AGENT_REMOTE_EXTERNAL_KEY;
     const source = process.env.AGENT_REMOTE_EXTERNAL_SOURCE;
     const raw = process.env.AGENT_REMOTE_EXTERNALS;

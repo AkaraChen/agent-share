@@ -159,7 +159,11 @@ export function probeSandboxCapabilities(): SandboxCapabilities {
     }
   }
 
-  const canEnforceNoneNetwork = support.isSupported && support.availableMethods.length > 0;
+  // The v1 process request targets ProcessContainer. Other Windows backends
+  // (WSLC/Hyperlight) cannot run this request even when installed.
+  const canEnforceNoneNetwork = support.isSupported && (platform === "win32"
+    ? support.availableMethods.includes("processcontainer")
+    : support.availableMethods.length > 0);
   setCachedHostSandboxAvailable(canEnforceNoneNetwork);
 
   let canEnforcePublicOnlyNetwork = false;
@@ -837,11 +841,16 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
     const onAbort = () => {
       if (aborted) return;
       aborted = true;
-      // Give the native executor a chance to tear down its sandbox first.
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore if already exited
+      // Seatbelt children can outlive the MXC launcher. Collect and stop
+      // the tree while the parent still exists, before it can orphan them.
+      if (process.platform !== "linux" && child.pid !== undefined) {
+        void killProcessTree(child.pid, "SIGKILL");
+      } else {
+        try {
+          child.kill("SIGTERM"); // let Bubblewrap tear down its namespace
+        } catch {
+          // Already exited.
+        }
       }
 
       // Bound the wait if the executor did not exit gracefully.

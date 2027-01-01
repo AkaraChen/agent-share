@@ -23,6 +23,7 @@ import { EMBEDDED_SANDBOX_RELAY } from "./embedded-sandbox-relay.gen.ts";
 interface SandboxRelaySpecFile {
   argv: readonly string[];
   proxySocketPath: string;
+  seatbeltProxyUrl?: string;
   mcpSocketPath: string | null;
   mcpPort: number;
   mcpPath: string;
@@ -171,6 +172,8 @@ export async function startHostUnixRelay(options: {
 }
 
 export interface InsideSandboxRelayBridgeSpec {
+  /** Single session-scoped host endpoint for Seatbelt. */
+  seatbeltProxyUrl?: string;
   /** Unix socket path inside `sessionTempDir` pointing to the host StaticApiKeyProxy. */
   proxySocketPath: string;
   /** Short-lived `ar_sess_*` token for the StaticApiKeyProxy. */
@@ -216,6 +219,7 @@ function writeSandboxRelaySpec(params: {
   const payload: SandboxRelaySpecFile = {
     argv: params.argv,
     proxySocketPath: params.spec.proxySocketPath,
+    seatbeltProxyUrl: params.spec.seatbeltProxyUrl,
     mcpSocketPath: params.spec.mcpSocketPath ?? null,
     mcpPort: params.spec.mcpPort ?? 0,
     mcpPath: params.spec.mcpPath ?? "/mcp",
@@ -344,8 +348,13 @@ export function bindSandboxedExecutable(options: {
       targetArgv: [options.realCommand, ...args],
     }, command);
     try {
+      const request = buildSandboxContainerRequest(launch.request);
+      const networkProxy = options.spec.seatbeltProxyUrl;
+      if (networkProxy) {
+        request.network = { ...request.network, runtimeConfig: { networkProxy } };
+      }
       return {
-        ...prepareMxcLaunch(launch.controlDir, buildSandboxContainerRequest(launch.request)),
+        ...prepareMxcLaunch(launch.controlDir, request),
         dispose() {
           // The session retries cleanup when the binding is released. An exit
           // observer must not prevent OAR from notifying other listeners.
