@@ -277,26 +277,74 @@ describe("startClientMcpBridge security & teardown", () => {
     expect(fs.existsSync(path.join(ctx.workspaceRoot, "skipped.txt"))).toBe(false);
   });
 
-  test("gates id-less notification-style tools/call in batch and rejects malformed JSON fail-closed", async () => {
+  test("ignores id-less tools/call notifications (including Bash when allowed) matching OAR semantics and rejects malformed JSON fail-closed", async () => {
     const requestedTools: string[] = [];
+    const delegatedCommands: string[] = [];
     const ctx = await setupBridgeWithRealWorkspaceMcp({
       authorizeToolCall: async (req) => {
         requestedTools.push(req.toolName);
-        return { allowed: false, reason: "Denied notification call" };
+        return { allowed: true };
+      },
+      executeBash: async (req) => {
+        delegatedCommands.push(req.command);
+        return { text: "should-not-run", isError: false };
       },
     });
 
-    const notifResp = await postMcp(ctx.bridge, [
+    // Single id-less Bash notification: OAR ignores it, so bridge must not invoke executeBash.
+    const singleNotifResp = await postMcp(ctx.bridge, {
+      jsonrpc: "2.0",
+      method: "tools/call",
+      params: { name: "Bash", arguments: { command: "echo single-notif > single-notif.txt" } },
+    });
+    expect(singleNotifResp.status).toBe(202);
+
+    // Batch of id-less / id:null notifications: must not run executeBash or open tunnel.
+    const batchNotifResp = await postMcp(ctx.bridge, [
       {
         jsonrpc: "2.0",
+        method: "tools/call",
+        params: { name: "Bash", arguments: { command: "echo batch-notif > batch-notif.txt" } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: null,
         method: "tools/call",
         params: { name: "Write", arguments: { path: "notif.txt", content: "nope" } },
       },
     ]);
-    expect(notifResp.status).toBe(202);
-    expect(requestedTools).toEqual(["Write"]);
+    expect(batchNotifResp.status).toBe(202);
+    expect(requestedTools).toEqual([]);
+    expect(delegatedCommands).toEqual([]);
     expect(ctx.reverseOpenCount).toBe(0);
+    expect(fs.existsSync(path.join(ctx.workspaceRoot, "single-notif.txt"))).toBe(false);
+    expect(fs.existsSync(path.join(ctx.workspaceRoot, "batch-notif.txt"))).toBe(false);
     expect(fs.existsSync(path.join(ctx.workspaceRoot, "notif.txt"))).toBe(false);
+
+    // Mixed batch: Read with valid id runs; id-less Bash notification is ignored.
+    const mixedNotifResp = await postMcp(ctx.bridge, [
+      {
+        jsonrpc: "2.0",
+        id: "r1",
+        method: "tools/call",
+        params: { name: "Read", arguments: { path: "hello.txt" } },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "tools/call",
+        params: { name: "Bash", arguments: { command: "echo mixed-notif > mixed-notif.txt" } },
+      },
+    ]);
+    expect(mixedNotifResp.status).toBe(200);
+    const mixedReplies = (await mixedNotifResp.json()) as Array<{
+      id: string;
+      result: { content: Array<{ text: string }> };
+    }>;
+    expect(mixedReplies).toHaveLength(1);
+    expect(mixedReplies[0]?.id).toBe("r1");
+    expect(mixedReplies[0]?.result.content[0]?.text).toContain("hello-workspace");
+    expect(delegatedCommands).toEqual([]);
+    expect(fs.existsSync(path.join(ctx.workspaceRoot, "mixed-notif.txt"))).toBe(false);
 
     const badJsonResp = await postMcp(ctx.bridge, null, "{not-json");
     expect(badJsonResp.status).toBe(400);
@@ -308,6 +356,52 @@ describe("startClientMcpBridge security & teardown", () => {
     const emptyBatchBody = (await emptyBatchResp.json()) as { error: { code: number } };
     expect(emptyBatchBody.error.code).toBe(-32600);
 
+    expect(ctx.reverseOpenCount).toBe(1);
+  });
+
+  test("returns HTTP 503 and skips execution if abortInFlight() fires while reading the HTTP request body", async () => {
+    let authCalls = 0;
+    let bashCalls = 0;
+    const ctx = await setupBridgeWithRealWorkspaceMcp({
+      authorizeToolCall: async () => {
+        authCalls += 1;
+        return { allowed: true };
+      },
+      executeBash: async () => {
+        bashCalls += 1;
+        return { text: "should-not-run", isError: false };
+      },
+    });
+
+    const payload = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "Bash", arguments: { command: "echo should-not-run" } },
+    });
+    const splitAt = Math.floor(payload.length / 2);
+    const firstHalf = payload.slice(0, splitAt);
+    const secondHalf = payload.slice(splitAt);
+
+    const rawResponse = await new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const socket = net.connect({ host: "127.0.0.1", port: ctx.bridge.port }, () => {
+        socket.write(
+          `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${ctx.bridge.port}\r\nAuthorization: Bearer ${ctx.bridge.token}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(payload, "utf8")}\r\n\r\n${firstHalf}`,
+        );
+        setTimeout(() => {
+          ctx.bridge.abortInFlight();
+          socket.write(secondHalf);
+        }, 40);
+      });
+      socket.on("data", (chunk) => chunks.push(chunk));
+      socket.once("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      socket.once("error", reject);
+    });
+
+    expect(rawResponse.startsWith("HTTP/1.1 503")).toBe(true);
+    expect(authCalls).toBe(0);
+    expect(bashCalls).toBe(0);
     expect(ctx.reverseOpenCount).toBe(0);
   });
 

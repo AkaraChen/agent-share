@@ -161,17 +161,30 @@ export async function startClientMcpBridge(
         res.writeHead(404).end();
         return;
       }
+
+      // Capture the current abort signal BEFORE awaiting readRequestBody() so an
+      // abortInFlight() during body reads aborts this request instead of letting it
+      // inherit the newly rotated controller afterward.
+      const signal = activeAbortController.signal;
       let body: Buffer;
       try {
         body = await readRequestBody(req);
       } catch (err) {
+        if (signal.aborted || closed) {
+          sendJsonRpc(res, 503, { error: "MCP request aborted" });
+          return;
+        }
         sendJsonRpc(res, 413, {
           error: err instanceof Error ? err.message : "Failed to read request body",
         });
         return;
       }
 
-      const signal = activeAbortController.signal;
+      if (signal.aborted || closed) {
+        sendJsonRpc(res, 503, { error: "MCP request aborted" });
+        return;
+      }
+
       let forwardBody = body;
       let isBatch = false;
       const localReplies: Array<Record<string, unknown>> = [];
@@ -215,6 +228,12 @@ export async function startClientMcpBridge(
             continue;
           }
 
+          // Match @botiverse/oar serveMcpTools semantics: tools/call notifications
+          // without a string or number JSON-RPC id are ignored and must not run tools.
+          if (!toolCall.hasId) {
+            continue;
+          }
+
           if (options.authorizeToolCall && isDestructiveWorkspaceTool(toolCall.toolName)) {
             let decision: { allowed: true } | { allowed: false; reason?: string };
             try {
@@ -239,16 +258,14 @@ export async function startClientMcpBridge(
             if (!decision.allowed) {
               const denialText =
                 decision.reason || `Tool "${toolCall.toolName}" was rejected by the user.`;
-              if (toolCall.hasId || !isBatch) {
-                localReplies.push({
-                  jsonrpc: "2.0",
-                  id: toolCall.id,
-                  result: {
-                    isError: true,
-                    content: [{ type: "text", text: denialText }],
-                  },
-                });
-              }
+              localReplies.push({
+                jsonrpc: "2.0",
+                id: toolCall.id,
+                result: {
+                  isError: true,
+                  content: [{ type: "text", text: denialText }],
+                },
+              });
               continue;
             }
           }
@@ -279,16 +296,14 @@ export async function startClientMcpBridge(
               return;
             }
             if (delegated !== null) {
-              if (toolCall.hasId || !isBatch) {
-                localReplies.push({
-                  jsonrpc: "2.0",
-                  id: toolCall.id,
-                  result: {
-                    isError: delegated.isError,
-                    content: [{ type: "text", text: delegated.text }],
-                  },
-                });
-              }
+              localReplies.push({
+                jsonrpc: "2.0",
+                id: toolCall.id,
+                result: {
+                  isError: delegated.isError,
+                  content: [{ type: "text", text: delegated.text }],
+                },
+              });
               continue;
             }
           }

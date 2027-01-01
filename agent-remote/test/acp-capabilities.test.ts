@@ -847,4 +847,106 @@ describe("ACP v1 extended capabilities", () => {
       dbCtx.sqlite.close();
     }
   });
+
+  it("kills and releases a late ACP terminal if session/cancel arrives while terminal/create is pending", async () => {
+    const terminalCalls: string[] = [];
+    const createStarted = Promise.withResolvers<void>();
+    const releaseCreate = Promise.withResolvers<void>();
+    const terminalReleased = Promise.withResolvers<void>();
+
+    const runtime = createCapabilitiesMockRuntime({
+      id: "caps-term-late-cancel",
+      onPrompt: async ({ input, emitText, mcpUrl, mcpToken }) => {
+        try {
+          const rpcRes = await fetch(mcpUrl!, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${mcpToken}`,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: {
+                name: "Bash",
+                arguments: { command: input },
+              },
+            }),
+          });
+          emitText(await rpcRes.text());
+        } catch {
+          emitText("aborted");
+        }
+      },
+    });
+
+    const { dbCtx, user } = createTestDbAndUser();
+    const dataDir = createTempDir("ar-caps-term-cancel-");
+    const workDir = createTempDir("ar-caps-term-cancel-work-");
+
+    const client = await connectClient({
+      runtime,
+      dbCtx,
+      user,
+      dataDir,
+      localMode: { allowHome: true },
+      tools: "client",
+      enableClientTerminal: true,
+      clientCapabilities: { terminal: true },
+      terminalHandlers: {
+        create: async (params) => {
+          terminalCalls.push(`create:${params.command}`);
+          createStarted.resolve();
+          await releaseCreate.promise;
+          return { terminalId: "term_late_1" };
+        },
+        waitForExit: async (params) => {
+          terminalCalls.push(`wait:${params.terminalId}`);
+          return { exitCode: 0 };
+        },
+        kill: async (params) => {
+          terminalCalls.push(`kill:${params.terminalId}`);
+          return {};
+        },
+        release: async (params) => {
+          terminalCalls.push(`release:${params.terminalId}`);
+          terminalReleased.resolve();
+          return {};
+        },
+      },
+    });
+
+    try {
+      const { sessionId } = await client.clientConn.request("session/new", {
+        cwd: workDir,
+        mcpServers: [],
+      });
+
+      const promptPromise = client.clientConn.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: "sleep 30" }],
+      });
+
+      await createStarted.promise;
+      await client.clientConn.notify("session/cancel", { sessionId });
+      // Allow the cancelled MCP request to close and abort serveMcpTools's signal
+      // before terminal/create finishes returning the late terminalId.
+      await Bun.sleep(50);
+      releaseCreate.resolve();
+
+      await terminalReleased.promise;
+      const promptRes = await promptPromise;
+      expect(promptRes.stopReason).toBe("cancelled");
+      expect(terminalCalls).toEqual([
+        "create:sleep 30",
+        "kill:term_late_1",
+        "release:term_late_1",
+      ]);
+    } finally {
+      await client.close();
+      dbCtx.sqlite.close();
+    }
+  });
 });
