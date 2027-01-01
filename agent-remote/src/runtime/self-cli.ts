@@ -3,7 +3,7 @@ import { isBundledRuntime } from "./native-assets.ts";
 
 /**
  * Resolves how to invoke an internal hidden subcommand of `agent-remote`
- * (`__sandbox-exec`, `__mcp-remote`, etc.) in both:
+ * (for example `__mcp-remote`) in both:
  * - compiled single-file `$bunfs` binaries (`process.execPath <subcommand> ...`)
  * - development / test runs (`bun <repo>/src/cli/index.ts <subcommand> ...`)
  */

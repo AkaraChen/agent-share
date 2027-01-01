@@ -1,0 +1,20 @@
+diff --git a/dist/v1/index.js b/dist/v1/index.js
+--- a/dist/v1/index.js
++++ b/dist/v1/index.js
+@@ -1,5 +1,5 @@
+ // Copyright (c) Microsoft Corporation.
+ // Licensed under the MIT License.
+-export { spawn, spawnWithPty, spawnWithExtendedOptions, run, } from './container.js';
++export { prepareContainerRequest, spawn, spawnWithPty, spawnWithExtendedOptions, run, } from './container.js';
+ export { MxcProcess } from './container-process.js';
+ export { MxcPtyProcess } from './mxc-pty-process.js';
+diff --git a/dist/v1/index.d.ts b/dist/v1/index.d.ts
+--- a/dist/v1/index.d.ts
++++ b/dist/v1/index.d.ts
+@@ -11,5 +11,5 @@
+ export type { Containment, FilesystemPolicy, NetworkPolicy, UiPolicy, } from './types.js';
+ export type { RunOptions, SpawnOptions, SpawnWithPtyOptions, SpawnStdio, SpawnExtendedOptions, ProvisionOptions, StartOptions, StopOptions, DeprovisionOptions, SpawnInContainerOptions, RunInContainerOptions, SpawnInContainerWithPtyOptions, } from './operation-options.js';
+-export { spawn, spawnWithPty, spawnWithExtendedOptions, run, } from './container.js';
++export { prepareContainerRequest, spawn, spawnWithPty, spawnWithExtendedOptions, run, } from './container.js';
+ export { MxcProcess } from './container-process.js';
+ export type { WaitResult } from './container-process.js';

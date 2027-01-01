@@ -18,7 +18,7 @@ import {
   type NetworkPolicy,
   type PlatformSupport,
 } from "@microsoft/mxc-sdk/v1";
-import type { SandboxExecConfig } from "../engine/sandbox-exec-runner.ts";
+import { prepareMxcLaunch } from "./mxc.ts";
 import type { AgentPlacement } from "../contracts/index.ts";
 import { startAntiLanProxy, type AntiLanProxyServer } from "../network/anti-lan-proxy.ts";
 import { getForbiddenEgressCidrs } from "../network/ip-guard.ts";
@@ -26,7 +26,6 @@ import {
   ensureKoffiAddonExtracted,
   ensureNativeAssetsExtracted,
 } from "../runtime/native-assets.ts";
-import { buildSelfCliInvocation } from "../runtime/self-cli.ts";
 import { killProcessTree } from "../tools/workspace-path.ts";
 
 export type SandboxNetworkMode = "none" | "public-only";
@@ -160,7 +159,11 @@ export function probeSandboxCapabilities(): SandboxCapabilities {
     }
   }
 
-  const canEnforceNoneNetwork = support.isSupported && support.availableMethods.length > 0;
+  // The v1 process request targets ProcessContainer. Other Windows backends
+  // (WSLC/Hyperlight) cannot run this request even when installed.
+  const canEnforceNoneNetwork = support.isSupported && (platform === "win32"
+    ? support.availableMethods.includes("processcontainer")
+    : support.availableMethods.length > 0);
   setCachedHostSandboxAvailable(canEnforceNoneNetwork);
 
   let canEnforcePublicOnlyNetwork = false;
@@ -254,10 +257,33 @@ function safeRealpath(targetPath: string): string {
   }
 }
 
+function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const trailing: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const realAncestor = fs.realpathSync(cursor);
+      return trailing.length > 0
+        ? path.join(realAncestor, ...trailing.reverse())
+        : realAncestor;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      trailing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 function isSameOrAncestorPath(ancestor: string, descendant: string): boolean {
   if (ancestor === descendant) return true;
   const prefix = ancestor.endsWith(path.sep) ? ancestor : `${ancestor}${path.sep}`;
   return descendant.startsWith(prefix);
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  return isSameOrAncestorPath(a, b) || isSameOrAncestorPath(b, a);
 }
 
 function getEffectiveHomeDirs(): string[] {
@@ -313,6 +339,69 @@ export function isBroadHostDirectory(candidate: string): boolean {
   }
 
   return false;
+}
+
+/**
+ * Ensures `controlDir` is not a broad host directory and does not overlap
+ * (directly or via symlinks) any sandbox-writable root, then creates it `0o700`.
+ */
+export function assertHostControlDirIsolated(
+  controlDir: string,
+  forbiddenRoots: readonly string[],
+): string {
+  const resolvedControl = path.resolve(controlDir);
+  if (isBroadHostDirectory(resolvedControl)) {
+    throw new Error(
+      `Host sandbox controlDir "${resolvedControl}" must not be a broad host directory.`,
+    );
+  }
+  const realControl = canonicalizePath(resolvedControl);
+  for (const root of forbiddenRoots) {
+    const resolvedRoot = path.resolve(root);
+    const realRoot = canonicalizePath(resolvedRoot);
+    if (pathsOverlap(resolvedControl, resolvedRoot) || pathsOverlap(realControl, realRoot)) {
+      throw new Error(
+        `Host sandbox controlDir "${resolvedControl}" must not overlap sandbox-writable path "${resolvedRoot}".`,
+      );
+    }
+  }
+  fs.mkdirSync(resolvedControl, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    fs.chmodSync(resolvedControl, 0o700);
+  }
+  return resolvedControl;
+}
+
+/**
+ * Creates a `0o700` host-only control directory under `os.tmpdir()` and verifies
+ * it cannot fall inside any sandbox-writable root (e.g. when `workspaceRoot` or
+ * `sessionTempDir` is or encloses `os.tmpdir()`).
+ */
+export function createIsolatedHostControlDir(
+  prefix: string,
+  forbiddenRoots: readonly string[],
+): string {
+  const resolvedTmp = path.resolve(os.tmpdir());
+  const realTmp = canonicalizePath(resolvedTmp);
+  for (const root of forbiddenRoots) {
+    const resolvedRoot = path.resolve(root);
+    const realRoot = canonicalizePath(resolvedRoot);
+    if (
+      isSameOrAncestorPath(resolvedRoot, resolvedTmp) ||
+      isSameOrAncestorPath(realRoot, realTmp)
+    ) {
+      throw new Error(
+        `Host sandbox control directory under "${resolvedTmp}" would overlap sandbox-writable path "${resolvedRoot}".`,
+      );
+    }
+  }
+  const dir = fs.mkdtempSync(path.join(resolvedTmp, prefix));
+  try {
+    return assertHostControlDirIsolated(dir, forbiddenRoots);
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 /**
@@ -688,8 +777,8 @@ export async function spawnInSandbox(
 
 /**
  * Runs a command to completion inside an MXC sandbox and captures stdout/stderr/exitCode.
- * Uses `mxc.spawn` when an `AbortSignal` is supplied so cancellation kills the sandbox
- * process immediately; otherwise delegates directly to `mxc.run`.
+ * For cancellable calls Bun owns the pipes to the native MXC executor.
+ * Without cancellation the SDK captures the output in process.
  */
 export async function runInSandbox(options: SandboxExecutionOptions): Promise<ExecutionResult> {
   ensureNativeAssetsExtracted();
@@ -705,6 +794,7 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
   fs.mkdirSync(sessionTempDir, { recursive: true, mode: 0o700 });
 
   let managedProxy: AntiLanProxyServer | null = null;
+  let hostConfigDir: string | undefined;
   let proxyUrl = options.proxyUrl;
 
   try {
@@ -714,43 +804,26 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
       proxyUrl = managedProxy.url;
     }
 
-    const request = buildSandboxContainerRequest({
+    if (!options.signal) {
+      return await mxcRun(buildSandboxContainerRequest({ ...options, sessionTempDir, proxyUrl }));
+    }
+    // MXC's native stdio handles expect Node streams. Use the same policy with
+    // normal child_process pipes under Bun and keep the config host-only.
+    hostConfigDir = createIsolatedHostControlDir("agent-remote-exec-", [
+      options.workspaceRoot,
+      sessionTempDir,
+    ]);
+    const invocation = prepareMxcLaunch(hostConfigDir, buildSandboxContainerRequest({
       ...options,
       sessionTempDir,
       proxyUrl,
-    });
-
-    if (!options.signal) {
-      return await mxcRun(request);
-    }
-
-    // When an AbortSignal is provided, run via our hidden `__sandbox-exec`
-    // (which invokes `@microsoft/mxc-sdk/v1` `spawnWithExtendedOptions(..., { stdio: "inherit" })`)
-    // so aborting genuinely kills the sandboxed process tree and waits for exit
-    // BEFORE `finally` removes `sessionTempDir`.
-    const configPath = path.join(sessionTempDir, `run-sandbox-${process.pid}-${Date.now()}.json`);
-    fs.writeFileSync(
-      configPath,
-      JSON.stringify({
-        command: options.command,
-        workspaceRoot: path.resolve(options.workspaceRoot),
-        workingDirectory: options.workingDirectory
-          ? path.resolve(options.workingDirectory)
-          : path.resolve(options.workspaceRoot),
-        sessionTempDir: path.resolve(sessionTempDir),
-        networkMode,
-        // The child rebuilds the policy. Forward the resolved URL, including
-        // the macOS proxy owned by this process until the command exits.
-        proxyUrl,
-        timeoutMs: options.timeoutMs,
-        extraEnv: options.extraEnv,
-        extraReadonlyPaths: options.extraReadonlyPaths ? [...options.extraReadonlyPaths] : undefined,
-        extraDeniedPaths: options.extraDeniedPaths ? [...options.extraDeniedPaths] : undefined,
-      } satisfies SandboxExecConfig),
-      { mode: 0o600 },
-    );
-
-    const invocation = buildSelfCliInvocation("__sandbox-exec", ["--config", configPath]);
+      // Leave MXC a backstop if the parent is lost. The parent reports an
+      // ordinary deadline as exit 124 before MXC returns a generic failure.
+      timeoutMs: options.timeoutMs && options.timeoutMs > 0
+        ? options.timeoutMs + 1000 : options.timeoutMs,
+      extraDeniedPaths: [...(options.extraDeniedPaths ?? []), hostConfigDir],
+    }));
+    if (options.signal.aborted) throw new Error("Sandbox execution aborted before launch.");
     const isPosix = process.platform !== "win32";
     const child = spawnChild(invocation.command, invocation.args, {
       detached: isPosix,
@@ -763,18 +836,24 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
     child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
     let aborted = false;
+    let timedOut = false;
     let fallbackKillTimer: ReturnType<typeof setTimeout> | null = null;
     const onAbort = () => {
+      if (aborted) return;
       aborted = true;
-      // 1. Send SIGTERM first so `__sandbox-exec` runs its signal handler and calls
-      //    MXC native `proc.kill()` + `proc.dispose()` (handles `--new-session` bwrap cleanly).
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore if already exited
+      // Seatbelt children can outlive the MXC launcher. Collect and stop
+      // the tree while the parent still exists, before it can orphan them.
+      if (process.platform !== "linux" && child.pid !== undefined) {
+        void killProcessTree(child.pid, "SIGKILL");
+      } else {
+        try {
+          child.kill("SIGTERM"); // let Bubblewrap tear down its namespace
+        } catch {
+          // Already exited.
+        }
       }
 
-      // 2. Bounded 150ms fallback in case `__sandbox-exec` did not exit gracefully.
+      // Bound the wait if the executor did not exit gracefully.
       fallbackKillTimer = setTimeout(() => {
         if (child.exitCode === null && child.pid !== undefined) {
           void killProcessTree(child.pid, "SIGKILL").finally(() => {
@@ -794,6 +873,15 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
     };
     options.signal.addEventListener("abort", onAbort, { once: true });
 
+    // MXC's CLI reports its own timeouts as a generic backend failure. Own the
+    // deadline here too, so a tool timeout stays distinct from a normal exit.
+    const deadline = options.timeoutMs && options.timeoutMs > 0
+      ? setTimeout(() => {
+          if (aborted || child.exitCode !== null || child.signalCode !== null) return;
+          timedOut = true;
+          onAbort();
+        }, options.timeoutMs)
+      : undefined;
     const exitCode = await new Promise<number | null>((resolve, reject) => {
       let settled = false;
       const done = (code: number | null) => {
@@ -817,32 +905,31 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
       });
       child.once("close", (code) => done(code));
     }).finally(() => {
+      clearTimeout(deadline);
       if (fallbackKillTimer !== null) {
         clearTimeout(fallbackKillTimer);
         fallbackKillTimer = null;
       }
       options.signal?.removeEventListener("abort", onAbort);
-      try {
-        fs.unlinkSync(configPath);
-      } catch {
-        // Ignore
-      }
     });
 
-    if (aborted) {
+    if (aborted && !timedOut) {
       throw new Error("Sandbox execution aborted.");
     }
 
     return {
       stdout: Buffer.concat(stdoutChunks).toString("utf8"),
       stderr: Buffer.concat(stderrChunks).toString("utf8"),
-      exitCode: exitCode ?? 1,
-      timedOut: exitCode === 124,
+      exitCode: timedOut ? 124 : exitCode ?? 1,
+      timedOut,
       warnings: [],
     };
   } finally {
     if (managedProxy) {
       await managedProxy.close().catch(() => {});
+    }
+    if (hostConfigDir) {
+      fs.rmSync(hostConfigDir, { recursive: true, force: true });
     }
     if (createdTempDir) {
       fs.rmSync(sessionTempDir, { recursive: true, force: true });

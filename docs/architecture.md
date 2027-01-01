@@ -93,7 +93,7 @@ flowchart LR
 - **宿主机 Agent ↔ 客户端工具**：服务端桥接经 `ssh2` 反向连回客户端 HTTP MCP，写与执行操作先弹 ACP 审批。
 - **宿主机 Agent ↔ 沙盒工具**：服务端在 MXC 隔离目录起 HTTP MCP，经本地回环给 Agent 调 6 工具。
 - **仅认 stdio 的 CLI ↔ HTTP MCP**：经内置 `__mcp-remote --no-oauth` 子命令把 HTTP MCP 桥接为 stdio。
-- **宿主机凭据 ↔ 沙盒 Agent**：Rust N-API 静默抽宿主机静态 Key（跳过 OAuth），仅把假 Token 经 UDS 送进沙盒。
+- **宿主机凭据 ↔ 沙盒 Agent**：Rust N-API 静默抽宿主机静态 Key（跳过 OAuth），只把会话令牌交给沙盒，模型请求经受限中继发往宿主机代理。
 - **沙盒 Agent ↔ 模型厂商**：断网沙盒经 UDS 连宿主机 `hono/proxy`，校验非内网并换真 Key 透传 SSE 流。
 - **Web 前端 ↔ 控制面后端**：前端用 `hc<AppType>` 调 Hono RPC，Cookie 走 Better-Auth，与 SSH 共用用户表。
 - **单二进制 ↔ 内嵌资产**：构建期内嵌前端、SQL 迁移、MXC 与 Rust N-API，运行时从 `$bunfs` 自释放。
@@ -160,8 +160,22 @@ DSH 通过 `agents` 和 `remote-agents` 的 `--json --catalog` 获取可用 Agen
 |---|---|---|
 | `outside`（宿主机） | `client`（用户本机） | 订阅态与 API Key 均可用；服务端在空桩目录跑 Agent，工具经 SSH 反向调用户本机 MCP |
 | `outside`（宿主机） | `sandbox`（服务端沙盒） | 订阅态与 API Key 均可用；Agent 跑宿主机，工具在服务端 MXC 沙盒工作区执行 |
-| `inside`（服务端沙盒） | `client`（用户本机） | 仅宿主机存在静态 API Key 时开放；断网沙盒经 UDS 分别接 `hono/proxy` 与客户端 MCP |
-| `inside`（服务端沙盒） | `sandbox`（服务端沙盒） | 仅宿主机存在静态 API Key 时开放；Agent 与工具均在 MXC 沙盒内运行，模型流量经 UDS 反代出站 |
+| `inside`（服务端沙盒） | `client`（用户本机） | 仅宿主机存在静态 API Key 时开放；沙盒经会话中继连接模型代理与客户端 MCP |
+| `inside`（服务端沙盒） | `sandbox`（服务端沙盒） | 仅宿主机存在静态 API Key 时开放；Agent 与工具均在 MXC 沙盒内运行，模型流量经会话中继反代出站 |
+
+### 沙盒会话的资源归属
+
+[ACP 网关](../agent-remote/src/acp/gateway.ts)持有通用会话临时目录，用于图片和 MCP 令牌文件。选择 `inside` 时，网关把这个目录借给[沙盒会话](../agent-remote/src/sandbox/session.ts)作为可写的 `HOME` 和 `TMPDIR`。沙盒模块管理会话代理令牌、套接字中继和宿主机控制目录。切换工具位置时，先停止旧 Agent 并释放工作区中继，再绑定新工作区。会话关闭时先释放沙盒，最后清理通用临时目录。
+
+OAR 在启动前才确定模型、恢复会话和 MCP 参数。[沙盒模块](../agent-remote/src/sandbox/relay.ts)为当前工作区注册一次启动回调，用不可执行的临时目录作为标识。OAR 凑齐参数后通过回调取得 MXC 原生执行器及配置路径，直接启动并管理子进程。切换工作区时注销回调，过期标识无法启动宿主机 Agent。可取消的 Bash 也直接启动同一执行器。两条路径都无需再次启动 `agent-remote`，也不生成 shell 启动脚本。
+
+每次启动都在独立控制目录写入配置，校验路径及其真实指向，拒绝与可写目录重叠。MXC 配置留在宿主机，沙盒只读挂载中继所需的单个配置文件，不创建目录软链接。Agent 参数按数组传给 Rust 中继，参数中的路径不会自动获得挂载权限。退出、取消或启动失败时清理本次配置。
+
+Linux 的 Bubblewrap 有独立的回环网络，Rust 中继在沙盒内监听，通过会话专用的 Unix 套接字连接宿主机。macOS 的 Seatbelt 与宿主机共用回环网络，不允许在断网沙盒里启动监听器。[会话中继](../agent-remote/src/sandbox/seatbelt.ts)在宿主机绑定一个随机回环端口，MXC 只允许 Agent 访问这个端口。中继按会话令牌转发模型请求，按工作区凭据转发 MCP 请求，不跟随重定向。切换工作区时关闭旧监听器。普通沙盒命令不会获得这项网络许可。
+
+Windows 的原生进程后端需要 ProcessContainer。探测到 WSLC 或 Hyperlight 无法证明这条执行路径可用。[跨平台测试](../.github/workflows/sandbox.yml)会实际调用执行器。Windows 运行器未启用 PSEC 时，检查执行器拒绝启动、工作区没有写入，并在报告中标记未运行的正向测试。显式请求 `inside` 失败后不会改用宿主机重试。
+
+这里依赖两处固定版本的[依赖补丁](../patches)。OAR 在创建子进程前接受启动回调，MXC SDK 导出自身的请求转换函数。升级依赖时须复验标准输入输出、退出码、取消和控制文件隔离。
 
 ## 外部成员的授权边界
 

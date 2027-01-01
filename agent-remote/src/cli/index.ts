@@ -114,6 +114,13 @@ const serveCommand = defineCommand({
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
 
+    // Windows may advertise WSLC/Hyperlight without the ProcessContainer
+    // backend required by this gateway. Prime the placement cache before SSH.
+    if (process.platform === "win32") {
+      const { probeSandboxCapabilities } = await import("../sandbox/index.ts");
+      probeSandboxCapabilities();
+    }
+
     const key = process.env.AGENT_REMOTE_EXTERNAL_KEY;
     const source = process.env.AGENT_REMOTE_EXTERNAL_SOURCE;
     const raw = process.env.AGENT_REMOTE_EXTERNALS;
@@ -617,6 +624,7 @@ const agentsCommand = defineCommand({
       return;
     }
     const { probeSandboxCapabilities } = await import("../sandbox/index.ts");
+    const sandbox = probeSandboxCapabilities();
     const agents = buildAdminAgentList(
       probed,
       {
@@ -624,8 +632,9 @@ const agentsCommand = defineCommand({
         publicSshHost: "",
         updatedAt: new Date(),
       },
+      undefined,
+      sandbox.canEnforceNoneNetwork,
     );
-    const sandbox = probeSandboxCapabilities();
 
     if (args.json) {
       process.stdout.write(`${JSON.stringify({ agents, sandbox })}\n`);
@@ -837,14 +846,6 @@ if (import.meta.main) {
     }
     process.exit(0);
   }
-  if (internalCmd === "__sandbox-exec") {
-    ensureNativeAssetsExtracted();
-    await ensureKoffiAddonExtracted();
-    const { runHiddenSandboxExec } = await import("../engine/sandbox-exec-runner.ts");
-    const exitCode = await runHiddenSandboxExec(process.argv.slice(3));
-    process.exit(exitCode);
-  }
-
   if (internalCmd === "__mcp-remote") {
     const rawSubArgs = process.argv.slice(3);
     const subArgs: string[] = [];
