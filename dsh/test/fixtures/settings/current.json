@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "binaryVersion": "0.3.0-dev.0",
+  "binaryVersion": "0.3.0",
   "releaseBaseUrl": "https://github.com/AkaraChen/agent-share/releases/latest/download",
   "localServer": {
     "enabled": false,
@@ -17,9 +17,9 @@
       "name": "West",
       "enabled": false,
       "host": "west.example.invalid",
-      "port": 2205,
       "username": "alice",
       "authMode": "password",
+      "port": 2205,
       "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
       "agents": [
         {

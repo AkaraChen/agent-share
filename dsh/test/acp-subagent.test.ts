@@ -3,6 +3,7 @@ import { agent, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import { PassThrough, Readable, Writable } from "node:stream";
 import { AcpAdapterSynchronizer } from "../src/host/acp-sync.ts";
 import type { SubagentProvider } from "../src/shared/types.ts";
+import pkg from "../package.json" with { type: "json" };
 
 for (const mode of ["approve", "cancel", "exit"] as const) {
   it(`uses the SDK for the subagent permission round trip (${mode})`, async () => {
@@ -26,7 +27,10 @@ for (const mode of ["approve", "cancel", "exit"] as const) {
       subprocess: { spawn: () => ({ stdin, stdout, stderr, done: new Promise(() => {}), terminate }) },
     });
     const peer = agent({ name: "test-agent" })
-      .onRequest("initialize", async () => ({ protocolVersion: PROTOCOL_VERSION, agentCapabilities: {} }))
+      .onRequest("initialize", async ({ params }) => {
+        expect(params.clientInfo).toEqual({ name: pkg.name, version: pkg.version });
+        return { protocolVersion: PROTOCOL_VERSION, agentCapabilities: {} };
+      })
       .onRequest("session/new", async () => ({ sessionId: "one" }))
       .onRequest("session/prompt", async ({ client }) => {
         if (mode === "exit") {

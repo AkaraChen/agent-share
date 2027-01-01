@@ -60,6 +60,10 @@ for (const [label, source] of fixtures) {
     if (prior.binaryPath) {
       expect(settings).toMatchObject({ binaryPath: prior.binaryPath, binaryVersion: prior.binaryVersion });
     }
+    if (label === "0.2.4" || label === "current") {
+      expect(settings.binaryVersion).toBe(DEFAULT_BINARY_VERSION);
+      expect(snapshot.binary.version).toBe(DEFAULT_BINARY_VERSION);
+    }
     const secondCard = prior.remoteServers[1];
     if (secondCard?.transport === "dsh-remote-p2p") {
       expect(other).toMatchObject({ authMode: "device", dshRemoteDeviceId: secondCard.dshRemoteDeviceId });
@@ -90,10 +94,22 @@ for (const [label, source] of fixtures) {
       await second.rpc.updateLocalServer({ sshPort: 2302 });
       const saved = JSON.parse(readFileSync(file, "utf8"));
       expect(saved).toMatchObject({ schemaVersion: settingsMigrator.version, localServer: { sshPort: 2302 } });
+      expect(saved.binaryVersion).toBe(settings.binaryVersion);
       expect(saved.remoteServers).toEqual(settings.remoteServers);
     } finally { await second.dispose(); }
   });
 }
+
+it("upgrades the 0.3.0 development pin on an already migrated file only when saved", () => {
+  const source = JSON.stringify({ ...JSON.parse(fixtures.get("current")!), binaryVersion: "0.3.0-dev.0" });
+  const { file } = seed(source);
+  const settings = openPluginSettings(file);
+  expect(settings.initial.binaryVersion).toBe(DEFAULT_BINARY_VERSION);
+  expect(readFileSync(file, "utf8")).toBe(source);
+  settings.save(settings.initial);
+  expect(JSON.parse(readFileSync(file, "utf8")).binaryVersion).toBe(DEFAULT_BINARY_VERSION);
+  expect(openPluginSettings(file).initial).toEqual(settings.initial);
+});
 
 it("keeps injected defaults and runtime upgrades out of a structural migration", () => {
   const { file } = seed('{"localServer":{"enabled":true},"binaryVersion":"0.2.2"}');

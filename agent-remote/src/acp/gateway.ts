@@ -1,3 +1,4 @@
+import pkg from "../../package.json" with { type: "json" };
 import { dshRoutes, type DshRoute } from "../engine/dsh-mcp.ts";
 import { startLocalMcpRouter } from "../engine/mcp-bridge.ts";
 import * as crypto from "node:crypto";
@@ -1730,7 +1731,7 @@ export async function serveAcpOverChannel(
         },
         agentInfo: {
           name: "agent-remote",
-          version: "0.3.0-dev.0",
+          version: pkg.version,
         },
       };
     })

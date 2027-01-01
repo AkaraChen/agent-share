@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import pkg from "../../package.json" with { type: "json" };
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as clack from "@clack/prompts";
@@ -794,7 +795,7 @@ const netInterfacesCommand = defineCommand({
 export const mainCommand = defineCommand({
   meta: {
     name: "agent-remote",
-    version: "0.3.0-dev.0",
+    version: pkg.version,
     description: "Remote coding agent server & client over SSH + Machine-as-Tool MCP",
   },
   args: connectArgs,

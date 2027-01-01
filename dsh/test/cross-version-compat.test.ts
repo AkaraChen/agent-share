@@ -51,7 +51,7 @@ afterEach(() => {
 
 describe("Cross-version & in-place upgrade compatibility", () => {
   it("auto-upgrades older SemVer and 'latest' binaryVersion values while preserving custom binaryPath and newer pins", async () => {
-    for (const oldVersion of ["0.2.3", "0.2.2", "0.2.1", "0.2.0", "latest"]) {
+    for (const oldVersion of ["0.2.4", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "latest"]) {
       const dshHome = createTempDir("dsh-xver-ver-");
       writeSettings(dshHome, {
         binaryVersion: oldVersion,
@@ -354,7 +354,7 @@ printf '%s\\n' '${JSON.stringify({ agents: [agent] })}'
       const first = await plugin.init();
       expect(first.binary).toMatchObject({ state: "error", version: "0.2.2", binaryPath: null });
       expect(first.binary.error).toContain(source);
-      expect(first.binary.error).toContain("Upgrade to 0.3.0-dev.0");
+      expect(first.binary.error).toContain("Upgrade to 0.3.0");
       expect(first.settings.remoteServers[0]?.agents).toEqual([agent]);
       expect(first.settings.localServer.enabledLocalAgents).toEqual(["claude"]);
       expect(plugin.binaryManager.resolveExistingBinaryPath()).toBeNull();

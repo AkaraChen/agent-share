@@ -37,6 +37,17 @@ Reload DSH, then open **Settings → Plugins → Agent Share**.
 >
 > `Install and configure the dsh-agent-share plugin. Instructions: https://github.com/AkaraChen/agent-share/tree/main/dsh`
 
+## Upgrading from v0.2.4 to v0.3.0
+
+Upgrade the sharing machine first. Stop the gateway and back up its data directory and the plugin settings before upgrading. Keep the backup for rollback. Do not open a migrated database with the old gateway.
+
+- **Runtime.** Use Node `^24.22.3 || >=26.13.1` and an ACP adapter compatible with your DSH version. The plugin upgrades managed v0.2.4 and `0.3.0-dev.0` pins to 0.3.0. If you set `binaryPath` or `AGENT_REMOTE_BIN`, replace that executable with 0.3.0 or later and retry. The official npm package verifies all four platforms against embedded SHA-256 values. On transfer errors it tries the same version on GitHub after the CDN. A checksum or version mismatch stops installation.
+- **Sessions.** The first switch to the managed `current` command can change the ACP launch fingerprint and require a reconnect. This is separate from SSH host verification. New local sessions save history and native IDs under `<DSH_HOME>/agent-remote/data/local-acp/`. Protect that directory. The upgrade cannot recover in-memory mappings lost when v0.2.4 exited. Remote history stays on the gateway.
+- **Access.** Settings migrate on load. The gateway adds per-agent model restrictions and device grants (migrations 0006 and 0007). Existing members keep their IDs and disabled agents. Old gateways cannot enforce the new restrictions or accept new Remote device logins. Upgrade both ends for new codes. Paired devices without a grant need authorization again. Direct SSH still uses the gateway's advertised capabilities.
+- **Workspace.** DSH's own permissions now govern built-in model sessions, including older chats. The old session sandbox switches no longer apply. For shared agents, a failed isolation request stops the session without retrying on the host.
+
+Maintainers can [repair the R2 mirror](docs/runtime-release.md) from the matching stable tag with `sync_r2_only` after the account, permissions and final checksums are verified. The branch rehearsal uses local storage only.
+
 ## Lend your agents to a friend
 
 First, agree with your friend on how to connect:
