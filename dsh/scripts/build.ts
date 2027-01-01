@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { releaseHashes } from "../src/host/runtime-assets.ts";
 
 const PKG_DIR = path.resolve(import.meta.dirname, "..");
 const DIST_DIR = path.join(PKG_DIR, "dist");
@@ -8,6 +9,10 @@ const PLUGIN_ID = "dsh-agent-share";
 async function main(): Promise<void> {
   fs.rmSync(DIST_DIR, { recursive: true, force: true });
   fs.mkdirSync(DIST_DIR, { recursive: true });
+
+  // Local builds without a release manifest use GitHub directly.
+  const file = process.env.AGENT_REMOTE_CHECKSUMS_FILE;
+  const hashes = file === undefined ? {} : releaseHashes(fs.readFileSync(file, "utf8"));
 
   // 1. Build Node/ESM host entry, remote contract, and typert host manifest
   const hostResult = await Bun.build({
@@ -18,6 +23,7 @@ async function main(): Promise<void> {
     ],
     outdir: DIST_DIR,
     target: "node",
+    define: { __AGENT_REMOTE_HASHES__: JSON.stringify(hashes) },
     format: "esm",
     splitting: false,
     minify: true,
