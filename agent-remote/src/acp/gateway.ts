@@ -188,6 +188,7 @@ interface ActiveManagedSession {
   proxyProvider?: string;
   proxyToken?: string;
   sessionTempDir?: string;
+  hostControlDir?: string;
   clientStubDir?: string;
   catalog: readonly ModelEntry[];
   catalogStatus: ModelCatalogDiscoveryStatus;
@@ -688,6 +689,10 @@ export async function serveAcpOverChannel(
     if (managed.sessionTempDir) {
       fs.rmSync(managed.sessionTempDir, { recursive: true, force: true });
       managed.sessionTempDir = undefined;
+    }
+    if (managed.hostControlDir) {
+      fs.rmSync(managed.hostControlDir, { recursive: true, force: true });
+      managed.hostControlDir = undefined;
     }
     if (managed.clientStubDir) {
       fs.rmSync(managed.clientStubDir, { recursive: true, force: true });
@@ -1313,6 +1318,7 @@ export async function serveAcpOverChannel(
     sessionCwd: string;
     tools: "client" | "sandbox";
     sessionTempDir?: string;
+    extraDeniedPaths?: readonly string[];
     authorizeToolCall: AuthorizeToolCallFn;
     executeBash?: ExecuteBashFn;
     existingClientStubDir?: string;
@@ -1406,7 +1412,7 @@ export async function serveAcpOverChannel(
         sandbox: {
           networkMode: "none",
           sessionTempDir: params.sessionTempDir,
-          extraDeniedPaths: options.extraDeniedPaths,
+          extraDeniedPaths: params.extraDeniedPaths ?? options.extraDeniedPaths,
         },
         authorizeToolCall: params.authorizeToolCall,
       });
@@ -1432,6 +1438,7 @@ export async function serveAcpOverChannel(
 
   const configureInsideToolsRelay = async (params: {
     sessionTempDir: string;
+    hostControlDir?: string;
     workspaceRoot: string;
     proxySocketPath: string;
     proxyToken: string;
@@ -1464,8 +1471,12 @@ export async function serveAcpOverChannel(
     };
 
     if (admission.installation.via === "executable") {
+      if (!params.hostControlDir) {
+        throw new Error("Missing hostControlDir for inside sandbox executable wrapper.");
+      }
       const wrapperPath = createSandboxedExecutableWrapper({
         sessionTempDir: params.sessionTempDir,
+        controlDir: params.hostControlDir,
         workspaceRoot: params.workspaceRoot,
         realCommand: admission.installation.command,
         spec: relaySpec,
@@ -1539,6 +1550,7 @@ export async function serveAcpOverChannel(
     let clientMcpBridge: ClientMcpBridge | undefined;
     let sandboxMcpServer: ServedMcpTools | undefined;
     let sessionTempDir: string | undefined;
+    let hostControlDir: string | undefined;
     let proxyToken: string | undefined;
 
     const needsTempDir =
@@ -1555,6 +1567,16 @@ export async function serveAcpOverChannel(
         fs.chmodSync(sessionTempDir, 0o700);
       }
     }
+    if (options.execCommand.placement === "inside" && admission.installation.via === "executable") {
+      hostControlDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-ctrl-"));
+      if (process.platform !== "win32") {
+        fs.chmodSync(hostControlDir, 0o700);
+      }
+    }
+
+    const sandboxExtraDeniedPaths = hostControlDir
+      ? [...(options.extraDeniedPaths ?? []), hostControlDir]
+      : options.extraDeniedPaths;
 
     let workspaceRoot: string;
     let clientStubDir: string | undefined;
@@ -1572,6 +1594,7 @@ export async function serveAcpOverChannel(
         sessionCwd: params.sessionCwd,
         tools: params.selectedTools,
         sessionTempDir,
+        extraDeniedPaths: sandboxExtraDeniedPaths,
         authorizeToolCall,
         executeBash,
       });
@@ -1618,6 +1641,7 @@ export async function serveAcpOverChannel(
 
         const insideCfg = await configureInsideToolsRelay({
           sessionTempDir,
+          hostControlDir,
           workspaceRoot,
           proxySocketPath,
           proxyToken,
@@ -1653,6 +1677,7 @@ export async function serveAcpOverChannel(
         proxyProvider,
         proxyToken,
         sessionTempDir,
+        hostControlDir,
         clientStubDir,
         catalog: params.catalog,
         catalogStatus: params.catalogStatus,
@@ -1683,6 +1708,7 @@ export async function serveAcpOverChannel(
       if (proxyRelay) await proxyRelay.close().catch(() => {});
       if (proxyToken) revokeToken(proxyToken);
       if (sessionTempDir) fs.rmSync(sessionTempDir, { recursive: true, force: true });
+      if (hostControlDir) fs.rmSync(hostControlDir, { recursive: true, force: true });
       if (clientStubDir) fs.rmSync(clientStubDir, { recursive: true, force: true });
       throw err;
     }
@@ -2029,6 +2055,9 @@ export async function serveAcpOverChannel(
               sessionCwd: managed.cwd,
               tools: nextTools,
               sessionTempDir: managed.sessionTempDir,
+              extraDeniedPaths: managed.hostControlDir
+                ? [...(options.extraDeniedPaths ?? []), managed.hostControlDir]
+                : options.extraDeniedPaths,
               authorizeToolCall: managed.authorizeToolCall,
               executeBash: buildTerminalBashExecutor(
                 managed.sessionId,
@@ -2057,6 +2086,7 @@ export async function serveAcpOverChannel(
                 }
                 const insideCfg = await configureInsideToolsRelay({
                   sessionTempDir: managed.sessionTempDir,
+                  hostControlDir: managed.hostControlDir,
                   workspaceRoot: nextBackend.workspaceRoot,
                   proxySocketPath: managed.proxySocketPath,
                   proxyToken: managed.proxyToken,

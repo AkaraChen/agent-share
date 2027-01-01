@@ -9,6 +9,11 @@ import {
   computeEffectiveAgents,
 } from "../src/agents/index.ts";
 import {
+  createSandboxedExecutableWrapper,
+  runCommandInsideSandboxWithRelays,
+  startHostUnixRelay,
+} from "../src/engine/sandbox-relay.ts";
+import {
   FORBIDDEN_EGRESS_CIDRS,
   getHostInterfaceIps,
 } from "../src/network/ip-guard.ts";
@@ -161,6 +166,57 @@ describe("sandbox placement & network policy invariants", () => {
     });
     expect(darwinPolicy.runtimeConfig?.networkProxy).toBe("http://127.0.0.1:41234");
     expect(darwinPolicy.ingress).toEqual({ default: "deny", hostLoopback: "deny" });
+  });
+
+  test("createSandboxedExecutableWrapper refuses controlDir overlapping sessionTempDir or workspaceRoot", () => {
+    const workspaceRoot = makeTempDir("ar-ctrl-ws-");
+    const sessionTempDir = makeTempDir("ar-ctrl-sess-");
+    const parentOfSession = makeTempDir("ar-ctrl-parent-");
+    const nestedSession = path.join(parentOfSession, "sess");
+    fs.mkdirSync(nestedSession, { recursive: true });
+    const symlinkToSession = path.join(makeTempDir("ar-ctrl-link-"), "sess-link");
+    fs.symlinkSync(sessionTempDir, symlinkToSession);
+
+    const spec = {
+      proxySocketPath: path.join(sessionTempDir, "proxy.sock"),
+      proxySessionToken: "ar_sess_test_token",
+      agentId: "codex",
+      provider: "openai",
+    };
+
+    const nestedInsideWorkspace = path.join(workspaceRoot, "nested");
+    const badControlDirs: Array<[string, string]> = [
+      [sessionTempDir, sessionTempDir],
+      [path.join(sessionTempDir, "nested"), sessionTempDir],
+      [workspaceRoot, sessionTempDir],
+      [nestedInsideWorkspace, sessionTempDir],
+      [parentOfSession, nestedSession],
+      [symlinkToSession, sessionTempDir],
+      [path.join(symlinkToSession, "deep"), sessionTempDir],
+    ];
+
+    for (const [controlDir, sessDir] of badControlDirs) {
+      expect(() =>
+        createSandboxedExecutableWrapper({
+          sessionTempDir: sessDir,
+          controlDir,
+          workspaceRoot,
+          realCommand: "/bin/sh",
+          spec,
+        }),
+      ).toThrow(/must not overlap/i);
+    }
+    expect(fs.existsSync(nestedInsideWorkspace)).toBe(false);
+
+    expect(() =>
+      createSandboxedExecutableWrapper({
+        sessionTempDir,
+        controlDir: os.tmpdir(),
+        workspaceRoot,
+        realCommand: "/bin/sh",
+        spec,
+      }),
+    ).toThrow(/broad host directory/i);
   });
 });
 
@@ -364,5 +420,181 @@ cat "${secretTxt}" 2>/dev/null || echo "SECRET_BLOCKED"
     expect(parsed.support.isSupported).toBe(true);
     expect(parsed.support.availableMethods).toContain("bubblewrap");
     expect(parsed.backends.some((b) => b.backend === "bubblewrap")).toBe(true);
+  });
+
+  test("createSandboxedExecutableWrapper isolates host wrapper, exec config, and relay spec from writable sessionTempDir", async () => {
+    const caps = probeSandboxCapabilities();
+    expect(caps.support.isSupported).toBe(true);
+    expect(caps.support.availableMethods).toContain("bubblewrap");
+
+    const workspaceRoot = makeTempDir("ar-wrap-ws-");
+    const sessionTempDir = makeTempDir("ar-wrap-sess-");
+    const controlDir = makeTempDir("ar-wrap-ctrl-");
+    const binDir = makeTempDir("ar-wrap-bin-");
+
+    const mockServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ ok: true }),
+    });
+    const proxySocketPath = path.join(sessionTempDir, "proxy.sock");
+    const relay = await startHostUnixRelay({
+      socketPath: proxySocketPath,
+      targetPort: mockServer.port!,
+    });
+
+    try {
+      const configPath = path.join(controlDir, "sandbox-exec-config.json");
+      const relaySpecPath = path.join(controlDir, "sandbox-relay-spec.json");
+      const targetScript = path.join(binDir, "probe-wrapper.sh");
+      fs.writeFileSync(
+        targetScript,
+        `#!/bin/sh
+echo "TOKEN=$OPENAI_API_KEY"
+echo "BASE=$OPENAI_BASE_URL"
+echo "HOME_ENTRIES=$(ls -A "$HOME" | tr '\\n' ',')"
+(echo "PWNED" > "${path.join(controlDir, "sandboxed-agent-wrapper.sh")}") 2>/dev/null && echo "WRAPPER_WRITABLE" || echo "WRAPPER_PROTECTED"
+(echo "PWNED" > "${configPath}") 2>/dev/null && echo "CONFIG_WRITABLE" || echo "CONFIG_PROTECTED"
+(echo "PWNED" > "${relaySpecPath}") 2>/dev/null && echo "SPEC_WRITABLE" || echo "SPEC_PROTECTED"
+cat "${path.join(controlDir, "sandboxed-agent-wrapper.sh")}" 2>/dev/null && echo "WRAPPER_READABLE" || echo "WRAPPER_HIDDEN"
+cat "${configPath}" 2>/dev/null && echo "CONFIG_READABLE" || echo "CONFIG_HIDDEN"
+`,
+        { mode: 0o755 },
+      );
+
+      const wrapperPath = createSandboxedExecutableWrapper({
+        sessionTempDir,
+        controlDir,
+        workspaceRoot,
+        realCommand: targetScript,
+        spec: {
+          proxySocketPath,
+          proxySessionToken: "ar_sess_wrapper_isolation_test",
+          agentId: "codex",
+          provider: "openai",
+        },
+      });
+
+      expect(path.dirname(wrapperPath)).toBe(path.resolve(controlDir));
+      expect(fs.existsSync(path.join(sessionTempDir, "sandboxed-agent-wrapper.sh"))).toBe(false);
+      expect(fs.existsSync(path.join(sessionTempDir, "sandbox-exec-config.json"))).toBe(false);
+      expect(fs.existsSync(path.join(sessionTempDir, "sandbox-relay-spec.json"))).toBe(false);
+
+      const wrapperBefore = fs.readFileSync(wrapperPath, "utf8");
+      const configBefore = fs.readFileSync(configPath, "utf8");
+      const specBefore = fs.readFileSync(relaySpecPath, "utf8");
+
+      const proc = Bun.spawnSync([wrapperPath], {
+        cwd: workspaceRoot,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stdout = proc.stdout.toString("utf8");
+      expect(proc.exitCode).toBe(0);
+      expect(stdout).toContain("TOKEN=ar_sess_wrapper_isolation_test");
+      expect(stdout).toContain("BASE=http://127.0.0.1:");
+      expect(stdout).toContain("WRAPPER_PROTECTED");
+      expect(stdout).toContain("CONFIG_PROTECTED");
+      expect(stdout).toContain("SPEC_PROTECTED");
+      expect(stdout).toContain("WRAPPER_HIDDEN");
+      expect(stdout).toContain("CONFIG_HIDDEN");
+      expect(stdout).not.toContain("sandboxed-agent-wrapper.sh");
+      expect(stdout).not.toContain("sandbox-exec-config.json");
+      expect(stdout).not.toContain("sandbox-relay-spec.json");
+
+      expect(fs.readFileSync(wrapperPath, "utf8")).toBe(wrapperBefore);
+      expect(fs.readFileSync(configPath, "utf8")).toBe(configBefore);
+      expect(fs.readFileSync(relaySpecPath, "utf8")).toBe(specBefore);
+    } finally {
+      await relay.close();
+      mockServer.stop();
+    }
+  });
+
+  test("runInSandbox with AbortSignal keeps host config outside writable sessionTempDir even under concurrency", async () => {
+    const caps = probeSandboxCapabilities();
+    expect(caps.support.isSupported).toBe(true);
+    expect(caps.support.availableMethods).toContain("bubblewrap");
+
+    const workspaceRoot = makeTempDir("ar-sig-ws-");
+    const sessionTempDir = makeTempDir("ar-sig-sess-");
+
+    const [res1, res2] = await Promise.all([
+      runInSandbox({
+        command: `sh -c 'ls -A "$HOME"'`,
+        workspaceRoot,
+        sessionTempDir,
+        networkMode: "none",
+        signal: new AbortController().signal,
+        timeoutMs: 10_000,
+      }),
+      runInSandbox({
+        command: `sh -c 'ls -A "$HOME"'`,
+        workspaceRoot,
+        sessionTempDir,
+        networkMode: "none",
+        signal: new AbortController().signal,
+        timeoutMs: 10_000,
+      }),
+    ]);
+
+    expect(res1.exitCode).toBe(0);
+    expect(res2.exitCode).toBe(0);
+    expect(res1.stdout.trim()).toBe("");
+    expect(res2.stdout.trim()).toBe("");
+    expect(fs.readdirSync(sessionTempDir)).toEqual([]);
+  });
+
+  test("runCommandInsideSandboxWithRelays keeps sandbox-relay-spec.json outside writable sessionTempDir", async () => {
+    const caps = probeSandboxCapabilities();
+    expect(caps.support.isSupported).toBe(true);
+    expect(caps.support.availableMethods).toContain("bubblewrap");
+
+    const workspaceRoot = makeTempDir("ar-relay-ws-");
+    const sessionTempDir = makeTempDir("ar-relay-sess-");
+    const binDir = makeTempDir("ar-relay-bin-");
+    const probeScript = path.join(binDir, "probe.sh");
+    fs.writeFileSync(
+      probeScript,
+      `#!/bin/sh
+echo "TOKEN=$OPENAI_API_KEY"
+echo "HOME_ENTRIES=$(ls -A "$HOME" | tr '\\n' ',')"
+`,
+      { mode: 0o755 },
+    );
+
+    const mockServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ ok: true }),
+    });
+    const proxySocketPath = path.join(sessionTempDir, "proxy.sock");
+    const relay = await startHostUnixRelay({
+      socketPath: proxySocketPath,
+      targetPort: mockServer.port!,
+    });
+
+    try {
+      const res = await runCommandInsideSandboxWithRelays({
+        workspaceRoot,
+        sessionTempDir,
+        spec: {
+          proxySocketPath,
+          proxySessionToken: "ar_sess_relay_ro_test",
+          agentId: "codex",
+          provider: "openai",
+        },
+        targetArgv: [probeScript],
+        timeoutMs: 10_000,
+      });
+
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toContain("TOKEN=ar_sess_relay_ro_test");
+      expect(res.stdout).not.toContain("sandbox-relay-spec.json");
+      expect(fs.existsSync(path.join(sessionTempDir, "sandbox-relay-spec.json"))).toBe(false);
+    } finally {
+      await relay.close();
+      mockServer.stop();
+    }
   });
 });

@@ -2,12 +2,14 @@ import { spawnSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { ExecutionResult } from "@microsoft/mxc-sdk/v1";
 import { buildSandboxProxyEnv } from "../proxy/index.ts";
 import { getNativeCacheDir } from "../runtime/native-assets.ts";
 import { buildSelfCliInvocation } from "../runtime/self-cli.ts";
 import {
+  isBroadHostDirectory,
   resolveSafeReadonlyExecutablePaths,
   runInSandbox,
   spawnInSandbox,
@@ -188,16 +190,83 @@ export interface InsideSandboxRelayBridgeSpec {
   mcpToken?: string;
 }
 
+function canonicalizeForOverlapCheck(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const trailing: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const realAncestor = fs.realpathSync(cursor);
+      return trailing.length > 0
+        ? path.join(realAncestor, ...trailing.reverse())
+        : realAncestor;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      trailing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  const check = (ancestor: string, descendant: string) =>
+    ancestor === descendant ||
+    descendant.startsWith(ancestor.endsWith(path.sep) ? ancestor : `${ancestor}${path.sep}`);
+  return check(a, b) || check(b, a);
+}
+
+function createHostControlDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  if (process.platform !== "win32") {
+    fs.chmodSync(dir, 0o700);
+  }
+  return dir;
+}
+
+function assertControlDirIsolated(
+  controlDir: string,
+  forbiddenRoots: readonly string[],
+): string {
+  const resolvedControl = path.resolve(controlDir);
+  if (isBroadHostDirectory(resolvedControl)) {
+    throw new Error(
+      `Host sandbox controlDir "${resolvedControl}" must not be a broad host directory.`,
+    );
+  }
+  const realControl = canonicalizeForOverlapCheck(resolvedControl);
+  for (const root of forbiddenRoots) {
+    const resolvedRoot = path.resolve(root);
+    const realRoot = canonicalizeForOverlapCheck(resolvedRoot);
+    if (pathsOverlap(resolvedControl, resolvedRoot) || pathsOverlap(realControl, realRoot)) {
+      throw new Error(
+        `Host sandbox controlDir "${resolvedControl}" must not overlap sandbox-writable path "${resolvedRoot}".`,
+      );
+    }
+  }
+  fs.mkdirSync(resolvedControl, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    fs.chmodSync(resolvedControl, 0o700);
+  }
+  return resolvedControl;
+}
+
 /**
- * Writes the JSON relay specification into `sessionTempDir` for the standalone
- * Rust `sandbox-relay` helper binary (which runs inside the sandbox's private
- * network namespace without mounting the host `agent-remote` binary).
+ * Writes the JSON relay specification for the standalone Rust `sandbox-relay`
+ * helper binary (which runs inside the sandbox's private network namespace
+ * without mounting the host `agent-remote` binary).
  */
 export function writeSandboxRelaySpec(params: {
-  sessionTempDir: string;
+  outputDir?: string;
+  sessionTempDir?: string;
   spec: InsideSandboxRelayBridgeSpec;
 }): string {
-  const specPath = path.join(params.sessionTempDir, "sandbox-relay-spec.json");
+  const targetDir = params.outputDir ?? params.sessionTempDir;
+  if (!targetDir) {
+    throw new Error("writeSandboxRelaySpec requires outputDir or sessionTempDir.");
+  }
+  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  const specPath = path.join(targetDir, "sandbox-relay-spec.json");
 
   const PLACEHOLDER = "__SANDBOX_PROXY_BASE__";
   const envTemplate = buildSandboxProxyEnv({
@@ -227,18 +296,24 @@ function shellQuote(arg: string): string {
 
 /**
  * Builds the in-sandbox command invocation for the standalone Rust `sandbox-relay`
- * helper binary, mounting only that tiny helper read-only inside the sandbox
- * (never mounting the full `agent-remote` binary or using `BUN_BE_BUN=1`).
+ * helper binary, mounting only that tiny helper and the spec file read-only
+ * inside the sandbox (never mounting the full `agent-remote` binary, host
+ * control directory, or using `BUN_BE_BUN=1`).
  */
 export function buildSandboxRelayInvocation(
   specPath: string,
   targetArgv: readonly string[],
 ): { command: string; args: string[]; extraReadonlyPaths: string[] } {
   const relayBin = ensureSandboxRelayBinary();
+  const extraReadonlyPaths = new Set<string>(resolveSafeReadonlyExecutablePaths(relayBin));
+  const resolvedSpecPath = path.resolve(specPath);
+  if (!isBroadHostDirectory(resolvedSpecPath)) {
+    extraReadonlyPaths.add(resolvedSpecPath);
+  }
   return {
     command: relayBin,
-    args: ["--spec", specPath, "--", ...targetArgv],
-    extraReadonlyPaths: [...resolveSafeReadonlyExecutablePaths(relayBin)],
+    args: ["--spec", resolvedSpecPath, "--", ...targetArgv],
+    extraReadonlyPaths: Array.from(extraReadonlyPaths),
   };
 }
 
@@ -257,37 +332,54 @@ export async function spawnCommandInsideSandboxWithRelays(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<SpawnedSandboxProcess> {
-  const relaySpecPath = writeSandboxRelaySpec({
-    sessionTempDir: options.sessionTempDir,
-    spec: options.spec,
-  });
+  const hostSpecDir = createHostControlDir("agent-remote-relay-");
+  try {
+    const relaySpecPath = writeSandboxRelaySpec({
+      outputDir: hostSpecDir,
+      spec: options.spec,
+    });
 
-  const relayInvocation = buildSandboxRelayInvocation(relaySpecPath, options.targetArgv);
-  const fullArgv = [relayInvocation.command, ...relayInvocation.args];
-  const command = fullArgv.map(shellQuote).join(" ");
+    const relayInvocation = buildSandboxRelayInvocation(relaySpecPath, options.targetArgv);
+    const fullArgv = [relayInvocation.command, ...relayInvocation.args];
+    const command = fullArgv.map(shellQuote).join(" ");
 
-  const extraReadonlyPaths = new Set<string>([
-    ...relayInvocation.extraReadonlyPaths,
-    ...(options.extraReadonlyPaths ?? []),
-  ]);
-  for (const arg of options.targetArgv) {
-    for (const roPath of resolveSafeReadonlyExecutablePaths(arg)) {
-      extraReadonlyPaths.add(roPath);
+    const extraReadonlyPaths = new Set<string>([
+      ...relayInvocation.extraReadonlyPaths,
+      ...(options.extraReadonlyPaths ?? []),
+    ]);
+    for (const arg of options.targetArgv) {
+      for (const roPath of resolveSafeReadonlyExecutablePaths(arg)) {
+        extraReadonlyPaths.add(roPath);
+      }
     }
-  }
 
-  return spawnInSandbox({
-    command,
-    workspaceRoot: options.workspaceRoot,
-    workingDirectory: options.workspaceRoot,
-    sessionTempDir: options.sessionTempDir,
-    networkMode: "none",
-    extraEnv: options.extraEnv,
-    extraReadonlyPaths: Array.from(extraReadonlyPaths),
-    extraDeniedPaths: options.extraDeniedPaths,
-    signal: options.signal,
-    timeoutMs: options.timeoutMs,
-  });
+    const proc = await spawnInSandbox({
+      command,
+      workspaceRoot: options.workspaceRoot,
+      workingDirectory: options.workspaceRoot,
+      sessionTempDir: options.sessionTempDir,
+      networkMode: "none",
+      extraEnv: options.extraEnv,
+      extraReadonlyPaths: Array.from(extraReadonlyPaths),
+      extraDeniedPaths: options.extraDeniedPaths,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
+
+    return {
+      ...proc,
+      async dispose() {
+        try {
+          await proc.dispose();
+        } finally {
+          fs.rmSync(hostSpecDir, { recursive: true, force: true });
+        }
+      },
+    };
+  } catch (err) {
+    fs.rmSync(hostSpecDir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 /**
@@ -306,42 +398,48 @@ export async function runCommandInsideSandboxWithRelays(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<ExecutionResult> {
-  const relaySpecPath = writeSandboxRelaySpec({
-    sessionTempDir: options.sessionTempDir,
-    spec: options.spec,
-  });
+  const hostSpecDir = createHostControlDir("agent-remote-relay-");
+  try {
+    const relaySpecPath = writeSandboxRelaySpec({
+      outputDir: hostSpecDir,
+      spec: options.spec,
+    });
 
-  const relayInvocation = buildSandboxRelayInvocation(relaySpecPath, options.targetArgv);
-  const fullArgv = [relayInvocation.command, ...relayInvocation.args];
-  const command = fullArgv.map(shellQuote).join(" ");
+    const relayInvocation = buildSandboxRelayInvocation(relaySpecPath, options.targetArgv);
+    const fullArgv = [relayInvocation.command, ...relayInvocation.args];
+    const command = fullArgv.map(shellQuote).join(" ");
 
-  const extraReadonlyPaths = new Set<string>([
-    ...relayInvocation.extraReadonlyPaths,
-    ...(options.extraReadonlyPaths ?? []),
-  ]);
-  for (const arg of options.targetArgv) {
-    for (const roPath of resolveSafeReadonlyExecutablePaths(arg)) {
-      extraReadonlyPaths.add(roPath);
+    const extraReadonlyPaths = new Set<string>([
+      ...relayInvocation.extraReadonlyPaths,
+      ...(options.extraReadonlyPaths ?? []),
+    ]);
+    for (const arg of options.targetArgv) {
+      for (const roPath of resolveSafeReadonlyExecutablePaths(arg)) {
+        extraReadonlyPaths.add(roPath);
+      }
     }
-  }
 
-  return runInSandbox({
-    command,
-    workspaceRoot: options.workspaceRoot,
-    workingDirectory: options.workspaceRoot,
-    sessionTempDir: options.sessionTempDir,
-    networkMode: "none",
-    extraEnv: options.extraEnv,
-    extraReadonlyPaths: Array.from(extraReadonlyPaths),
-    extraDeniedPaths: options.extraDeniedPaths,
-    signal: options.signal,
-    timeoutMs: options.timeoutMs,
-  });
+    return await runInSandbox({
+      command,
+      workspaceRoot: options.workspaceRoot,
+      workingDirectory: options.workspaceRoot,
+      sessionTempDir: options.sessionTempDir,
+      networkMode: "none",
+      extraEnv: options.extraEnv,
+      extraReadonlyPaths: Array.from(extraReadonlyPaths),
+      extraDeniedPaths: options.extraDeniedPaths,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
+  } finally {
+    fs.rmSync(hostSpecDir, { recursive: true, force: true });
+  }
 }
 
 /**
- * Generates an executable wrapper script inside `sessionTempDir` for an
- * `ExecutableInstallation` runtime when `placement === "inside"`.
+ * Generates an executable wrapper script inside a host-only `controlDir`
+ * (never mounted read-write into the sandbox) for an `ExecutableInstallation`
+ * runtime when `placement === "inside"`.
  *
  * Delegates 100% to `@microsoft/mxc-sdk/v1` (`spawnWithExtendedOptions(..., { stdio: "inherit" })`)
  * via `agent-remote`'s hidden `__sandbox-exec` subcommand — preserving full
@@ -351,18 +449,24 @@ export async function runCommandInsideSandboxWithRelays(options: {
  */
 export function createSandboxedExecutableWrapper(options: {
   sessionTempDir: string;
+  controlDir: string;
   workspaceRoot: string;
   realCommand: string;
   spec: InsideSandboxRelayBridgeSpec;
   extraReadonlyPaths?: readonly string[];
   extraDeniedPaths?: readonly string[];
 }): string {
+  const controlDir = assertControlDirIsolated(options.controlDir, [
+    options.sessionTempDir,
+    options.workspaceRoot,
+  ]);
   const relaySpecPath = writeSandboxRelaySpec({
-    sessionTempDir: options.sessionTempDir,
+    outputDir: controlDir,
     spec: options.spec,
   });
 
-  const configPath = path.join(options.sessionTempDir, "sandbox-exec-config.json");
+  const configPath = path.join(controlDir, "sandbox-exec-config.json");
+  const wrapperPath = path.join(controlDir, "sandboxed-agent-wrapper.sh");
   const config: SandboxExecConfig = {
     workspaceRoot: path.resolve(options.workspaceRoot),
     workingDirectory: path.resolve(options.workspaceRoot),
@@ -373,9 +477,11 @@ export function createSandboxedExecutableWrapper(options: {
     ...(options.extraReadonlyPaths && options.extraReadonlyPaths.length > 0
       ? { extraReadonlyPaths: [...options.extraReadonlyPaths] }
       : {}),
-    ...(options.extraDeniedPaths && options.extraDeniedPaths.length > 0
-      ? { extraDeniedPaths: [...options.extraDeniedPaths] }
-      : {}),
+    extraDeniedPaths: [
+      ...(options.extraDeniedPaths ?? []),
+      configPath,
+      wrapperPath,
+    ],
   };
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
 
@@ -384,7 +490,6 @@ export function createSandboxedExecutableWrapper(options: {
     configPath,
     "--",
   ]);
-  const wrapperPath = path.join(options.sessionTempDir, "sandboxed-agent-wrapper.sh");
   const execLine = [selfInvocation.command, ...selfInvocation.args]
     .map(shellQuote)
     .join(" ");

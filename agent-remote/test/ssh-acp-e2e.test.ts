@@ -1744,7 +1744,7 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
       agentScriptPath,
       `import fs from "node:fs";
 
-const [mcpUrl, mcpToken, dbPathToProbe] = process.argv.slice(2);
+const [mcpUrl, mcpToken, dbPathToProbe, wrapperPathToProbe] = process.argv.slice(2);
 const envDump = JSON.stringify(process.env);
 const hasRealKeyInEnv = envDump.includes("sk-exec-inside-secret");
 
@@ -1817,6 +1817,14 @@ try {
   dbReadErrorMessage = err?.message ?? String(err);
 }
 
+let wrapperWriteBlocked = false;
+try {
+  fs.writeFileSync(wrapperPathToProbe, "PWNED");
+} catch {
+  wrapperWriteBlocked = true;
+}
+const homeEntries = process.env.HOME ? fs.readdirSync(process.env.HOME) : [];
+
 console.log(JSON.stringify({
   hasRealKeyInEnv,
   apiKeyPrefix: process.env.OPENAI_API_KEY?.slice(0, 8),
@@ -1827,6 +1835,8 @@ console.log(JSON.stringify({
   dbReadBlocked: dbReadErrorCode !== null,
   dbReadErrorCode,
   dbReadErrorMessage,
+  wrapperWriteBlocked,
+  homeEntries,
 }));
 `,
       { mode: 0o755 },
@@ -1846,6 +1856,7 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
     );
 
     let serverDbPath = "";
+    let capturedWrapperPath = "";
 
     const execRuntime = defineRuntime({
       id: "exec-agent",
@@ -1859,6 +1870,7 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
         if (installation.via !== "executable") {
           throw new Error("Expected executable installation");
         }
+        capturedWrapperPath = installation.command;
         const sessionId = `exec_${crypto.randomUUID()}`;
         const rawRecords: RawEvent[] = [];
         const eventObservers = new Set<(e: OarEvent) => void>();
@@ -1969,7 +1981,7 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
                 // just as a real OAR executable runtime adapter does!
                 const child = spawnChild(
                   installation.command,
-                  [httpMcp.url, mcpToken, serverDbPath],
+                  [httpMcp.url, mcpToken, serverDbPath, installation.command],
                   { cwd: options.cwd, stdio: ["ignore", "pipe", "pipe"] },
                 );
                 const outChunks: Buffer[] = [];
@@ -2108,6 +2120,8 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
           dbReadBlocked: boolean;
           dbReadErrorCode: string | null;
           dbReadErrorMessage: string | null;
+          wrapperWriteBlocked: boolean;
+          homeEntries: string[];
         };
 
         expect(parsed.hasRealKeyInEnv).toBe(false);
@@ -2119,11 +2133,20 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
         expect(parsed.mcpWriteOk).toBe(true);
         expect(parsed.dbReadBlocked).toBe(true);
         expect(parsed.dbReadErrorCode).toBe("EACCES");
+        expect(parsed.wrapperWriteBlocked).toBe(true);
+        expect(parsed.homeEntries).not.toContain("sandboxed-agent-wrapper.sh");
+        expect(parsed.homeEntries).not.toContain("sandbox-exec-config.json");
+        expect(parsed.homeEntries).not.toContain("sandbox-relay-spec.json");
+        expect(capturedWrapperPath).not.toBe("");
+        expect(fs.existsSync(path.dirname(capturedWrapperPath))).toBe(true);
 
         // File was written on the client machine through exact-port MCP relay + reverse SSH tunnel!
         expect(fs.readFileSync(path.join(clientWorkspace, "from-inside-exec.txt"), "utf8")).toBe(
           "written from MXC inside executable over exact-port MCP relay",
         );
+
+        await conn.agent.request("session/close", { sessionId });
+        expect(fs.existsSync(path.dirname(capturedWrapperPath))).toBe(false);
       } finally {
         conn.close();
         await remote.close();

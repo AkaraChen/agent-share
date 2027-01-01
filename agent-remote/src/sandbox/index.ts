@@ -705,6 +705,7 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
   fs.mkdirSync(sessionTempDir, { recursive: true, mode: 0o700 });
 
   let managedProxy: AntiLanProxyServer | null = null;
+  let hostConfigDir: string | undefined;
   let proxyUrl = options.proxyUrl;
 
   try {
@@ -728,7 +729,14 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
     // (which invokes `@microsoft/mxc-sdk/v1` `spawnWithExtendedOptions(..., { stdio: "inherit" })`)
     // so aborting genuinely kills the sandboxed process tree and waits for exit
     // BEFORE `finally` removes `sessionTempDir`.
-    const configPath = path.join(sessionTempDir, `run-sandbox-${process.pid}-${Date.now()}.json`);
+    // Keep the host-read config file outside `sessionTempDir` (which is mounted
+    // read-write as $HOME/$TMPDIR inside the sandbox) so a concurrent sandboxed
+    // process cannot read, tamper with, or collide on the config file.
+    hostConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-exec-"));
+    if (process.platform !== "win32") {
+      fs.chmodSync(hostConfigDir, 0o700);
+    }
+    const configPath = path.join(hostConfigDir, "config.json");
     fs.writeFileSync(
       configPath,
       JSON.stringify({
@@ -745,7 +753,7 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
         timeoutMs: options.timeoutMs,
         extraEnv: options.extraEnv,
         extraReadonlyPaths: options.extraReadonlyPaths ? [...options.extraReadonlyPaths] : undefined,
-        extraDeniedPaths: options.extraDeniedPaths ? [...options.extraDeniedPaths] : undefined,
+        extraDeniedPaths: [...(options.extraDeniedPaths ?? []), hostConfigDir],
       } satisfies SandboxExecConfig),
       { mode: 0o600 },
     );
@@ -822,11 +830,6 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
         fallbackKillTimer = null;
       }
       options.signal?.removeEventListener("abort", onAbort);
-      try {
-        fs.unlinkSync(configPath);
-      } catch {
-        // Ignore
-      }
     });
 
     if (aborted) {
@@ -843,6 +846,9 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
   } finally {
     if (managedProxy) {
       await managedProxy.close().catch(() => {});
+    }
+    if (hostConfigDir) {
+      fs.rmSync(hostConfigDir, { recursive: true, force: true });
     }
     if (createdTempDir) {
       fs.rmSync(sessionTempDir, { recursive: true, force: true });
