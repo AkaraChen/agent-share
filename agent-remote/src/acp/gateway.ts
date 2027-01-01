@@ -1197,26 +1197,22 @@ export async function serveAcpOverChannel(
         });
         terminalId = created.terminalId;
       } catch {
+        if (req.signal.aborted || connectionClosed) {
+          return { text: "aborted: true", isError: true };
+        }
         // Fall back seamlessly to regular MCP Bash if client rejects terminal/create.
         return null;
       }
 
-      const toolCallId = `term_${crypto.randomUUID()}`;
-      await client
-        .notify("session/update", {
-          sessionId,
-          update: {
-            sessionUpdate: "tool_call",
-            toolCallId,
-            title: req.command,
-            name: "Bash",
-            kind: "execute",
-            status: "in_progress",
-            content: [{ type: "terminal", terminalId }],
-          },
-        })
-        .catch(() => {});
+      // If cancelled while terminal/create was in flight, kill and release the
+      // late terminal immediately rather than leaving it running unmonitored.
+      if (req.signal.aborted || connectionClosed) {
+        await client.request("terminal/kill", { sessionId, terminalId }).catch(() => {});
+        await client.request("terminal/release", { sessionId, terminalId }).catch(() => {});
+        return { text: "aborted: true", isError: true };
+      }
 
+      const toolCallId = `term_${crypto.randomUUID()}`;
       let timedOut = false;
       let aborted = false;
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
@@ -1229,9 +1225,45 @@ export async function serveAcpOverChannel(
         aborted = true;
         killTerminal();
       };
+      // Register abort listener BEFORE any further awaits (including session/update)
+      // so cancellation during notification still kills and releases the terminal.
       req.signal.addEventListener("abort", onAbort, { once: true });
 
       try {
+        await client
+          .notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId,
+              title: req.command,
+              name: "Bash",
+              kind: "execute",
+              status: "in_progress",
+              content: [{ type: "terminal", terminalId }],
+            },
+          })
+          .catch(() => {});
+
+        if (aborted || req.signal.aborted || connectionClosed) {
+          if (!aborted) {
+            aborted = true;
+            await client.request("terminal/kill", { sessionId, terminalId }).catch(() => {});
+          }
+          await client
+            .notify("session/update", {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId,
+                status: "failed",
+                content: [{ type: "terminal", terminalId }],
+              },
+            })
+            .catch(() => {});
+          return { text: "aborted: true", isError: true };
+        }
+
         const waitPromise = client.request("terminal/wait_for_exit", {
           sessionId,
           terminalId,

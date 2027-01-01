@@ -59,57 +59,75 @@ function readRequestBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
     req.on("data", (chunk: Buffer) => {
       total += chunk.byteLength;
       if (total > MAX_BODY_BYTES) {
-        reject(new Error("MCP request body too large"));
+        finish(() => reject(new Error("MCP request body too large")));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
-    req.once("end", () => resolve(Buffer.concat(chunks)));
-    req.once("error", reject);
+    req.once("end", () => finish(() => resolve(Buffer.concat(chunks))));
+    req.once("error", (err) => finish(() => reject(err)));
+    req.once("close", () => finish(() => reject(new Error("MCP stream closed prematurely"))));
   });
 }
 
-function tryParseToolCall(body: Buffer): {
+interface ParsedToolCall {
   id: string | number | null;
+  hasId: boolean;
   toolName: string;
   args: Record<string, unknown>;
-} | null {
-  if (body.byteLength === 0) return null;
-  try {
-    const parsed = JSON.parse(body.toString("utf8")) as JsonRpcToolCall;
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      parsed.method === "tools/call" &&
-      typeof parsed.params?.name === "string"
-    ) {
-      const rawArgs = parsed.params.arguments;
-      const args =
-        rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
-          ? (rawArgs as Record<string, unknown>)
-          : {};
-      return {
-        id: parsed.id ?? null,
-        toolName: parsed.params.name,
-        args,
-      };
-    }
-  } catch {
-    // Non-JSON body; forward as-is.
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function extractToolCall(entry: unknown): ParsedToolCall | null {
+  if (!isPlainObject(entry)) return null;
+  const parsed = entry as JsonRpcToolCall;
+  if (parsed.method !== "tools/call" || typeof parsed.params?.name !== "string") {
+    return null;
   }
-  return null;
+  const rawArgs = parsed.params.arguments;
+  const args = isPlainObject(rawArgs) ? rawArgs : {};
+  const hasId = typeof parsed.id === "string" || typeof parsed.id === "number";
+  return {
+    id: hasId ? (parsed.id as string | number) : null,
+    hasId,
+    toolName: parsed.params.name,
+    args,
+  };
+}
+
+function sendJsonRpc(
+  res: http.ServerResponse,
+  statusCode: number,
+  payload: unknown,
+): void {
+  if (res.writableEnded || res.destroyed) return;
+  const encoded = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "content-type": "application/json",
+    "content-length": String(Buffer.byteLength(encoded, "utf8")),
+  });
+  res.end(encoded);
 }
 
 /**
  * Starts a session-scoped loopback HTTP MCP bridge on `127.0.0.1:0` that:
  * 1. Authenticates local agent requests with a fresh per-session bridge Bearer token.
- * 2. Intercepts JSON-RPC `tools/call` for destructive tools (`Write`, `Edit`, `Bash`)
- *    and asks `authorizeToolCall` (ACP `session/request_permission`) BEFORE touching
- *    the SSH reverse tunnel.
+ * 2. Rejects JSON-RPC 2.0 batch arrays (removed in MCP 2025-06-18) fail-closed, and
+ *    intercepts single `tools/call` requests for destructive tools (`Write`, `Edit`, `Bash`)
+ *    via `authorizeToolCall` (ACP `session/request_permission`) BEFORE touching the SSH tunnel.
  * 3. Forwards authorized MCP HTTP traffic over `sshConnection.forwardOut(...)` to
  *    the client's local `serveWorkspaceMcp`.
  */
@@ -126,15 +144,13 @@ export async function startClientMcpBridge(
   const server = http.createServer((req, res) => {
     void (async () => {
       if (closed) {
-        res.writeHead(503, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "MCP bridge closed" }));
+        sendJsonRpc(res, 503, { error: "MCP bridge closed" });
         return;
       }
 
       const authHeader = req.headers.authorization;
       if (authHeader !== `Bearer ${bridgeToken}`) {
-        res.writeHead(401, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "Unauthorized MCP bridge request" }));
+        sendJsonRpc(res, 401, { error: "Unauthorized MCP bridge request" });
         return;
       }
 
@@ -143,106 +159,153 @@ export async function startClientMcpBridge(
         res.writeHead(404).end();
         return;
       }
+
+      // Capture the current abort signal BEFORE awaiting readRequestBody() so an
+      // abortInFlight() during body reads aborts this request instead of letting it
+      // inherit the newly rotated controller afterward.
+      const signal = activeAbortController.signal;
       let body: Buffer;
       try {
         body = await readRequestBody(req);
       } catch (err) {
-        res.writeHead(413, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error: err instanceof Error ? err.message : "Failed to read request body",
-          }),
-        );
+        if (signal.aborted || closed) {
+          sendJsonRpc(res, 503, { error: "MCP request aborted" });
+          return;
+        }
+        sendJsonRpc(res, 413, {
+          error: err instanceof Error ? err.message : "Failed to read request body",
+        });
         return;
       }
 
-      const signal = activeAbortController.signal;
+      if (signal.aborted || closed) {
+        sendJsonRpc(res, 503, { error: "MCP request aborted" });
+        return;
+      }
 
-      // Intercept destructive tools/call before touching the SSH tunnel.
-      const toolCall = !dsh && req.method === "POST" ? tryParseToolCall(body) : null;
-      if (toolCall && options.authorizeToolCall) {
-        const readOnly = !isDestructiveWorkspaceTool(toolCall.toolName);
-        if (!readOnly) {
-          let decision: { allowed: true } | { allowed: false; reason?: string };
-          try {
-            decision = await options.authorizeToolCall({
-              toolName: toolCall.toolName,
-              input: toolCall.args,
-              readOnly: false,
-              signal,
-            });
-          } catch (err) {
-            decision = {
-              allowed: false,
-              reason: err instanceof Error ? err.message : "Permission request failed",
-            };
+      // Intercept destructive tools/call and reject JSON-RPC 2.0 batch arrays
+      // (removed in MCP 2025-06-18) fail-closed before touching the SSH tunnel.
+      if (!dsh && req.method === "POST" && (options.authorizeToolCall || options.executeBash)) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(body.toString("utf8"));
+        } catch {
+          sendJsonRpc(res, 400, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32700, message: "parse error" },
+          });
+          return;
+        }
+
+        if (Array.isArray(parsed)) {
+          sendJsonRpc(res, 400, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "JSON-RPC batch requests are not supported" },
+          });
+          return;
+        }
+
+        if (!isPlainObject(parsed)) {
+          sendJsonRpc(res, 400, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "invalid request" },
+          });
+          return;
+        }
+
+        const toolCall = extractToolCall(parsed);
+        if (toolCall) {
+          // Match @botiverse/oar serveMcpTools semantics: tools/call notifications
+          // without a string or number JSON-RPC id are ignored and must not run tools.
+          if (!toolCall.hasId) {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(202).end();
+            }
+            return;
           }
 
-          if (!decision.allowed) {
-            const denialText =
-              decision.reason || `Tool "${toolCall.toolName}" was rejected by the user.`;
-            const rpcPayload = JSON.stringify({
-              jsonrpc: "2.0",
-              id: toolCall.id,
-              result: {
-                isError: true,
-                content: [{ type: "text", text: denialText }],
-              },
+          if (options.authorizeToolCall && isDestructiveWorkspaceTool(toolCall.toolName)) {
+            let decision: { allowed: true } | { allowed: false; reason?: string };
+            try {
+              decision = await options.authorizeToolCall({
+                toolName: toolCall.toolName,
+                input: toolCall.args,
+                readOnly: false,
+                signal,
+              });
+            } catch (err) {
+              decision = {
+                allowed: false,
+                reason: err instanceof Error ? err.message : "Permission request failed",
+              };
+            }
+
+            if (signal.aborted || closed) {
+              sendJsonRpc(res, 503, { error: "MCP request aborted" });
+              return;
+            }
+
+            if (!decision.allowed) {
+              const denialText =
+                decision.reason || `Tool "${toolCall.toolName}" was rejected by the user.`;
+              sendJsonRpc(res, 200, {
+                jsonrpc: "2.0",
+                id: toolCall.id,
+                result: {
+                  isError: true,
+                  content: [{ type: "text", text: denialText }],
+                },
+              });
+              return;
+            }
+          }
+
+          // Optionally execute Bash via ACP client `terminal/*` for real-time streaming cards.
+          if (
+            toolCall.toolName === "Bash" &&
+            options.executeBash &&
+            typeof toolCall.args.command === "string" &&
+            toolCall.args.command.trim().length > 0
+          ) {
+            const cwdArg =
+              typeof toolCall.args.cwd === "string" && toolCall.args.cwd.trim().length > 0
+                ? toolCall.args.cwd
+                : undefined;
+            const timeoutMs =
+              typeof toolCall.args.timeoutMs === "number" && Number.isFinite(toolCall.args.timeoutMs)
+                ? Math.min(Math.max(Math.trunc(toolCall.args.timeoutMs), 1000), 300_000)
+                : 30_000;
+            const delegated = await options.executeBash({
+              command: toolCall.args.command,
+              cwd: cwdArg,
+              timeoutMs,
+              signal,
             });
-            res.writeHead(200, {
-              "content-type": "application/json",
-              "content-length": String(Buffer.byteLength(rpcPayload, "utf8")),
-            });
-            res.end(rpcPayload);
-            return;
+            if (signal.aborted || closed) {
+              sendJsonRpc(res, 503, { error: "MCP request aborted" });
+              return;
+            }
+            if (delegated !== null) {
+              sendJsonRpc(res, 200, {
+                jsonrpc: "2.0",
+                id: toolCall.id,
+                result: {
+                  isError: delegated.isError,
+                  content: [{ type: "text", text: delegated.text }],
+                },
+              });
+              return;
+            }
           }
         }
       }
 
       if (signal.aborted || closed) {
-        res.writeHead(503, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "MCP request aborted" }));
+        sendJsonRpc(res, 503, { error: "MCP request aborted" });
         return;
-      }
-
-      // Optionally execute Bash via ACP client `terminal/*` for real-time streaming cards.
-      if (
-        toolCall &&
-        toolCall.toolName === "Bash" &&
-        options.executeBash &&
-        typeof toolCall.args.command === "string" &&
-        toolCall.args.command.trim().length > 0
-      ) {
-        const cwdArg =
-          typeof toolCall.args.cwd === "string" && toolCall.args.cwd.trim().length > 0
-            ? toolCall.args.cwd
-            : undefined;
-        const timeoutMs =
-          typeof toolCall.args.timeoutMs === "number" && Number.isFinite(toolCall.args.timeoutMs)
-            ? Math.min(Math.max(Math.trunc(toolCall.args.timeoutMs), 1000), 300_000)
-            : 30_000;
-        const delegated = await options.executeBash({
-          command: toolCall.args.command,
-          cwd: cwdArg,
-          timeoutMs,
-          signal,
-        });
-        if (delegated !== null) {
-          const rpcPayload = JSON.stringify({
-            jsonrpc: "2.0",
-            id: toolCall.id,
-            result: {
-              isError: delegated.isError,
-              content: [{ type: "text", text: delegated.text }],
-            },
-          });
-          res.writeHead(200, {
-            "content-type": "application/json",
-            "content-length": String(Buffer.byteLength(rpcPayload, "utf8")),
-          });
-          res.end(rpcPayload);
-          return;
-        }
       }
 
       // Forward over SSH reverse tunnel (`forwardOut`) to client's `serveWorkspaceMcp`.
@@ -253,12 +316,18 @@ export async function startClientMcpBridge(
           dsh && options.localTargets ? dsh.port : options.forwardBindPort,
         );
       } catch (err) {
-        res.writeHead(502, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error: `Failed to open reverse MCP tunnel: ${err instanceof Error ? err.message : String(err)}`,
-          }),
-        );
+        sendJsonRpc(res, 502, {
+          error: `Failed to open reverse MCP tunnel: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        return;
+      }
+
+      // Re-check after awaiting the SSH reverse tunnel: abortInFlight()/close()
+      // may have fired while openReverseStream() was pending, and an already-aborted
+      // AbortSignal will never fire a newly attached "abort" listener.
+      if (signal.aborted || closed) {
+        tunnelStream.destroy();
+        sendJsonRpc(res, 503, { error: "MCP request aborted" });
         return;
       }
 
@@ -270,7 +339,13 @@ export async function startClientMcpBridge(
       const forwardHeaders: http.OutgoingHttpHeaders = {};
       for (const [key, value] of Object.entries(req.headers)) {
         const lower = key.toLowerCase();
-        if (lower === "host" || lower === "authorization" || lower === "connection" || lower === "transfer-encoding") {
+        if (
+          lower === "host" ||
+          lower === "authorization" ||
+          lower === "connection" ||
+          lower === "transfer-encoding" ||
+          lower === "content-length"
+        ) {
           continue;
         }
         if (value !== undefined) {
@@ -317,8 +392,7 @@ export async function startClientMcpBridge(
 
       upstreamReq.on("error", (err) => {
         if (!res.headersSent) {
-          res.writeHead(502, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: `MCP tunnel error: ${err.message}` }));
+          sendJsonRpc(res, 502, { error: `MCP tunnel error: ${err.message}` });
         } else {
           res.destroy(err);
         }
@@ -375,6 +449,7 @@ export async function startClientMcpBridge(
       activeStreams.clear();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
+        server.closeAllConnections?.();
       });
     },
   };
