@@ -465,6 +465,8 @@ export async function serveAcpOverChannel(
   options: AcpGatewayOptions,
 ): Promise<{ connection: AgentConnection; dispose: () => Promise<void> }> {
   const resolveHostApiKey = options.resolveHostApiKey ?? resolveHostStaticApiKeyForAgent;
+  // Explicit local placement can reach admission before any capability probe.
+  const canUseSandboxTools = probeSandboxCapabilities().canEnforceNoneNetwork;
   const admission = await validateAcpExecAdmission({
     db: options.db,
     user: options.user,
@@ -577,7 +579,6 @@ export async function serveAcpOverChannel(
     (options.execCommand.mcpPort !== undefined &&
       Boolean(options.execCommand.mcpToken) &&
       Boolean(options.openReverseStream));
-  const canUseSandboxTools = probeSandboxCapabilities().canEnforceNoneNetwork;
   const supportsWorkspaceToolsSwitch = canUseClientTools && canUseSandboxTools;
   const buildToolsConfig = (currentTools: "client" | "sandbox") => ({
     supported: !isDshClient && supportsWorkspaceToolsSwitch,

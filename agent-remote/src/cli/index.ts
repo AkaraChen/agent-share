@@ -623,6 +623,7 @@ const agentsCommand = defineCommand({
       return;
     }
     const { probeSandboxCapabilities } = await import("../sandbox/index.ts");
+    const sandbox = probeSandboxCapabilities();
     const agents = buildAdminAgentList(
       probed,
       {
@@ -630,8 +631,9 @@ const agentsCommand = defineCommand({
         publicSshHost: "",
         updatedAt: new Date(),
       },
+      undefined,
+      sandbox.canEnforceNoneNetwork,
     );
-    const sandbox = probeSandboxCapabilities();
 
     if (args.json) {
       process.stdout.write(`${JSON.stringify({ agents, sandbox })}\n`);

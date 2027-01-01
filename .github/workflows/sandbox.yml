@@ -68,6 +68,8 @@ jobs:
       - name: Probe the bundled MXC backend
         run: ./agent-remote/dist/agent-remote probe
       - name: Exercise native execution, cancellation, isolation and OAR relay
+        env:
+          TEST_AGENT_REMOTE_BIN: ${{ github.workspace }}/agent-remote/dist/agent-remote${{ runner.os == 'Windows' && '.exe' || '' }}
         run: bun test agent-remote/test/sandbox-platform.test.ts --timeout 60000
       - name: Check host control directory boundaries
         run: bun test agent-remote/test/sandbox.test.ts -t "bindSandboxedExecutable refuses|reject sandbox-writable roots"

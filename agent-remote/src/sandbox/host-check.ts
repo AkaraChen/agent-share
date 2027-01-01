@@ -52,5 +52,6 @@ export function isHostSandboxAvailable(): boolean {
     cachedHostSandboxAvailable = checkLinuxBubblewrapExecution().ok;
     return cachedHostSandboxAvailable;
   }
-  return true;
+  // Windows needs a confirmed ProcessContainer before advertising inside.
+  return process.platform !== "win32";
 }

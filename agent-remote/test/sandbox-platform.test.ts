@@ -46,6 +46,23 @@ console.log("MXC", process.platform, process.arch, caps.support);
 const noPsec = process.platform === "win32" && !caps.support.availableMethods.includes("processcontainer");
 const nativeTest = test.skipIf(noPsec);
 
+test("a fresh agents --json only advertises inside when MXC can enforce isolation", () => {
+  const cli = process.env.TEST_AGENT_REMOTE_BIN
+    ? [process.env.TEST_AGENT_REMOTE_BIN]
+    : [process.execPath, path.join(import.meta.dir, "../src/cli/index.ts")];
+  const home = temp("ar-probe-");
+  const proc = Bun.spawnSync([...cli, "agents", "--json"], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, OPENAI_API_KEY: "fixture" },
+    stdout: "pipe", stderr: "pipe",
+  });
+  expect(proc.exitCode).toBe(0);
+  const { agents, sandbox } = JSON.parse(proc.stdout.toString());
+  const codex = agents.find((agent: { id: string }) => agent.id === "codex");
+  expect(sandbox.canEnforceNoneNetwork).toBe(caps.canEnforceNoneNetwork);
+  expect(codex?.hasStaticApiKey).toBe(true);
+  expect(codex.agentPlacement).toEqual(caps.canEnforceNoneNetwork ? ["outside", "inside"] : ["outside"]);
+}, 30_000);
+
 if (noPsec) {
   test("Windows without ProcessContainer reports unavailable and rejects a real native launch", async () => {
     const options = fixture('require("node:fs").writeFileSync("ran", "unexpected");');
@@ -55,6 +72,7 @@ if (noPsec) {
     expect(result.stderr).toContain("PSEC");
     expect(fs.existsSync(path.join(options.workspaceRoot, "ran"))).toBe(false);
     expect(caps.canEnforceNoneNetwork).toBe(false);
+    expect(caps.canEnforcePublicOnlyNetwork).toBe(false);
     if (process.env.GITHUB_STEP_SUMMARY) {
       const note = "PSEC unavailable on this Windows runner. Native refusal verified. Positive isolation, cancellation and relay tests NOT run.";
       console.warn("::warning::" + note);
