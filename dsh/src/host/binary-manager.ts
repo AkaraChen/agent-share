@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
+import { renameOverwrite } from "rename-overwrite";
+import { symlinkDir } from "symlink-dir";
 import { compareSemver, parseSemver } from "./acp-version.ts";
 import {
   DEFAULT_BINARY_VERSION,
@@ -69,6 +71,39 @@ export function getCachedBinaryPath(
   const safeVersion = version.trim().replace(/[^a-zA-Z0-9._-]+/g, "_") || DEFAULT_BINARY_VERSION;
   const filename = platform === "win32" ? "agent-remote.exe" : "agent-remote";
   return path.join(dshHome, "cache", "agent-remote", safeVersion, filename);
+}
+
+// The ACP adapter fingerprints the command string. Keep its entry stable and
+// let symlink-dir choose the native link type (including Windows junctions).
+async function publishAcpCommand(file: string): Promise<string> {
+  const target = path.dirname(file);
+  const root = path.dirname(target);
+  const current = path.join(root, "current");
+  const command = path.join(current, path.basename(file));
+  const existing = fs.lstatSync(current, { throwIfNoEntry: false });
+  if (!existing) {
+    await symlinkDir(target, current, { overwrite: false });
+    return command;
+  }
+  if (!existing.isSymbolicLink()) {
+    throw new Error(`Cannot update ACP command: ${current} is not a cache link`);
+  }
+  const previous = path.resolve(root, fs.readlinkSync(current));
+  if (path.relative(previous, target) === "") return command;
+
+  // Direct overwrite in symlink-dir unlinks first. Stage beside current so the
+  // normal rename is atomic. Never move a user's directory out of the way.
+  const staged = `${current}.${randomUUID()}`;
+  await symlinkDir(target, staged, { overwrite: false });
+  try {
+    await renameOverwrite(staged, current);
+  } catch (error) {
+    // A failed Windows replacement can leave the destination missing.
+    await symlinkDir(previous, current, { overwrite: false }).catch(() => {});
+    await fs.promises.rm(staged, { force: true });
+    throw error;
+  }
+  return command;
 }
 
 export function hasAnyCachedBinary(
@@ -262,6 +297,12 @@ export class BinaryManager {
     const file = override?.file ?? getCachedBinaryPath(this.dshHome, this.version, this.platform);
     const verified = override ? this.verifiedOverride?.identity : this.verifiedCache;
     return verified && file === this.status.binaryPath && fileIdentity(file) === verified ? file : null;
+  }
+
+  /** ACP registrations use a stable path. Explicit user commands stay verbatim. */
+  async activateAcpBinary(): Promise<string | null> {
+    const file = this.resolveExistingBinaryPath();
+    return file && !this.override() ? publishAcpCommand(file) : file;
   }
 
   /** Restore a local binary without triggering any network call. */

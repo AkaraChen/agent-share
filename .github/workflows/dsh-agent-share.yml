@@ -12,6 +12,24 @@ on:
         default: false
 
 jobs:
+  acp-command:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest, macos-15]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+      - run: bun install --frozen-lockfile --ignore-scripts --filter dsh-agent-share
+      - run: node --test dsh/test/acp-command.test.ts
+
   package:
     runs-on: ubuntu-latest
     permissions:
@@ -36,6 +54,9 @@ jobs:
       - run: bun test agent-remote/test/oar-session-options.test.ts dsh/test/remote-target.test.ts dsh/test/plugin-stream-e2e.test.ts dsh/test/client-ui.test.tsx dsh/test/network-and-skill.test.ts dsh/test/stage19-ux-flows.test.ts dsh/test/binary-manager.test.ts dsh/test/cross-version-compat.test.ts
         env:
           TEST_AGENT_REMOTE_BIN: ${{ github.workspace }}/agent-remote/dist/agent-remote
+      - run: node --test dsh/test/acp-command.test.ts
+      - name: Restore and fork local and SSH sessions after ACP process restart
+        run: bun test dsh/test/e2e-acp-stdio.test.ts -t "Synced ACP entry"
       - run: npm pack
         working-directory: dsh
       - name: Check packed plugin
@@ -49,7 +70,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: package
+    needs: [package, acp-command]
     if: github.repository == 'AkaraChen/agent-share' && github.event_name == 'workflow_dispatch' && inputs.publish_npm == true
     runs-on: ubuntu-latest
     permissions:

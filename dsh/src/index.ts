@@ -364,7 +364,7 @@ export async function createAgentRemotePlugin(
 
   const syncAcp = async (): Promise<void> => {
     const entries = buildManagedAcpEntries({
-      binaryPath: binaryManager.resolveExistingBinaryPath(),
+      binaryPath: await binaryManager.activateAcpBinary(),
       localConfig: localServerManager.getConfig(),
       localState: localServerManager.getState(),
       localDataDir: localServerManager.getDataDir(),

@@ -121,6 +121,20 @@ flowchart TB
 
 所有权协调的范围是同一个服务实例。SQLite 在写事务内分配事件序号，独立启动的多个服务进程不会共享内存里的会话管理器。
 
+### 本机进程重启与版本升级
+
+| 入口 | 谁保留会话 | 新进程如何继续 |
+|---|---|---|
+| `local --data-dir <dir>` 或设置 `AGENT_REMOTE_DATA_DIR` | 本机 `<dir>/local-acp/local.db` | 相同数据目录与 Agent 下，`session/load` 回放历史，`session/resume` 只恢复绑定。 |
+| 不指定数据目录的 `local` | 当前进程的内存 SQLite | 不宣告 `loadSession` 和 `sessionCapabilities.resume`。退出后无法恢复。 |
+| `connect` | 共享端服务的数据库 | 客户端重连后按成员和 Agent 恢复会话，仍需通过服务端授权。 |
+
+[本机入口](../agent-remote/src/acp/local.ts)复用 Drizzle 迁移与 ACP 存储，把原生会话 ID、配置和可回放的事件写在独立目录中。启动时用 SQLite 的短事务串行化首次建库和迁移，探测和会话可以同时启动。该事务不覆盖对话，也不协调两个本机进程同时操作同一个会话。底层 Agent 仍需保留原生会话，才能恢复模型上下文。
+
+[插件的二进制管理器](../dsh/src/host/binary-manager.ts)按版本缓存下载。版本校验通过后才把 ACP 命令固定到 `<DSH_HOME>/cache/agent-remote/current/agent-remote`，Windows 下带 `.exe`。由 [symlink-dir](https://github.com/pnpm/symlink-dir) 创建目录链接，Windows 无符号链接权限时使用目录联接。升级时先创建新链接，再由 [rename-overwrite](https://www.npmjs.com/package/rename-overwrite) 替换入口。若替换失败且入口丢失，插件会尝试恢复旧链接。自定义路径不走这个入口。首次从版本路径迁入或启动参数变化仍可能改变适配器的启动指纹。
+
+[回归测试](../dsh/test/e2e-acp-stdio.test.ts)分别重启本机和 SSH 客户端，检查历史回放、原生 ID 续用以及分叉 ID 独立性。[命令路径测试](../dsh/test/acp-command.test.ts)覆盖升级、回退和版本校验失败。
+
 ## Agent Share 的工作区入口
 
 DSH 通过 `agents` 和 `remote-agents` 的 `--json --catalog` 获取可用 Agent 和成员可用的模型。本机扫描只列出已安装的 Agent。主会话和子 Agent 共用 `local` 或 `connect` 的启动参数，`--tools borrower` 表示工具使用借用方工作区。执行位置由 `agent-remote` 在启动时选择。
