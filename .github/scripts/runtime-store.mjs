@@ -1,9 +1,9 @@
-import { hash } from "node:crypto";
+import crypto from "node:crypto";
 import { AwsClient } from "aws4fetch";
 
-// Compare the actual account name, not a caller-supplied email or the email
-// of someone who might also belong to an organization. Keep PII out of git.
-const ownerPin = "0fc6568788dd719893594d66390fe2ccf507c630a9f25d6303b831b82a64c6d9";
+// SHA-256 of the entire lowercased personal display name, including "'s Account".
+// Keep the name private and the pin independent of the deployment environment.
+const ownerPin = "09eb559eb51eaa4dd5f37a7a71ecb2267f010e9bd1e1ba35456c95f00ba41ca1";
 
 async function checkAccount(id, token) {
   let account;
@@ -17,8 +17,9 @@ async function checkAccount(id, token) {
   } catch {
     throw new Error("Could not verify Cloudflare account");
   }
-  if (account?.id !== id || account.managed_by?.parent_org_id || account.managed_by?.root_org_id ||
-      typeof account.name !== "string" || hash("sha256", account.name.toLowerCase()) !== ownerPin) {
+  const org = account?.managed_by;
+  if (account?.id !== id || org?.parent_org_id || org?.parent_org_name || org?.root_org_id ||
+      typeof account.name !== "string" || crypto.hash("sha256", account.name.toLowerCase()) !== ownerPin) {
     throw new Error("Expected the pinned personal Cloudflare account");
   }
 }
@@ -29,7 +30,7 @@ export async function r2Store(env) {
     RUNTIME_CF_ACCOUNT_READ_TOKEN: token,
     RUNTIME_R2_ACCESS_KEY_ID: accessKeyId, RUNTIME_R2_SECRET_ACCESS_KEY: secretAccessKey,
   } = env;
-  if (!/^[0-9a-f]{32}$/.test(id) || hash("sha256", id) !== pin) {
+  if (!/^[0-9a-f]{32}$/.test(id) || crypto.hash("sha256", id) !== pin) {
     throw new Error("Wrong Cloudflare account ID");
   }
   if (!token || !accessKeyId || !secretAccessKey) throw new Error("Missing restricted credentials");
@@ -45,7 +46,7 @@ export async function r2Store(env) {
         method, body, redirect: "error", signal: AbortSignal.timeout(120_000),
         headers: body && {
           "If-None-Match": "*",
-          "X-Amz-Content-Sha256": hash("sha256", body),
+          "X-Amz-Content-Sha256": crypto.hash("sha256", body),
           "Content-Type": key.endsWith(".zst") ? "application/zstd" : "text/plain",
         },
       });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { hash } from "node:crypto";
+import crypto, { hash } from "node:crypto";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,23 +32,52 @@ test("only stable tag pushes publish, dispatch requires explicit tag-only repair
   }
 });
 
+const id = "a".repeat(32);
+const email = "test@example.invalid";
+const displayName = `${email}'s Account`;
+const env = {
+  CLOUDFLARE_ACCOUNT_ID: id, CLOUDFLARE_ACCOUNT_ID_SHA256: hash("sha256", id),
+  RUNTIME_CF_ACCOUNT_READ_TOKEN: "mock", RUNTIME_R2_ACCESS_KEY_ID: "mock",
+  RUNTIME_R2_SECRET_ACCESS_KEY: "mock",
+};
+
+function mockPersonalName(t) {
+  // Map only the synthetic full-name digest to the reviewed pin. ID and
+  // payload hashes stay real, and the production code has no override.
+  const synthetic = hash("sha256", displayName.toLowerCase());
+  t.mock.method(crypto, "hash", (...args) => {
+    const digest = hash(...args);
+    return digest === synthetic
+      ? "09eb559eb51eaa4dd5f37a7a71ecb2267f010e9bd1e1ba35456c95f00ba41ca1"
+      : digest;
+  });
+}
+
 test("pin ID before lookup and reject other accounts before any S3 requests", async t => {
-  const id = "a".repeat(32);
-  const env = {
-    CLOUDFLARE_ACCOUNT_ID: id, CLOUDFLARE_ACCOUNT_ID_SHA256: hash("sha256", id),
-    RUNTIME_CF_ACCOUNT_READ_TOKEN: "mock", RUNTIME_R2_ACCESS_KEY_ID: "mock",
-    RUNTIME_R2_SECRET_ACCESS_KEY: "mock",
-  };
+  mockPersonalName(t);
+  let account;
   const lookups = [];
   t.mock.method(globalThis, "fetch", async url => {
     lookups.push(url);
-    return Response.json({ success: true, result: { id, name: "org@example.com" } });
+    return Response.json({ success: true, result: account });
   });
   await assert.rejects(r2Store({ ...env, CLOUDFLARE_ACCOUNT_ID: "b".repeat(32) }), /Wrong Cloudflare account ID/);
+  await assert.rejects(r2Store({ ...env, CLOUDFLARE_ACCOUNT_ID_SHA256: "" }), /Wrong Cloudflare account ID/);
   await assert.rejects(r2Store({ ...env, RUNTIME_CF_ACCOUNT_READ_TOKEN: "" }), /Missing restricted/);
   assert.deepEqual(lookups, []);
-  await assert.rejects(r2Store(env), /Expected the pinned personal/);
-  assert.deepEqual(lookups, [`https://api.cloudflare.com/client/v4/accounts/${id}`]);
+  const rejected = [
+    ...[email, `other-${displayName}`, `${displayName} extra`, ` ${displayName}`, `${displayName} `, `${email}'s Team`]
+      .map(name => ({ id, name })),
+    { id: "b".repeat(32), name: displayName },
+    { id, name: displayName, managed_by: { parent_org_id: "org" } },
+    { id, name: displayName, managed_by: { parent_org_name: "org" } },
+    { id, name: displayName, managed_by: { root_org_id: "org" } },
+  ];
+  for (account of rejected) {
+    const ownerPin = hash("sha256", account.name.toLowerCase());
+    await assert.rejects(r2Store({ ...env, ownerPin, OWNER_PIN: ownerPin }), /Expected the pinned personal/);
+  }
+  assert.deepEqual(lookups, rejected.map(() => `https://api.cloudflare.com/client/v4/accounts/${id}`));
 });
 
 function fixture(t) {
@@ -76,6 +105,42 @@ function fixture(t) {
 
 const keys = [...binaries.map(name => name + ".zst"), "SHA256SUMS"]
   .map(name => `agent-remote/${tag}/${name}`);
+
+test("exact personal display name permits signed, create-only S3 writes and readback", async t => {
+  mockPersonalName(t);
+  const { dir, sums } = fixture(t);
+  const objects = new Map();
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (req, init) => {
+    if (typeof req === "string") {
+      assert.equal(req, `https://api.cloudflare.com/client/v4/accounts/${id}`);
+      assert.equal(init.redirect, "error");
+      assert.equal(init.headers.authorization, "Bearer mock");
+      return Response.json({ success: true, result: { id, name: displayName.toUpperCase() } });
+    }
+    const base = `https://${id}.r2.cloudflarestorage.com/agent-share-cdn/`;
+    assert.ok(req.url.startsWith(base));
+    const key = req.url.slice(base.length);
+    requests.push([req.method, key]);
+    assert.equal(req.redirect, "error");
+    assert.ok(req.headers.get("authorization")?.startsWith("AWS4-HMAC-SHA256 "));
+    if (req.method === "GET") {
+      return objects.has(key) ? new Response(objects.get(key)) : new Response(null, { status: 404 });
+    }
+    assert.equal(req.method, "PUT");
+    const bytes = Buffer.from(await req.arrayBuffer());
+    assert.equal(req.headers.get("if-none-match"), "*");
+    assert.equal(req.headers.get("x-amz-content-sha256"), hash("sha256", bytes));
+    objects.set(key, bytes);
+    return new Response(null);
+  });
+  await sync(dir, tag, await r2Store(env));
+  assert.deepEqual(requests, [
+    ...keys.map(key => ["GET", key]),
+    ...keys.flatMap(key => [["PUT", key], ["GET", key]]),
+  ]);
+  assert.deepEqual(objects.get(keys.at(-1)), readFileSync(sums));
+});
 
 test("write four compressed files and exact manifest last, skip matches, fill only a hole", async t => {
   const { dir, sums, store, objects, writes } = fixture(t);
