@@ -242,3 +242,51 @@ index 7995562..e193827 100644
                  if (result === null) {
                      return null;
                  }
+diff --git a/dist/shared/executable/process.js b/dist/shared/executable/process.js
+--- a/dist/shared/executable/process.js
++++ b/dist/shared/executable/process.js
+@@ -20,5 +20,24 @@
+  * Line parsing is attached lazily; protocol SDKs can consume the raw streams.
+  */
+ export function spawnLineProcess(command, args, options = {}) {
++    const prepare = launchers.get(command);
++    if (prepare === undefined) return spawnNativeLineProcess(command, args, options);
++    const launch = prepare(args);
++    try {
++        const proc = spawnNativeLineProcess(launch.command, launch.args, options);
++        proc.onExit(launch.dispose);
++        return proc;
++    } catch (error) {
++        launch.dispose();
++        throw error;
++    }
++}
++const launchers = new Map();
++export function registerExecutableLauncher(command, prepare) {
++    if (launchers.has(command)) throw new Error("Executable launcher already registered");
++    launchers.set(command, prepare);
++    return () => { if (launchers.get(command) === prepare) launchers.delete(command); };
++}
++function spawnNativeLineProcess(command, args, options) {
+     const target = windowsSpawnTarget(command, args, options);
+     const child = spawnChecked(() => spawn(target.command, [...target.args], {
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -17,4 +17,5 @@
+ import { qwenRuntime } from "./runtimes/qwen/index.js";
+ export * from "./contracts/index.js";
++export { registerExecutableLauncher } from "./shared/executable/process.js";
+ export { utcInstantFromDate } from "./shared/instant.js";
+ export { RuntimeRegistry, createRuntimeRegistry } from "./registry.js";
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -1,4 +1,7 @@
+ import { RuntimeRegistry } from "./registry.js";
+ export * from "./contracts/index.js";
++export declare function registerExecutableLauncher(command: string, prepare: (args: readonly string[]) => {
++    command: string; args: readonly string[]; dispose(): void;
++}): () => void;
+ export { utcInstantFromDate } from "./shared/instant.js";
+ export { RuntimeRegistry, createRuntimeRegistry } from "./registry.js";

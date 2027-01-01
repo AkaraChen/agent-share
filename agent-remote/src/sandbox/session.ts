@@ -9,7 +9,7 @@ import {
 } from "../proxy/index.ts";
 import { assertHostControlDirIsolated, createIsolatedHostControlDir } from "./index.ts";
 import {
-  createSandboxedExecutableWrapper,
+  bindSandboxedExecutable,
   startHostUnixRelay,
   type HostUnixRelay,
 } from "./relay.ts";
@@ -51,6 +51,7 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
   const resources = new AsyncDisposableStack();
   const dispose = () => resources.disposeAsync();
   let controlDir: string | undefined;
+  let executable: ReturnType<typeof bindSandboxedExecutable> | undefined;
   let mcpRelay: HostUnixRelay | undefined;
 
   // The actual workspace is known only after the tools backend has selected it.
@@ -78,7 +79,13 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
   async function releaseWorkspace() {
     const current = mcpRelay;
     mcpRelay = undefined;
-    await current?.close();
+    const previous = executable;
+    executable = undefined;
+    try {
+      previous?.dispose();
+    } finally {
+      await current?.close();
+    }
   }
 
   try {
@@ -98,7 +105,7 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
     // The session lease serializes workspace changes and drains callers before disposal.
     async function bindWorkspace({ workspaceRoot, mcpEndpoint }: Workspace): Promise<SandboxLaunch> {
       if (resources.disposed) throw new Error("Sandbox session closed.");
-      if (mcpRelay) throw new Error("Previous workspace is still bound.");
+      if (executable || mcpRelay) throw new Error("Previous workspace is still bound.");
       const mcpPort = mcpEndpoint && Number(new URL(mcpEndpoint.url).port);
       if (mcpPort) {
         mcpRelay = await startHostUnixRelay({
@@ -108,7 +115,7 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
       }
       try {
         if (installation.via === "executable") {
-          const command = createSandboxedExecutableWrapper({
+          executable = bindSandboxedExecutable({
             sessionTempDir,
             controlDir: controlDirFor(workspaceRoot),
             workspaceRoot,
@@ -119,7 +126,7 @@ export async function createSandboxSession(options: SandboxSessionOptions) {
               mcpSocketPath: mcpRelay?.socketPath, mcpPort, mcpToken: mcpEndpoint?.token,
             },
           });
-          return { effectiveInstallation: { ...installation, command } };
+          return { effectiveInstallation: { ...installation, command: executable.command } };
         }
         // Bundled runtimes start their own child. Never pass the host key to it.
         return {

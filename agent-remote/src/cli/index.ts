@@ -836,14 +836,6 @@ if (import.meta.main) {
     }
     process.exit(0);
   }
-  if (internalCmd === "__sandbox-exec") {
-    ensureNativeAssetsExtracted();
-    await ensureKoffiAddonExtracted();
-    const { runHiddenSandboxExec } = await import("../sandbox/exec-runner.ts");
-    const exitCode = await runHiddenSandboxExec(process.argv.slice(3));
-    process.exit(exitCode);
-  }
-
   if (internalCmd === "__mcp-remote") {
     const rawSubArgs = process.argv.slice(3);
     const subArgs: string[] = [];

@@ -1,3 +1,4 @@
+import { runOarCommand } from "./oar-launch-fixture.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -11,7 +12,7 @@ import {
   computeEffectiveAgents,
 } from "../src/agents/index.ts";
 import {
-  createSandboxedExecutableWrapper,
+  bindSandboxedExecutable,
   runCommandInsideSandboxWithRelays,
   spawnCommandInsideSandboxWithRelays,
   startHostUnixRelay,
@@ -50,7 +51,7 @@ afterEach(() => {
 
 describe("sandbox placement & network policy invariants", () => {
   test.skipIf(process.platform !== "darwin")(
-    "cancellable public-only commands keep the managed Seatbelt proxy in __sandbox-exec",
+    "cancellable public-only commands keep the managed Seatbelt proxy in MXC",
     async () => {
       const result = await runInSandbox({
         workspaceRoot: fs.realpathSync(makeTempDir("seatbelt-workspace-")),
@@ -194,9 +195,11 @@ describe("sandbox placement & network policy invariants", () => {
       if (executable.via !== "executable") throw new Error("Missing launcher");
       controlDir = path.dirname(executable.command);
       expect(fs.lstatSync(controlDir).isDirectory()).toBe(true);
-      expect(fs.lstatSync(executable.command).isFile()).toBe(true);
+      expect(fs.lstatSync(executable.command).isDirectory()).toBe(true);
       expect(session.toolPolicy(workspaceRoot).extraDeniedPaths).toEqual([denied, controlDir]);
       await session.releaseWorkspace();
+      expect(fs.existsSync(executable.command)).toBe(false);
+      await expect(runOarCommand(executable.command, ["-c", "echo stale"], workspaceRoot)).rejects.toThrow();
 
       const alias = path.join(workspaceRoot, "alias");
       fs.symlinkSync(controlDir, alias, process.platform === "win32" ? "junction" : "dir");
@@ -217,7 +220,7 @@ describe("sandbox placement & network policy invariants", () => {
     await expect(session.bindWorkspace({ workspaceRoot })).rejects.toThrow(/closed/);
   });
 
-  test("createSandboxedExecutableWrapper refuses controlDir overlapping sessionTempDir or workspaceRoot", () => {
+  test("bindSandboxedExecutable refuses controlDir overlapping sessionTempDir or workspaceRoot", () => {
     const workspaceRoot = makeTempDir("ar-ctrl-ws-");
     const sessionTempDir = makeTempDir("ar-ctrl-sess-");
     const parentOfSession = makeTempDir("ar-ctrl-parent-");
@@ -246,7 +249,7 @@ describe("sandbox placement & network policy invariants", () => {
 
     for (const [controlDir, sessDir] of badControlDirs) {
       expect(() =>
-        createSandboxedExecutableWrapper({
+        bindSandboxedExecutable({
           sessionTempDir: sessDir,
           controlDir,
           workspaceRoot,
@@ -258,7 +261,7 @@ describe("sandbox placement & network policy invariants", () => {
     expect(fs.existsSync(nestedInsideWorkspace)).toBe(false);
 
     expect(() =>
-      createSandboxedExecutableWrapper({
+      bindSandboxedExecutable({
         sessionTempDir,
         controlDir: os.tmpdir(),
         workspaceRoot,
@@ -529,93 +532,48 @@ cat "${secretTxt}" 2>/dev/null || echo "SECRET_BLOCKED"
     expect(parsed.backends.some((b) => b.backend === "bubblewrap")).toBe(true);
   });
 
-  test("createSandboxedExecutableWrapper isolates host wrapper, exec config, and relay spec from writable sessionTempDir", async () => {
-    const caps = probeSandboxCapabilities();
-    expect(caps.support.isSupported).toBe(true);
-    expect(caps.support.availableMethods).toContain("bubblewrap");
-
-    const workspaceRoot = makeTempDir("ar-wrap-ws-");
-    const sessionTempDir = makeTempDir("ar-wrap-sess-");
-    const controlDir = makeTempDir("ar-wrap-ctrl-");
-    const binDir = makeTempDir("ar-wrap-bin-");
-
-    const mockServer = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: () => Response.json({ ok: true }),
+  test("OAR launches MXC directly, isolates per-launch files and preserves argv and stdin", async () => {
+    const workspaceRoot = makeTempDir("ar-oar-ws-");
+    const sessionTempDir = makeTempDir("ar-oar-sess-");
+    const controlDir = makeTempDir("ar-oar-ctrl-");
+    const binding = bindSandboxedExecutable({
+      sessionTempDir, controlDir, workspaceRoot, realCommand: "/bin/sh",
+      spec: {
+        proxySocketPath: path.join(sessionTempDir, "proxy.sock"),
+        proxySessionToken: "ar_sess_isolation_test", agentId: "codex", provider: "openai",
+      },
     });
-    const proxySocketPath = path.join(sessionTempDir, "proxy.sock");
-    const relay = await startHostUnixRelay({
-      socketPath: proxySocketPath,
-      targetPort: mockServer.port!,
-    });
-
     try {
-      const configPath = path.join(controlDir, "sandbox-exec-config.json");
-      const relaySpecPath = path.join(controlDir, "sandbox-relay-spec.json");
-      const targetScript = path.join(binDir, "probe-wrapper.sh");
-      fs.writeFileSync(
-        targetScript,
-        `#!/bin/sh
-echo "TOKEN=$OPENAI_API_KEY"
-echo "BASE=$OPENAI_BASE_URL"
-echo "HOME_ENTRIES=$(ls -A "$HOME" | tr '\\n' ',')"
-(echo "PWNED" > "${path.join(controlDir, "sandboxed-agent-wrapper.sh")}") 2>/dev/null && echo "WRAPPER_WRITABLE" || echo "WRAPPER_PROTECTED"
-(echo "PWNED" > "${configPath}") 2>/dev/null && echo "CONFIG_WRITABLE" || echo "CONFIG_PROTECTED"
-(echo "PWNED" > "${relaySpecPath}") 2>/dev/null && echo "SPEC_WRITABLE" || echo "SPEC_PROTECTED"
-cat "${path.join(controlDir, "sandboxed-agent-wrapper.sh")}" 2>/dev/null && echo "WRAPPER_READABLE" || echo "WRAPPER_HIDDEN"
-cat "${configPath}" 2>/dev/null && echo "CONFIG_READABLE" || echo "CONFIG_HIDDEN"
-`,
-        { mode: 0o755 },
-      );
-
-      const wrapperPath = createSandboxedExecutableWrapper({
-        sessionTempDir,
-        controlDir,
-        workspaceRoot,
-        realCommand: targetScript,
-        spec: {
-          proxySocketPath,
-          proxySessionToken: "ar_sess_wrapper_isolation_test",
-          agentId: "codex",
-          provider: "openai",
-        },
-      });
-
-      expect(path.dirname(wrapperPath)).toBe(path.resolve(controlDir));
-      expect(fs.existsSync(path.join(sessionTempDir, "sandboxed-agent-wrapper.sh"))).toBe(false);
-      expect(fs.existsSync(path.join(sessionTempDir, "sandbox-exec-config.json"))).toBe(false);
-      expect(fs.existsSync(path.join(sessionTempDir, "sandbox-relay-spec.json"))).toBe(false);
-
-      const wrapperBefore = fs.readFileSync(wrapperPath, "utf8");
-      const configBefore = fs.readFileSync(configPath, "utf8");
-      const specBefore = fs.readFileSync(relaySpecPath, "utf8");
-
-      const proc = Bun.spawnSync([wrapperPath], {
-        cwd: workspaceRoot,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const stdout = proc.stdout.toString("utf8");
-      expect(proc.exitCode).toBe(0);
-      expect(stdout).toContain("TOKEN=ar_sess_wrapper_isolation_test");
-      expect(stdout).toContain("BASE=http://127.0.0.1:");
-      expect(stdout).toContain("WRAPPER_PROTECTED");
-      expect(stdout).toContain("CONFIG_PROTECTED");
-      expect(stdout).toContain("SPEC_PROTECTED");
-      expect(stdout).toContain("WRAPPER_HIDDEN");
-      expect(stdout).toContain("CONFIG_HIDDEN");
-      expect(stdout).not.toContain("sandboxed-agent-wrapper.sh");
-      expect(stdout).not.toContain("sandbox-exec-config.json");
-      expect(stdout).not.toContain("sandbox-relay-spec.json");
-
-      expect(fs.readFileSync(wrapperPath, "utf8")).toBe(wrapperBefore);
-      expect(fs.readFileSync(configPath, "utf8")).toBe(configBefore);
-      expect(fs.readFileSync(relaySpecPath, "utf8")).toBe(specBefore);
+      const probe = async (value: string) => {
+        const script = `set -eu
+read -r line
+printf '%s\\n' "$line" "$1" "$2" "$OPENAI_API_KEY" "$OPENAI_BASE_URL"
+for spec in "$3"/launch-*/sandbox-relay-spec.json; do
+  test -r "$spec"
+  ! (echo changed > "$spec") 2>/dev/null || exit 21
+  config="$(dirname "$spec")/config.json"
+  ! cat "$config" 2>/dev/null || exit 22
+  ! (echo changed > "$config") 2>/dev/null || exit 23
+done`;
+        const output = await runOarCommand(binding.command,
+          ["-c", script, "probe", value, "", binding.command], workspaceRoot, "stdin-ok\n");
+        expect(output).toStartWith(`stdin-ok\n${value}\n\nar_sess_isolation_test\nhttp://127.0.0.1:`);
+      };
+      await Promise.all([probe("first ' $HOME $(echo bad)"), probe("二号\n* ; echo bad")]);
+      expect(fs.readdirSync(binding.command)).toEqual([]);
+      expect(fs.readdirSync(sessionTempDir)).toEqual([]);
     } finally {
-      await relay.close();
-      mockServer.stop();
+      binding.dispose();
     }
+    expect(fs.readdirSync(controlDir)).toEqual([]);
+  });
+
+  test("cancellable MXC shell preserves both pipes, status and timeout", async () => {
+    const options = { workspaceRoot: makeTempDir("ar-shell-"), signal: new AbortController().signal };
+    const result = await runInSandbox({ ...options, command: "printf hello; printf error >&2; exit 7" });
+    expect(result).toMatchObject({ stdout: "hello", stderr: "error", exitCode: 7, timedOut: false });
+    const slow = await runInSandbox({ ...options, command: "sleep 10", timeoutMs: 200 });
+    expect(slow).toMatchObject({ exitCode: 124, timedOut: true });
   });
 
   test("runInSandbox with AbortSignal keeps host config outside writable sessionTempDir even under concurrency", async () => {

@@ -1,5 +1,5 @@
+import { runOarCommand } from "./oar-launch-fixture.ts";
 import { afterEach, describe, expect, it } from "bun:test";
-import { spawn as spawnChild } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -40,8 +40,6 @@ import { serveAcpOverChannel } from "../src/acp/gateway.ts";
 import { AcpSessionManager } from "../src/acp/session-manager.ts";
 import {
   runCommandInsideSandboxWithRelays,
-  startHostUnixRelay,
-  writeSandboxRelaySpec,
 } from "../src/sandbox/relay.ts";
 import {
   createSessionProxyTokenStore,
@@ -1731,7 +1729,7 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
     }
   });
 
-  it("runs real via:'executable' runtime for Agent=inside × Tool=client through MXC spawnWithExtendedOptions, reaching StaticApiKeyProxy, exact-port MCP reverse tunnel, and blocking server DB in deniedPaths", async () => {
+  it("runs real via:'executable' runtime for Agent=inside × Tool=client through the native MXC executor, reaching StaticApiKeyProxy, exact-port MCP reverse tunnel, and blocking server DB in deniedPaths", async () => {
     const caps = probeSandboxCapabilities();
     if (!caps.canEnforceNoneNetwork) {
       return;
@@ -1746,7 +1744,7 @@ describe("Stage 3: SSH2 native ACP gateway & ultra-thin client E2E", () => {
       agentScriptPath,
       `import fs from "node:fs";
 
-const [mcpUrl, mcpToken, dbPathToProbe, wrapperPathToProbe] = process.argv.slice(2);
+const [mcpUrl, mcpToken, dbPathToProbe, launchHandleToProbe] = process.argv.slice(2);
 const envDump = JSON.stringify(process.env);
 const hasRealKeyInEnv = envDump.includes("sk-exec-inside-secret");
 
@@ -1819,12 +1817,23 @@ try {
   dbReadErrorMessage = err?.message ?? String(err);
 }
 
-let wrapperWriteBlocked = false;
-try {
-  fs.writeFileSync(wrapperPathToProbe, "PWNED");
-} catch {
-  wrapperWriteBlocked = true;
+const launchDirs = fs.readdirSync(launchHandleToProbe).filter(entry => entry.startsWith("launch-"));
+if (launchDirs.length !== 1) throw new Error("Missing mounted relay spec");
+const launchDir = launchHandleToProbe + "/" + launchDirs[0];
+function writeBlocked(file) {
+  try {
+    fs.writeFileSync(launchDir + "/" + file, "PWNED");
+    return false;
+  } catch {
+    return true;
+  }
 }
+const configWriteBlocked = writeBlocked("config.json");
+const specWriteBlocked = writeBlocked("sandbox-relay-spec.json");
+// The parent of the mount in the sandbox may be a writable, private tmpfs.
+try {
+  fs.writeFileSync(launchHandleToProbe + "/attempt.txt", "private");
+} catch {}
 const homeEntries = process.env.HOME ? fs.readdirSync(process.env.HOME) : [];
 
 console.log(JSON.stringify({
@@ -1837,7 +1846,7 @@ console.log(JSON.stringify({
   dbReadBlocked: dbReadErrorCode !== null,
   dbReadErrorCode,
   dbReadErrorMessage,
-  wrapperWriteBlocked,
+  configWriteBlocked, specWriteBlocked,
   homeEntries,
 }));
 `,
@@ -1858,7 +1867,7 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
     );
 
     let serverDbPath = "";
-    let capturedWrapperPath = "";
+    let launchHandle = "";
 
     const execRuntime = defineRuntime({
       id: "exec-agent",
@@ -1872,7 +1881,7 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
         if (installation.via !== "executable") {
           throw new Error("Expected executable installation");
         }
-        capturedWrapperPath = installation.command;
+        launchHandle = installation.command;
         const sessionId = `exec_${crypto.randomUUID()}`;
         const rawRecords: RawEvent[] = [];
         const eventObservers = new Set<(e: OarEvent) => void>();
@@ -1979,26 +1988,11 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
                 if (!httpMcp) throw new Error("Missing HTTP MCP server in options.mcpServers");
                 const mcpToken = (httpMcp.headers?.Authorization ?? "").replace(/^Bearer\s+/i, "");
 
-                // Spawn the wrapped executable command (`installation.command`) directly,
-                // just as a real OAR executable runtime adapter does!
-                const child = spawnChild(
+                const stdout = await runOarCommand(
                   installation.command,
                   [httpMcp.url, mcpToken, serverDbPath, installation.command],
-                  { cwd: options.cwd, stdio: ["ignore", "pipe", "pipe"] },
+                  options.cwd,
                 );
-                const outChunks: Buffer[] = [];
-                const errChunks: Buffer[] = [];
-                child.stdout?.on("data", (c: Buffer) => outChunks.push(c));
-                child.stderr?.on("data", (c: Buffer) => errChunks.push(c));
-                const exitCode = await new Promise<number | null>((resolve, reject) => {
-                  child.once("error", reject);
-                  child.once("close", (code) => resolve(code));
-                });
-                const stdout = Buffer.concat(outChunks).toString("utf8").trim();
-                const stderr = Buffer.concat(errChunks).toString("utf8").trim();
-                if (exitCode !== 0) {
-                  throw new Error(`Executable exited ${exitCode}: ${stderr}`);
-                }
                 emitFrame([
                   { kind: "text_delta", text: stdout },
                   { kind: "turn_ended", outcome: { kind: "completed" } },
@@ -2122,7 +2116,8 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
           dbReadBlocked: boolean;
           dbReadErrorCode: string | null;
           dbReadErrorMessage: string | null;
-          wrapperWriteBlocked: boolean;
+          configWriteBlocked: boolean;
+          specWriteBlocked: boolean;
           homeEntries: string[];
         };
 
@@ -2135,12 +2130,14 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
         expect(parsed.mcpWriteOk).toBe(true);
         expect(parsed.dbReadBlocked).toBe(true);
         expect(parsed.dbReadErrorCode).toBe("EACCES");
-        expect(parsed.wrapperWriteBlocked).toBe(true);
+        expect(parsed.configWriteBlocked).toBe(true);
+        expect(parsed.specWriteBlocked).toBe(true);
+        expect(fs.readdirSync(launchHandle)).toEqual([]);
         expect(parsed.homeEntries).not.toContain("sandboxed-agent-wrapper.sh");
         expect(parsed.homeEntries).not.toContain("sandbox-exec-config.json");
         expect(parsed.homeEntries).not.toContain("sandbox-relay-spec.json");
-        expect(capturedWrapperPath).not.toBe("");
-        expect(fs.existsSync(path.dirname(capturedWrapperPath))).toBe(true);
+        expect(launchHandle).not.toBe("");
+        expect(fs.existsSync(path.dirname(launchHandle))).toBe(true);
 
         // File was written on the client machine through exact-port MCP relay + reverse SSH tunnel!
         expect(fs.readFileSync(path.join(clientWorkspace, "from-inside-exec.txt"), "utf8")).toBe(
@@ -2149,7 +2146,7 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
 
         // A workspace switch must rebind the MCP relay without changing the proxy or
         // exposing host files. Exercise both directions with the real executable.
-        const firstWrapper = capturedWrapperPath;
+        const firstHandle = launchHandle;
         const clientFile = path.join(clientWorkspace, "from-inside-exec.txt");
         const sandboxFile = path.join(
           fixture.dataDir, "workspaces", fixture.aliceId, sessionId, "from-inside-exec.txt",
@@ -2163,7 +2160,8 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
             sessionId, prompt: [{ type: "text", text: "RUN_INSIDE_EXEC" }],
           });
           expect(turn.stopReason).toBe("end_turn");
-          expect(capturedWrapperPath).toBe(firstWrapper);
+          expect(path.dirname(launchHandle)).toBe(path.dirname(firstHandle));
+          expect(fs.existsSync(firstHandle)).toBe(false);
           expect(fixture.proxyTokenStore.size).toBe(1);
           expect(fs.existsSync(clientFile)).toBe(value === "client");
           expect(fs.existsSync(sandboxFile)).toBe(value === "sandbox");
@@ -2171,7 +2169,7 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
         }
         expect(receivedAuthHeaders).toHaveLength(3);
         await conn.agent.request("session/close", { sessionId });
-        expect(fs.existsSync(path.dirname(firstWrapper))).toBe(false);
+        expect(fs.existsSync(path.dirname(firstHandle))).toBe(false);
         expect(fixture.proxyTokenStore.size).toBe(0);
       } finally {
         conn.close();
@@ -2492,93 +2490,7 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
     expect(fs.existsSync(markerFile)).toBe(false);
   });
 
-  it("compiled dist/agent-remote __sandbox-exec runs native Rust sandbox-relay in empty /tmp", async () => {
-    const caps = probeSandboxCapabilities();
-    if (!caps.canEnforceNoneNetwork) {
-      return;
-    }
-
-    const compiledBin = path.resolve(import.meta.dirname, "../dist/agent-remote");
-    if (!fs.existsSync(compiledBin)) {
-      return;
-    }
-
-    const emptyTmp = createTempDir("agent-remote-compiled-relay-");
-    const ws = path.join(emptyTmp, "ws");
-    const sessTmp = path.join(emptyTmp, "sess");
-    fs.mkdirSync(ws, { recursive: true });
-    fs.mkdirSync(sessTmp, { recursive: true, mode: 0o700 });
-
-    const mockServer = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch() {
-        return Response.json({ ok: true, from: "compiled-binary-relay" });
-      },
-    });
-
-    const proxySocketPath = path.join(sessTmp, "proxy.sock");
-    const relay = await startHostUnixRelay({
-      socketPath: proxySocketPath,
-      targetPort: mockServer.port!,
-    });
-
-    try {
-      const controlDir = fs.mkdtempSync(path.join(emptyTmp, "ctrl-"));
-      const relaySpecPath = writeSandboxRelaySpec({
-        controlDir,
-        spec: {
-          proxySocketPath,
-          proxySessionToken: "ar_sess_compiled_test_token",
-          agentId: "codex",
-          provider: "openai",
-        },
-      });
-
-      const targetScript = path.join(sessTmp, "echo-env.sh");
-      fs.writeFileSync(
-        targetScript,
-        `#!/bin/sh
-echo "TOKEN=$OPENAI_API_KEY"
-echo "BASE=$OPENAI_BASE_URL"
-`,
-        { mode: 0o755 },
-      );
-
-      const configPath = path.join(controlDir, "sandbox-exec.json");
-      fs.writeFileSync(
-        configPath,
-        JSON.stringify({
-          workspaceRoot: ws,
-          workingDirectory: ws,
-          sessionTempDir: sessTmp,
-          networkMode: "none",
-          relaySpecPath,
-          realCommand: targetScript,
-        }),
-        { mode: 0o600 },
-      );
-
-      const proc = Bun.spawnSync([compiledBin, "__sandbox-exec", "--config", configPath, "--"], {
-        cwd: emptyTmp,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
-      const stdout = proc.stdout.toString("utf8");
-      const stderr = proc.stderr.toString("utf8");
-      expect(proc.exitCode).toBe(0);
-      expect(stderr).not.toContain("Unknown command");
-      expect(stderr).not.toContain("BUN_BE_BUN");
-      expect(stdout).toContain("TOKEN=ar_sess_compiled_test_token");
-      expect(stdout).toContain("BASE=http://127.0.0.1:");
-    } finally {
-      await relay.close();
-      mockServer.stop();
-    }
-  });
-
-  it("cleans up relays, proxy token, and temp/control directories when executable wrapper setup fails", async () => {
+  it("cleans up relays, proxy token, and temp/control directories when sandbox binding fails", async () => {
     const caps = probeSandboxCapabilities();
     if (!caps.canEnforceNoneNetwork) {
       return;
@@ -2732,7 +2644,7 @@ echo "BASE=$OPENAI_BASE_URL"
     try {
       await client.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION });
       // Using os.tmpdir() as workspaceRoot overlaps the hostControlDir created under os.tmpdir(),
-      // forcing createSandboxedExecutableWrapper to fail AFTER proxyRelay and mcpRelay have started.
+      // forcing the sandbox to reject setup after the proxy starts.
       await expect(
         client.agent.request("session/new", {
           cwd: os.tmpdir(),

@@ -19,6 +19,7 @@ static ACTIVE_BRIDGES: AtomicUsize = AtomicUsize::new(0);
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SandboxRelaySpec {
+    argv: Vec<String>,
     proxy_socket_path: String,
     mcp_socket_path: Option<String>,
     #[serde(default)]
@@ -61,32 +62,6 @@ impl Drop for BridgeSlot {
     fn drop(&mut self) {
         ACTIVE_BRIDGES.fetch_sub(1, Ordering::AcqRel);
     }
-}
-
-fn parse_args() -> Result<(String, Vec<String>), String> {
-    let mut args = env::args().skip(1);
-    let mut spec_path: Option<String> = None;
-    let mut target_args: Vec<String> = Vec::new();
-
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            target_args.extend(args);
-            break;
-        }
-        if arg == "--spec" {
-            spec_path = args.next();
-            continue;
-        }
-        if let Some(rest) = arg.strip_prefix("--spec=") {
-            spec_path = Some(rest.to_string());
-        }
-    }
-
-    let spec = spec_path.ok_or_else(|| "Missing --spec <path>".to_string())?;
-    if target_args.is_empty() {
-        return Err("Missing target command after --".to_string());
-    }
-    Ok((spec, target_args))
 }
 
 fn bridge_connection(mut local: TcpStream, socket_path: String, _slot: BridgeSlot) {
@@ -220,13 +195,14 @@ mod platform_exec {
     }
 }
 
-fn run(spec: SandboxRelaySpec, target_args: Vec<String>) -> Result<i32, String> {
+fn run(spec: SandboxRelaySpec) -> Result<i32, String> {
+    let (program, args) = spec.argv.split_first().ok_or("Missing target command")?;
     let proxy_port = start_tcp_to_unix_relay(spec.proxy_socket_path, 0)
         .map_err(|e| format!("Failed to start proxy relay: {e}"))?;
     let proxy_base_url = format!("http://127.0.0.1:{proxy_port}");
 
-    let mut cmd = Command::new(&target_args[0]);
-    cmd.args(&target_args[1..])
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -251,12 +227,12 @@ fn run(spec: SandboxRelaySpec, target_args: Vec<String>) -> Result<i32, String> 
 }
 
 fn main() {
-    let (spec_path, target_args) = match parse_args() {
-        Ok(v) => v,
-        Err(msg) => {
-            eprintln!("[sandbox-relay] {msg}");
-            process::exit(2);
-        }
+    let mut args = env::args().skip(1);
+    let (Some("--spec"), Some(spec_path), None) =
+        (args.next().as_deref(), args.next(), args.next())
+    else {
+        eprintln!("[sandbox-relay] Expected --spec <path>");
+        process::exit(2);
     };
 
     let raw = match fs::read_to_string(&spec_path) {
@@ -275,7 +251,7 @@ fn main() {
         }
     };
 
-    match run(spec, target_args) {
+    match run(spec) {
         Ok(code) => process::exit(code),
         Err(msg) => {
             eprintln!("[sandbox-relay] {msg}");

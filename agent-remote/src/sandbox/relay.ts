@@ -6,11 +6,12 @@ import * as path from "node:path";
 import type { ExecutionResult } from "@microsoft/mxc-sdk/v1";
 import { buildSandboxProxyEnv } from "../proxy/index.ts";
 import { getNativeCacheDir } from "../runtime/native-assets.ts";
-import { buildSelfCliInvocation } from "../runtime/self-cli.ts";
+import { registerExecutableLauncher } from "@botiverse/oar";
+import { prepareMxcLaunch } from "./mxc.ts";
 import {
   assertHostControlDirIsolated,
+  buildSandboxContainerRequest,
   createIsolatedHostControlDir,
-  isBroadHostDirectory,
   resolveSafeReadonlyExecutablePaths,
   runInSandbox,
   spawnInSandbox,
@@ -18,9 +19,9 @@ import {
   type SpawnedSandboxProcess,
 } from "./index.ts";
 import { EMBEDDED_SANDBOX_RELAY } from "./embedded-sandbox-relay.gen.ts";
-import type { SandboxExecConfig } from "./exec-runner.ts";
 
-export interface SandboxRelaySpecFile {
+interface SandboxRelaySpecFile {
+  argv: readonly string[];
   proxySocketPath: string;
   mcpSocketPath: string | null;
   mcpPort: number;
@@ -58,7 +59,7 @@ function extractRelayBinaryIfNeeded(sourcePath: string): string {
 /**
  * Ensures the standalone Rust `sandbox-relay` helper binary is available on disk:
  * - In compiled single-file binaries: extracts the embedded binary once to the native cache dir.
- * - In dev/test runs: uses `native/sandbox-relay/target/release/sandbox-relay` (building on demand if absent).
+ * - In dev/test runs: uses `native/sandbox-relay/target/release/sandbox-relay` (incrementally built on first use).
  */
 export function ensureSandboxRelayBinary(): string {
   if (cachedSandboxRelayPath && fs.existsSync(cachedSandboxRelayPath)) {
@@ -71,10 +72,10 @@ export function ensureSandboxRelayBinary(): string {
   const crateDir = path.resolve(import.meta.dir, "../../native/sandbox-relay");
   const binName = process.platform === "win32" ? "sandbox-relay.exe" : "sandbox-relay";
   const releaseBin = path.join(crateDir, "target", "release", binName);
-  if (!fs.existsSync(releaseBin)) {
+  {
     const proc = spawnSync(
       "cargo",
-      ["build", "--release", "--manifest-path", path.join(crateDir, "Cargo.toml")],
+      ["build", "--release", "--locked", "--manifest-path", path.join(crateDir, "Cargo.toml")],
       { cwd: crateDir, stdio: "inherit" },
     );
     if (proc.status !== 0 || !fs.existsSync(releaseBin)) {
@@ -197,7 +198,8 @@ export interface InsideSandboxRelayBridgeSpec {
  * helper binary (which runs inside the sandbox's private network namespace
  * without mounting the host `agent-remote` binary).
  */
-export function writeSandboxRelaySpec(params: {
+function writeSandboxRelaySpec(params: {
+  argv: readonly string[];
   controlDir: string;
   spec: InsideSandboxRelayBridgeSpec;
 }): string {
@@ -212,6 +214,7 @@ export function writeSandboxRelaySpec(params: {
   });
 
   const payload: SandboxRelaySpecFile = {
+    argv: params.argv,
     proxySocketPath: params.spec.proxySocketPath,
     mcpSocketPath: params.spec.mcpSocketPath ?? null,
     mcpPort: params.spec.mcpPort ?? 0,
@@ -225,31 +228,14 @@ export function writeSandboxRelaySpec(params: {
   return specPath;
 }
 
-function shellQuote(arg: string): string {
-  return `'${arg.replaceAll("'", "'\\''")}'`;
-}
-
-/**
- * Builds the in-sandbox command invocation for the standalone Rust `sandbox-relay`
- * helper binary, mounting only that tiny helper and the spec file read-only
- * inside the sandbox (never mounting the full `agent-remote` binary, host
- * control directory, or using `BUN_BE_BUN=1`).
- */
-export function buildSandboxRelayInvocation(
-  specPath: string,
-  targetArgv: readonly string[],
-): { command: string; args: string[]; extraReadonlyPaths: string[] } {
-  const relayBin = ensureSandboxRelayBinary();
-  const extraReadonlyPaths = new Set<string>(resolveSafeReadonlyExecutablePaths(relayBin));
-  const resolvedSpecPath = path.resolve(specPath);
-  if (!isBroadHostDirectory(resolvedSpecPath)) {
-    extraReadonlyPaths.add(resolvedSpecPath);
+// Only these two host-generated paths enter the MXC command line. The Agent's
+// arguments are data in the read-only spec, never interpolated into a shell.
+function quotePath(value: string) {
+  if (process.platform === "win32") {
+    if (/["%!?\r\n]/.test(value)) throw new Error("Unsupported MXC executable path");
+    return `"${value}"`;
   }
-  return {
-    command: relayBin,
-    args: ["--spec", resolvedSpecPath, "--", ...targetArgv],
-    extraReadonlyPaths: Array.from(extraReadonlyPaths),
-  };
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 interface RelayCommandOptions {
@@ -266,32 +252,35 @@ interface RelayCommandOptions {
 
 // Both invocation styles share one host-only spec and the same read-only mounts.
 // A spawned child retains its spec until disposal, a one-shot command until exit.
-function prepareRelayCommand(options: RelayCommandOptions) {
+function prepareRelayCommand(options: RelayCommandOptions, parent?: string) {
   const { workspaceRoot, sessionTempDir, spec, targetArgv } = options;
-  const controlDir = createIsolatedHostControlDir("agent-remote-relay-", [
-    workspaceRoot, sessionTempDir,
-  ]);
+  const controlDir = parent
+    ? fs.mkdtempSync(path.join(parent, "launch-"))
+    : createIsolatedHostControlDir("agent-remote-relay-", [workspaceRoot, sessionTempDir]);
   const dispose = () => fs.rmSync(controlDir, { recursive: true, force: true });
   try {
-    const specPath = writeSandboxRelaySpec({ controlDir, spec });
-    const relay = buildSandboxRelayInvocation(specPath, targetArgv);
-    const readonly = new Set([...relay.extraReadonlyPaths, ...(options.extraReadonlyPaths ?? [])]);
-    for (const arg of targetArgv) {
-      for (const roPath of resolveSafeReadonlyExecutablePaths(arg)) readonly.add(roPath);
-    }
-    const request: SandboxExecutionOptions = {
-      command: [relay.command, ...relay.args].map(shellQuote).join(" "),
+    const specPath = writeSandboxRelaySpec({ controlDir, spec, argv: targetArgv });
+    const relay = ensureSandboxRelayBinary();
+    // A trusted direct invocation can include script paths. Dynamic OAR
+    // arguments (model names, MCP flags, etc.) must never grant file access.
+    const executablePaths = parent ? targetArgv.slice(0, 1) : targetArgv;
+    const request: SandboxExecutionOptions & { sessionTempDir: string } = {
+      command: `${quotePath(relay)} --spec ${quotePath(specPath)}`,
       workspaceRoot,
-      workingDirectory: workspaceRoot,
       sessionTempDir,
       networkMode: "none",
       extraEnv: options.extraEnv,
-      extraReadonlyPaths: [...readonly],
+      extraReadonlyPaths: [
+        ...resolveSafeReadonlyExecutablePaths(relay),
+        specPath,
+        ...executablePaths.flatMap(resolveSafeReadonlyExecutablePaths),
+        ...(options.extraReadonlyPaths ?? []),
+      ],
       extraDeniedPaths: options.extraDeniedPaths,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
     };
-    return { request, dispose };
+    return { request, controlDir, dispose };
   } catch (error) {
     dispose();
     throw error;
@@ -332,68 +321,47 @@ export async function runCommandInsideSandboxWithRelays(
 }
 
 /**
- * Generates an executable wrapper script inside a host-only `controlDir`
- * (never mounted read-write into the sandbox) for an `ExecutableInstallation`
- * runtime when `placement === "inside"`.
- *
- * Delegates 100% to `@microsoft/mxc-sdk/v1` (`spawnWithExtendedOptions(..., { stdio: "inherit" })`)
- * via `agent-remote`'s hidden `__sandbox-exec` subcommand — preserving full
- * `buildSandboxFilesystemPolicy` (`deniedPaths` including `~/.ssh`, `~/.aws`,
- * `~/.gnupg`, `~/.config`, and `extraDeniedPaths` such as the server DB dir)
- * across platforms with zero hand-rolled `bwrap` invocations.
+ * OAR knows the final argv (including resume/model/MCP flags) at spawn time.
+ * Bind an unexecutable directory as a unique, revocable launch handle. Stale
+ * handles and adapters bypassing OAR's launcher can never run the host Agent.
  */
-export function createSandboxedExecutableWrapper(options: {
+export function bindSandboxedExecutable(options: {
   sessionTempDir: string;
   controlDir: string;
   workspaceRoot: string;
   realCommand: string;
   spec: InsideSandboxRelayBridgeSpec;
-  extraReadonlyPaths?: readonly string[];
   extraDeniedPaths?: readonly string[];
-}): string {
-  const controlDir = assertHostControlDirIsolated(options.controlDir, [
-    options.sessionTempDir,
-    options.workspaceRoot,
-  ]);
-  const relaySpecPath = writeSandboxRelaySpec({
-    controlDir,
-    spec: options.spec,
+}) {
+  const { controlDir, workspaceRoot, sessionTempDir } = options;
+  const roots = [sessionTempDir, workspaceRoot];
+  const parent = assertHostControlDirIsolated(controlDir, roots);
+  const command = fs.mkdtempSync(path.join(parent, "agent-"));
+  const unregister = registerExecutableLauncher(command, (args) => {
+    assertHostControlDirIsolated(command, roots);
+    const launch = prepareRelayCommand({
+      ...options,
+      targetArgv: [options.realCommand, ...args],
+    }, command);
+    try {
+      return {
+        ...prepareMxcLaunch(launch.controlDir, buildSandboxContainerRequest(launch.request)),
+        dispose() {
+          // The session retries cleanup when the binding is released. An exit
+          // observer must not prevent OAR from notifying other listeners.
+          try { launch.dispose(); } catch { /* still in use */ }
+        },
+      };
+    } catch (error) {
+      launch.dispose();
+      throw error;
+    }
   });
-
-  const configPath = path.join(controlDir, "sandbox-exec-config.json");
-  const wrapperPath = path.join(controlDir, "sandboxed-agent-wrapper.sh");
-  const config: SandboxExecConfig = {
-    workspaceRoot: path.resolve(options.workspaceRoot),
-    workingDirectory: path.resolve(options.workspaceRoot),
-    sessionTempDir: path.resolve(options.sessionTempDir),
-    networkMode: "none",
-    relaySpecPath,
-    realCommand: options.realCommand,
-    ...(options.extraReadonlyPaths && options.extraReadonlyPaths.length > 0
-      ? { extraReadonlyPaths: [...options.extraReadonlyPaths] }
-      : {}),
-    extraDeniedPaths: [
-      ...(options.extraDeniedPaths ?? []),
-      configPath,
-      wrapperPath,
-    ],
+  return {
+    command,
+    dispose() {
+      unregister();
+      fs.rmSync(command, { recursive: true, force: true });
+    },
   };
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
-
-  const selfInvocation = buildSelfCliInvocation("__sandbox-exec", [
-    "--config",
-    configPath,
-    "--",
-  ]);
-  const execLine = [selfInvocation.command, ...selfInvocation.args]
-    .map(shellQuote)
-    .join(" ");
-
-  const script = `#!/bin/sh
-set -e
-exec ${execLine} "$@"
-`;
-
-  fs.writeFileSync(wrapperPath, script, { mode: 0o700 });
-  return wrapperPath;
 }

@@ -1,5 +1,5 @@
+import { runOarCommand } from "./oar-launch-fixture.ts";
 import { afterEach, describe, expect, it } from "bun:test";
-import { spawn as spawnChild } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -856,29 +856,7 @@ console.log(JSON.stringify({
 
             void (async () => {
               try {
-                const stdout = await new Promise<string>((resolve, reject) => {
-                  const child = spawnChild(installation.command, [mcpUrl, mcpToken], {
-                    cwd: options.cwd,
-                    stdio: ["ignore", "pipe", "pipe"],
-                  });
-                  const out: Buffer[] = [];
-                  const err: Buffer[] = [];
-                  child.stdout.on("data", (d: Buffer) => out.push(d));
-                  child.stderr.on("data", (d: Buffer) => err.push(d));
-                  child.once("error", reject);
-                  child.once("close", (code) => {
-                    if (code !== 0) {
-                      reject(
-                        new Error(
-                          `Sandbox child exited ${code}: ${Buffer.concat(err).toString("utf8")}`,
-                        ),
-                      );
-                    } else {
-                      resolve(Buffer.concat(out).toString("utf8"));
-                    }
-                  });
-                });
-
+                const stdout = await runOarCommand(installation.command, [mcpUrl, mcpToken], options.cwd);
                 emitFrame([
                   { kind: "text_delta", text: stdout.trim() },
                   { kind: "turn_ended", outcome: { kind: "completed" } },

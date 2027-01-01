@@ -18,7 +18,7 @@ import {
   type NetworkPolicy,
   type PlatformSupport,
 } from "@microsoft/mxc-sdk/v1";
-import type { SandboxExecConfig } from "./exec-runner.ts";
+import { prepareMxcLaunch } from "./mxc.ts";
 import type { AgentPlacement } from "../contracts/index.ts";
 import { startAntiLanProxy, type AntiLanProxyServer } from "../network/anti-lan-proxy.ts";
 import { getForbiddenEgressCidrs } from "../network/ip-guard.ts";
@@ -26,7 +26,6 @@ import {
   ensureKoffiAddonExtracted,
   ensureNativeAssetsExtracted,
 } from "../runtime/native-assets.ts";
-import { buildSelfCliInvocation } from "../runtime/self-cli.ts";
 import { killProcessTree } from "../tools/workspace-path.ts";
 
 export type SandboxNetworkMode = "none" | "public-only";
@@ -774,8 +773,8 @@ export async function spawnInSandbox(
 
 /**
  * Runs a command to completion inside an MXC sandbox and captures stdout/stderr/exitCode.
- * Uses `mxc.spawn` when an `AbortSignal` is supplied so cancellation kills the sandbox
- * process immediately; otherwise delegates directly to `mxc.run`.
+ * For cancellable calls Bun owns the pipes to the native MXC executor.
+ * Without cancellation the SDK captures the output in process.
  */
 export async function runInSandbox(options: SandboxExecutionOptions): Promise<ExecutionResult> {
   ensureNativeAssetsExtracted();
@@ -801,50 +800,26 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
       proxyUrl = managedProxy.url;
     }
 
-    const request = buildSandboxContainerRequest({
-      ...options,
-      sessionTempDir,
-      proxyUrl,
-    });
-
     if (!options.signal) {
-      return await mxcRun(request);
+      return await mxcRun(buildSandboxContainerRequest({ ...options, sessionTempDir, proxyUrl }));
     }
-
-    // When an AbortSignal is provided, run via our hidden `__sandbox-exec`
-    // (which invokes `@microsoft/mxc-sdk/v1` `spawnWithExtendedOptions(..., { stdio: "inherit" })`)
-    // so aborting genuinely kills the sandboxed process tree and waits for exit
-    // BEFORE `finally` removes `sessionTempDir`.
-    // Keep the host-read config file outside `sessionTempDir` (which is mounted
-    // read-write as $HOME/$TMPDIR inside the sandbox) so a concurrent sandboxed
-    // process cannot read, tamper with, or collide on the config file.
+    // MXC's native stdio handles expect Node streams. Use the same policy with
+    // normal child_process pipes under Bun and keep the config host-only.
     hostConfigDir = createIsolatedHostControlDir("agent-remote-exec-", [
       options.workspaceRoot,
       sessionTempDir,
     ]);
-    const configPath = path.join(hostConfigDir, "config.json");
-    fs.writeFileSync(
-      configPath,
-      JSON.stringify({
-        command: options.command,
-        workspaceRoot: path.resolve(options.workspaceRoot),
-        workingDirectory: options.workingDirectory
-          ? path.resolve(options.workingDirectory)
-          : path.resolve(options.workspaceRoot),
-        sessionTempDir: path.resolve(sessionTempDir),
-        networkMode,
-        // The child rebuilds the policy. Forward the resolved URL, including
-        // the macOS proxy owned by this process until the command exits.
-        proxyUrl,
-        timeoutMs: options.timeoutMs,
-        extraEnv: options.extraEnv,
-        extraReadonlyPaths: options.extraReadonlyPaths ? [...options.extraReadonlyPaths] : undefined,
-        extraDeniedPaths: [...(options.extraDeniedPaths ?? []), hostConfigDir],
-      } satisfies SandboxExecConfig),
-      { mode: 0o600 },
-    );
-
-    const invocation = buildSelfCliInvocation("__sandbox-exec", ["--config", configPath]);
+    const invocation = prepareMxcLaunch(hostConfigDir, buildSandboxContainerRequest({
+      ...options,
+      sessionTempDir,
+      proxyUrl,
+      // Leave MXC a backstop if the parent is lost. The parent reports an
+      // ordinary deadline as exit 124 before MXC returns a generic failure.
+      timeoutMs: options.timeoutMs && options.timeoutMs > 0
+        ? options.timeoutMs + 1000 : options.timeoutMs,
+      extraDeniedPaths: [...(options.extraDeniedPaths ?? []), hostConfigDir],
+    }));
+    if (options.signal.aborted) throw new Error("Sandbox execution aborted before launch.");
     const isPosix = process.platform !== "win32";
     const child = spawnChild(invocation.command, invocation.args, {
       detached: isPosix,
@@ -857,18 +832,19 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
     child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
     let aborted = false;
+    let timedOut = false;
     let fallbackKillTimer: ReturnType<typeof setTimeout> | null = null;
     const onAbort = () => {
+      if (aborted) return;
       aborted = true;
-      // 1. Send SIGTERM first so `__sandbox-exec` runs its signal handler and calls
-      //    MXC native `proc.kill()` + `proc.dispose()` (handles `--new-session` bwrap cleanly).
+      // Give the native executor a chance to tear down its sandbox first.
       try {
         child.kill("SIGTERM");
       } catch {
         // Ignore if already exited
       }
 
-      // 2. Bounded 150ms fallback in case `__sandbox-exec` did not exit gracefully.
+      // Bound the wait if the executor did not exit gracefully.
       fallbackKillTimer = setTimeout(() => {
         if (child.exitCode === null && child.pid !== undefined) {
           void killProcessTree(child.pid, "SIGKILL").finally(() => {
@@ -888,6 +864,15 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
     };
     options.signal.addEventListener("abort", onAbort, { once: true });
 
+    // MXC's CLI reports its own timeouts as a generic backend failure. Own the
+    // deadline here too, so a tool timeout stays distinct from a normal exit.
+    const deadline = options.timeoutMs && options.timeoutMs > 0
+      ? setTimeout(() => {
+          if (aborted || child.exitCode !== null || child.signalCode !== null) return;
+          timedOut = true;
+          onAbort();
+        }, options.timeoutMs)
+      : undefined;
     const exitCode = await new Promise<number | null>((resolve, reject) => {
       let settled = false;
       const done = (code: number | null) => {
@@ -911,6 +896,7 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
       });
       child.once("close", (code) => done(code));
     }).finally(() => {
+      clearTimeout(deadline);
       if (fallbackKillTimer !== null) {
         clearTimeout(fallbackKillTimer);
         fallbackKillTimer = null;
@@ -918,15 +904,15 @@ export async function runInSandbox(options: SandboxExecutionOptions): Promise<Ex
       options.signal?.removeEventListener("abort", onAbort);
     });
 
-    if (aborted) {
+    if (aborted && !timedOut) {
       throw new Error("Sandbox execution aborted.");
     }
 
     return {
       stdout: Buffer.concat(stdoutChunks).toString("utf8"),
       stderr: Buffer.concat(stderrChunks).toString("utf8"),
-      exitCode: exitCode ?? 1,
-      timedOut: exitCode === 124,
+      exitCode: timedOut ? 124 : exitCode ?? 1,
+      timedOut,
       warnings: [],
     };
   } finally {
