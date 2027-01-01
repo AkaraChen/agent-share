@@ -4,12 +4,12 @@ import {
   ensureKoffiAddonExtracted,
   ensureNativeAssetsExtracted,
 } from "../runtime/native-assets.ts";
-import { buildSandboxRelayInvocation } from "./sandbox-relay.ts";
+import { buildSandboxRelayInvocation } from "./relay.ts";
 import {
   buildSandboxContainerRequest,
   resolveSafeReadonlyExecutablePaths,
   type SandboxNetworkMode,
-} from "../sandbox/index.ts";
+} from "./index.ts";
 
 export interface SandboxExecConfig {
   workspaceRoot: string;

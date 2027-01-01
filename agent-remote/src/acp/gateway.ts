@@ -52,23 +52,17 @@ import {
 } from "../db/settings.ts";
 import {
   buildOarSessionOptions,
-  createSandboxedExecutableWrapper,
   isDestructiveWorkspaceTool,
   startClientMcpBridge,
-  startHostUnixRelay,
   translateAccountUsageToQuotaPools,
   translateOarEventToAcpUpdates,
   translateOarTokenTotalsToAcpUsage,
   type ClientMcpBridge,
-  type HostUnixRelay,
   type OpenReverseTunnelStreamFn,
   type ParsedAcpExecCommand,
 } from "../engine/index.ts";
-import {
-  issueSessionProxyToken,
-  revokeSessionProxyToken,
-  type SessionProxyTokenStore,
-} from "../proxy/index.ts";
+import type { SessionProxyTokenStore } from "../proxy/index.ts";
+import { createSandboxSession, type SandboxSession } from "../sandbox/session.ts";
 import {
   assertPlacementAllowed,
   isHostSandboxAvailable,
@@ -182,13 +176,8 @@ interface ActiveManagedSession {
   authorizeToolCall: AuthorizeToolCallFn;
   clientMcpBridge?: ClientMcpBridge;
   sandboxMcpServer?: ServedMcpTools;
-  proxyRelay?: HostUnixRelay;
-  mcpRelay?: HostUnixRelay;
-  proxySocketPath?: string;
-  proxyProvider?: string;
-  proxyToken?: string;
+  sandbox?: SandboxSession;
   sessionTempDir?: string;
-  hostControlDir?: string;
   clientStubDir?: string;
   catalog: readonly ModelEntry[];
   catalogStatus: ModelCatalogDiscoveryStatus;
@@ -332,21 +321,18 @@ function decodePromptImages(
   return decoded;
 }
 
+// Shared ACP scratch space for prompt images, MCP tokens and the sandbox's writable HOME.
+function createSessionTempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-sess-"));
+}
+
 function writePromptImages(
   managed: ActiveManagedSession,
   decoded: readonly DecodedPromptImage[],
 ): Array<{ path: string; mediaType: string }> {
   if (decoded.length === 0) return [];
 
-  if (!managed.sessionTempDir) {
-    managed.sessionTempDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "agent-remote-sess-"),
-    );
-    if (process.platform !== "win32") {
-      fs.chmodSync(managed.sessionTempDir, 0o700);
-    }
-  }
-
+  managed.sessionTempDir ??= createSessionTempDir();
   const imagesDir = path.join(managed.sessionTempDir, "prompt-images");
   fs.mkdirSync(imagesDir, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") {
@@ -606,26 +592,6 @@ export async function serveAcpOverChannel(
     }
   }
 
-  const revokeToken = (token: string) => {
-    if (options.proxyTokenStore) {
-      options.proxyTokenStore.revoke(token);
-    } else {
-      revokeSessionProxyToken(token);
-    }
-  };
-
-  const issueToken = (input: {
-    agentId: string;
-    provider: string;
-    upstreamBaseUrl: string;
-    apiKey: string;
-  }) => {
-    if (options.proxyTokenStore) {
-      return options.proxyTokenStore.issue(input);
-    }
-    return issueSessionProxyToken(input);
-  };
-
   const openSession = async <T>(
     sessionId: string,
     prepare: (lease: SessionLease) => Promise<T>,
@@ -681,27 +647,12 @@ export async function serveAcpOverChannel(
       await managed.sandboxMcpServer.close().catch(() => {});
       managed.sandboxMcpServer = undefined;
     }
-    if (managed.mcpRelay) {
-      await managed.mcpRelay.close().catch(() => {});
-      managed.mcpRelay = undefined;
-    }
-    if (managed.proxyRelay) {
-      await managed.proxyRelay.close().catch(() => {});
-      managed.proxyRelay = undefined;
-    }
-
-    if (managed.proxyToken) {
-      revokeToken(managed.proxyToken);
-      managed.proxyToken = undefined;
-    }
+    await managed.sandbox?.dispose().catch(() => {});
+    managed.sandbox = undefined;
 
     const sessionTempDir = managed.sessionTempDir;
     managed.sessionTempDir = undefined;
     safeRmDir(sessionTempDir);
-
-    const hostControlDir = managed.hostControlDir;
-    managed.hostControlDir = undefined;
-    safeRmDir(hostControlDir);
 
     const clientStubDir = managed.clientStubDir;
     managed.clientStubDir = undefined;
@@ -1326,7 +1277,7 @@ export async function serveAcpOverChannel(
     sessionCwd: string;
     tools: "client" | "sandbox";
     sessionTempDir?: string;
-    extraDeniedPaths?: readonly string[];
+    sandbox?: SandboxSession;
     authorizeToolCall: AuthorizeToolCallFn;
     executeBash?: ExecuteBashFn;
     existingClientStubDir?: string;
@@ -1336,14 +1287,12 @@ export async function serveAcpOverChannel(
     clientMcpBridge?: ClientMcpBridge;
     sandboxMcpServer?: ServedMcpTools;
     mcpEndpoint?: { url: string; token: string };
-    mcpPortForRelay?: number;
   }> => {
     let workspaceRoot: string;
     let clientStubDir = params.existingClientStubDir;
     let clientMcpBridge: ClientMcpBridge | undefined;
     let sandboxMcpServer: ServedMcpTools | undefined;
     let mcpEndpoint: { url: string; token: string } | undefined;
-    let mcpPortForRelay: number | undefined;
 
     if (params.tools === "client") {
       if (options.localMode) {
@@ -1362,11 +1311,9 @@ export async function serveAcpOverChannel(
           token: localToken,
         };
         const localUrlPort = new URL(sandboxMcpServer.server.url).port;
-        mcpPortForRelay = localUrlPort ? Number(localUrlPort) : undefined;
-        if (isDshClient && mcpPortForRelay) {
-          clientMcpBridge = await startLocalMcpRouter(mcpPortForRelay, localToken);
+        if (isDshClient && localUrlPort) {
+          clientMcpBridge = await startLocalMcpRouter(Number(localUrlPort), localToken);
           mcpEndpoint = { url: clientMcpBridge.url, token: clientMcpBridge.token };
-          mcpPortForRelay = clientMcpBridge.port;
         }
       } else {
         // NEVER pass the client's remote filesystem path as the server-side OAR cwd:
@@ -1400,7 +1347,6 @@ export async function serveAcpOverChannel(
             url: clientMcpBridge.url,
             token: clientMcpBridge.token,
           };
-          mcpPortForRelay = clientMcpBridge.port;
         }
       }
     } else {
@@ -1417,10 +1363,10 @@ export async function serveAcpOverChannel(
       sandboxMcpServer = await serveWorkspaceMcp({
         workspaceRoot,
         bashMode: "sandbox",
-        sandbox: {
+        sandbox: params.sandbox?.toolPolicy(workspaceRoot) ?? {
           networkMode: "none",
           sessionTempDir: params.sessionTempDir,
-          extraDeniedPaths: params.extraDeniedPaths ?? options.extraDeniedPaths,
+          extraDeniedPaths: options.extraDeniedPaths,
         },
         authorizeToolCall: params.authorizeToolCall,
       });
@@ -1430,8 +1376,6 @@ export async function serveAcpOverChannel(
         url: sandboxMcpServer.server.url,
         token: sandboxToken,
       };
-      const sandboxUrlPort = new URL(sandboxMcpServer.server.url).port;
-      mcpPortForRelay = sandboxUrlPort ? Number(sandboxUrlPort) : undefined;
     }
 
     return {
@@ -1440,89 +1384,7 @@ export async function serveAcpOverChannel(
       clientMcpBridge,
       sandboxMcpServer,
       mcpEndpoint,
-      mcpPortForRelay,
     };
-  };
-
-  const configureInsideToolsRelay = async (params: {
-    sessionTempDir: string;
-    hostControlDir?: string;
-    workspaceRoot: string;
-    proxySocketPath: string;
-    proxyToken: string;
-    proxyProvider: string;
-    mcpPortForRelay?: number;
-    mcpEndpoint?: { url: string; token: string };
-  }): Promise<{
-    mcpRelay?: HostUnixRelay;
-    effectiveInstallation: AvailableInstallation;
-    extraEnv?: Record<string, string | null>;
-  }> => {
-    let mcpSocketPath: string | undefined;
-    let mcpRelay: HostUnixRelay | undefined;
-    if (params.mcpPortForRelay !== undefined) {
-      mcpSocketPath = path.join(params.sessionTempDir, "mcp.sock");
-      mcpRelay = await startHostUnixRelay({
-        socketPath: mcpSocketPath,
-        targetPort: params.mcpPortForRelay,
-      });
-    }
-
-    try {
-      const relaySpec = {
-        proxySocketPath: params.proxySocketPath,
-        proxySessionToken: params.proxyToken,
-        agentId: options.execCommand.agentId,
-        provider: params.proxyProvider,
-        ...(mcpSocketPath ? { mcpSocketPath } : {}),
-        ...(params.mcpPortForRelay !== undefined ? { mcpPort: params.mcpPortForRelay } : {}),
-        ...(params.mcpEndpoint ? { mcpToken: params.mcpEndpoint.token } : {}),
-      };
-
-      if (admission.installation.via === "executable") {
-        if (!params.hostControlDir) {
-          throw new Error("Missing hostControlDir for inside sandbox executable wrapper.");
-        }
-        const wrapperPath = createSandboxedExecutableWrapper({
-          sessionTempDir: params.sessionTempDir,
-          controlDir: params.hostControlDir,
-          workspaceRoot: params.workspaceRoot,
-          realCommand: admission.installation.command,
-          spec: relaySpec,
-          extraDeniedPaths: options.extraDeniedPaths,
-        });
-        return {
-          mcpRelay,
-          effectiveInstallation: {
-            ...admission.installation,
-            command: wrapperPath,
-          },
-        };
-      }
-
-      // Bundled / in-process runtime: expose ONLY the UDS relay & ar_sess_* token
-      // (never the real API key) so the runtime runs its child inside MXC bubblewrap.
-      return {
-        mcpRelay,
-        effectiveInstallation: admission.installation,
-        extraEnv: {
-          AGENT_REMOTE_PLACEMENT: "inside",
-          AGENT_REMOTE_SANDBOX_TEMP_DIR: params.sessionTempDir,
-          AGENT_REMOTE_WORKSPACE_ROOT: params.workspaceRoot,
-          AGENT_REMOTE_PROXY_SOCKET: params.proxySocketPath,
-          AGENT_REMOTE_PROXY_TOKEN: params.proxyToken,
-          AGENT_REMOTE_PROXY_PROVIDER: params.proxyProvider,
-          ...(mcpSocketPath ? { AGENT_REMOTE_MCP_SOCKET: mcpSocketPath } : {}),
-          ...(params.mcpPortForRelay !== undefined
-            ? { AGENT_REMOTE_MCP_PORT: String(params.mcpPortForRelay) }
-            : {}),
-          ...(params.mcpEndpoint ? { AGENT_REMOTE_MCP_TOKEN: params.mcpEndpoint.token } : {}),
-        },
-      };
-    } catch (err) {
-      if (mcpRelay) await mcpRelay.close().catch(() => {});
-      throw err;
-    }
   };
 
   function syncDshServers(managed: ActiveManagedSession, servers: unknown) {
@@ -1556,47 +1418,27 @@ export async function serveAcpOverChannel(
       params.client,
     );
 
-    let proxyRelay: HostUnixRelay | undefined;
-    let mcpRelay: HostUnixRelay | undefined;
-    let proxySocketPath: string | undefined;
-    let proxyProvider: string | undefined;
+    let sandbox: SandboxSession | undefined;
     let clientMcpBridge: ClientMcpBridge | undefined;
     let sandboxMcpServer: ServedMcpTools | undefined;
     let sessionTempDir: string | undefined;
-    let hostControlDir: string | undefined;
-    let proxyToken: string | undefined;
-
-    const needsTempDir =
-      params.selectedTools === "sandbox" ||
-      options.execCommand.placement === "inside" ||
-      (params.selectedTools === "client" &&
-        (Boolean(options.localMode) ||
-          (options.execCommand.mcpPort !== undefined &&
-            Boolean(options.execCommand.mcpToken) &&
-            Boolean(options.openReverseStream))));
-
-    let workspaceRoot: string;
     let clientStubDir: string | undefined;
-    let mcpEndpoint: { url: string; token: string } | undefined;
-    let mcpPortForRelay: number | undefined;
 
     try {
-      if (needsTempDir) {
-        sessionTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-sess-"));
-        if (process.platform !== "win32") {
-          fs.chmodSync(sessionTempDir, 0o700);
-        }
+      if (options.execCommand.placement === "inside") {
+        sessionTempDir = createSessionTempDir();
+        sandbox = await createSandboxSession({
+          agentId: options.execCommand.agentId,
+          installation: admission.installation,
+          sessionTempDir,
+          extraDeniedPaths: options.extraDeniedPaths,
+          resolveHostApiKey,
+          proxyServerPort: options.proxyServerPort,
+          proxyTokenStore: options.proxyTokenStore,
+        });
+      } else if (params.selectedTools === "sandbox" || canUseClientTools) {
+        sessionTempDir = createSessionTempDir();
       }
-      if (options.execCommand.placement === "inside" && admission.installation.via === "executable") {
-        hostControlDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-remote-ctrl-"));
-        if (process.platform !== "win32") {
-          fs.chmodSync(hostControlDir, 0o700);
-        }
-      }
-
-      const sandboxExtraDeniedPaths = hostControlDir
-        ? [...(options.extraDeniedPaths ?? []), hostControlDir]
-        : options.extraDeniedPaths;
 
       const executeBash = buildTerminalBashExecutor(
         params.sessionId,
@@ -1608,75 +1450,24 @@ export async function serveAcpOverChannel(
         sessionCwd: params.sessionCwd,
         tools: params.selectedTools,
         sessionTempDir,
-        extraDeniedPaths: sandboxExtraDeniedPaths,
+        sandbox,
         authorizeToolCall,
         executeBash,
       });
-      workspaceRoot = backend.workspaceRoot;
       clientStubDir = backend.clientStubDir;
       clientMcpBridge = backend.clientMcpBridge;
       sandboxMcpServer = backend.sandboxMcpServer;
-      mcpEndpoint = backend.mcpEndpoint;
-      mcpPortForRelay = backend.mcpPortForRelay;
-
-      let effectiveInstallation: AvailableInstallation = admission.installation;
-      let extraEnv: Record<string, string | null> | undefined;
-
-      if (options.execCommand.placement === "inside") {
-        const hostResolved = resolveHostApiKey(options.execCommand.agentId);
-        if (!hostResolved || !hostResolved.apiKey.trim()) {
-          throw new Error(
-            `Static API key is required for agent "${options.execCommand.agentId}" when placement="inside".`,
-          );
-        }
-        if (!options.proxyServerPort) {
-          throw new Error("StaticApiKeyProxy server port is not configured on this server.");
-        }
-        if (!sessionTempDir) {
-          throw new Error("Missing sessionTempDir for inside sandbox placement.");
-        }
-
-        proxyProvider = hostResolved.provider;
-        const upstreamBaseUrl = hostResolved.upstreamBaseUrl;
-
-        const issued = issueToken({
-          agentId: options.execCommand.agentId,
-          provider: proxyProvider,
-          upstreamBaseUrl,
-          apiKey: hostResolved.apiKey,
-        });
-        proxyToken = issued.token;
-
-        proxySocketPath = path.join(sessionTempDir, "proxy.sock");
-        proxyRelay = await startHostUnixRelay({
-          socketPath: proxySocketPath,
-          targetPort: options.proxyServerPort,
-        });
-
-        const insideCfg = await configureInsideToolsRelay({
-          sessionTempDir,
-          hostControlDir,
-          workspaceRoot,
-          proxySocketPath,
-          proxyToken,
-          proxyProvider,
-          mcpPortForRelay,
-          mcpEndpoint,
-        });
-        mcpRelay = insideCfg.mcpRelay;
-        effectiveInstallation = insideCfg.effectiveInstallation;
-        extraEnv = insideCfg.extraEnv;
-      }
+      const launch = await sandbox?.bindWorkspace(backend);
 
       const managed: ActiveManagedSession = {
         sessionId: params.sessionId,
         lease: params.lease,
         cwd: params.sessionCwd,
         selectedTools: params.selectedTools,
-        workspaceRoot,
-        effectiveInstallation,
-        mcpEndpoint,
-        extraEnv,
+        workspaceRoot: backend.workspaceRoot,
+        effectiveInstallation: launch?.effectiveInstallation ?? admission.installation,
+        mcpEndpoint: backend.mcpEndpoint,
+        extraEnv: launch?.extraEnv,
         oarSession: null,
         oarDirty: true,
         pendingResumeNativeSessionId: params.resumeNativeSessionId,
@@ -1685,13 +1476,8 @@ export async function serveAcpOverChannel(
         authorizeToolCall,
         clientMcpBridge,
         sandboxMcpServer,
-        proxyRelay,
-        mcpRelay,
-        proxySocketPath,
-        proxyProvider,
-        proxyToken,
+        sandbox,
         sessionTempDir,
-        hostControlDir,
         clientStubDir,
         catalog: params.catalog,
         catalogStatus: params.catalogStatus,
@@ -1718,11 +1504,8 @@ export async function serveAcpOverChannel(
     } catch (err) {
       if (clientMcpBridge) await clientMcpBridge.close().catch(() => {});
       if (sandboxMcpServer) await sandboxMcpServer.close().catch(() => {});
-      if (mcpRelay) await mcpRelay.close().catch(() => {});
-      if (proxyRelay) await proxyRelay.close().catch(() => {});
-      if (proxyToken) revokeToken(proxyToken);
+      await sandbox?.dispose().catch(() => {});
       safeRmDir(sessionTempDir);
-      safeRmDir(hostControlDir);
       safeRmDir(clientStubDir);
       throw err;
     }
@@ -2049,29 +1832,16 @@ export async function serveAcpOverChannel(
               await managed.sandboxMcpServer.close().catch(() => {});
               managed.sandboxMcpServer = undefined;
             }
-            if (managed.mcpRelay) {
-              await managed.mcpRelay.close().catch(() => {});
-              managed.mcpRelay = undefined;
-            }
+            await managed.sandbox?.releaseWorkspace();
             managed.lease.assertCurrent("Session closed.");
-
-            if (!managed.sessionTempDir) {
-              managed.sessionTempDir = fs.mkdtempSync(
-                path.join(os.tmpdir(), "agent-remote-sess-"),
-              );
-              if (process.platform !== "win32") {
-                fs.chmodSync(managed.sessionTempDir, 0o700);
-              }
-            }
+            managed.sessionTempDir ??= createSessionTempDir();
 
             const nextBackend = await startToolsBackend({
               sessionId: managed.sessionId,
               sessionCwd: managed.cwd,
               tools: nextTools,
               sessionTempDir: managed.sessionTempDir,
-              extraDeniedPaths: managed.hostControlDir
-                ? [...(options.extraDeniedPaths ?? []), managed.hostControlDir]
-                : options.extraDeniedPaths,
+              sandbox: managed.sandbox,
               authorizeToolCall: managed.authorizeToolCall,
               executeBash: buildTerminalBashExecutor(
                 managed.sessionId,
@@ -2081,44 +1851,20 @@ export async function serveAcpOverChannel(
               existingClientStubDir: managed.clientStubDir,
             });
 
-            let nextEffectiveInstallation: AvailableInstallation = admission.installation;
-            let nextExtraEnv: Record<string, string | null> | undefined;
-            let nextMcpRelay: HostUnixRelay | undefined;
-
+            let launch;
             try {
               if (!managed.lease.isCurrent() || connectionClosed) {
                 throw RequestError.invalidParams("Session closed.");
               }
-              if (options.execCommand.placement === "inside") {
-                if (
-                  !managed.sessionTempDir ||
-                  !managed.proxySocketPath ||
-                  !managed.proxyToken ||
-                  !managed.proxyProvider
-                ) {
-                  throw new Error("Missing inside sandbox relay context for workspace switch.");
-                }
-                const insideCfg = await configureInsideToolsRelay({
-                  sessionTempDir: managed.sessionTempDir,
-                  hostControlDir: managed.hostControlDir,
-                  workspaceRoot: nextBackend.workspaceRoot,
-                  proxySocketPath: managed.proxySocketPath,
-                  proxyToken: managed.proxyToken,
-                  proxyProvider: managed.proxyProvider,
-                  mcpPortForRelay: nextBackend.mcpPortForRelay,
-                  mcpEndpoint: nextBackend.mcpEndpoint,
-                });
-                nextMcpRelay = insideCfg.mcpRelay;
-                nextEffectiveInstallation = insideCfg.effectiveInstallation;
-                nextExtraEnv = insideCfg.extraEnv;
-              }
+              launch = await managed.sandbox?.bindWorkspace(nextBackend);
               if (!managed.lease.isCurrent() || connectionClosed) {
                 throw RequestError.invalidParams("Session closed.");
               }
             } catch (err) {
               await nextBackend.clientMcpBridge?.close().catch(() => {});
               await nextBackend.sandboxMcpServer?.close().catch(() => {});
-              await nextMcpRelay?.close().catch(() => {});
+              await managed.sandbox?.releaseWorkspace().catch(() => {});
+              if (!managed.clientStubDir) safeRmDir(nextBackend.clientStubDir);
               throw err;
             }
 
@@ -2128,9 +1874,8 @@ export async function serveAcpOverChannel(
             managed.clientMcpBridge = nextBackend.clientMcpBridge;
             managed.sandboxMcpServer = nextBackend.sandboxMcpServer;
             managed.mcpEndpoint = nextBackend.mcpEndpoint;
-            managed.mcpRelay = nextMcpRelay;
-            managed.effectiveInstallation = nextEffectiveInstallation;
-            managed.extraEnv = nextExtraEnv;
+            managed.effectiveInstallation = launch?.effectiveInstallation ?? admission.installation;
+            managed.extraEnv = launch?.extraEnv;
             managed.oarDirty = true;
 
             updateAcpSession(options.db, managed.sessionId, {

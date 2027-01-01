@@ -42,7 +42,7 @@ import {
   runCommandInsideSandboxWithRelays,
   startHostUnixRelay,
   writeSandboxRelaySpec,
-} from "../src/engine/sandbox-relay.ts";
+} from "../src/sandbox/relay.ts";
 import {
   createSessionProxyTokenStore,
   createStaticApiKeyProxyApp,
@@ -2147,8 +2147,32 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
           "written from MXC inside executable over exact-port MCP relay",
         );
 
+        // A workspace switch must rebind the MCP relay without changing the proxy or
+        // exposing host files. Exercise both directions with the real executable.
+        const firstWrapper = capturedWrapperPath;
+        const clientFile = path.join(clientWorkspace, "from-inside-exec.txt");
+        const sandboxFile = path.join(
+          fixture.dataDir, "workspaces", fixture.aliceId, sessionId, "from-inside-exec.txt",
+        );
+        fs.unlinkSync(clientFile);
+        for (const value of ["sandbox", "client"] as const) {
+          await conn.agent.request("session/set_config_option", {
+            sessionId, configId: "workspace_tools", value,
+          });
+          const turn = await conn.agent.request("session/prompt", {
+            sessionId, prompt: [{ type: "text", text: "RUN_INSIDE_EXEC" }],
+          });
+          expect(turn.stopReason).toBe("end_turn");
+          expect(capturedWrapperPath).toBe(firstWrapper);
+          expect(fixture.proxyTokenStore.size).toBe(1);
+          expect(fs.existsSync(clientFile)).toBe(value === "client");
+          expect(fs.existsSync(sandboxFile)).toBe(value === "sandbox");
+          fs.unlinkSync(value === "client" ? clientFile : sandboxFile);
+        }
+        expect(receivedAuthHeaders).toHaveLength(3);
         await conn.agent.request("session/close", { sessionId });
-        expect(fs.existsSync(path.dirname(capturedWrapperPath))).toBe(false);
+        expect(fs.existsSync(path.dirname(firstWrapper))).toBe(false);
+        expect(fixture.proxyTokenStore.size).toBe(0);
       } finally {
         conn.close();
         await remote.close();
@@ -2500,8 +2524,9 @@ exec "${hostJsBin}" "${agentScriptPath}" "$@"
     });
 
     try {
+      const controlDir = fs.mkdtempSync(path.join(emptyTmp, "ctrl-"));
       const relaySpecPath = writeSandboxRelaySpec({
-        sessionTempDir: sessTmp,
+        controlDir,
         spec: {
           proxySocketPath,
           proxySessionToken: "ar_sess_compiled_test_token",
@@ -2520,7 +2545,7 @@ echo "BASE=$OPENAI_BASE_URL"
         { mode: 0o755 },
       );
 
-      const configPath = path.join(sessTmp, "sandbox-exec.json");
+      const configPath = path.join(controlDir, "sandbox-exec.json");
       fs.writeFileSync(
         configPath,
         JSON.stringify({

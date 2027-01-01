@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createSessionProxyTokenStore } from "../src/proxy/index.ts";
+import { createSandboxSession } from "../src/sandbox/session.ts";
 import type { PlatformSupport } from "@microsoft/mxc-sdk/v1";
 import {
   computeAgentPlacement,
@@ -13,7 +15,7 @@ import {
   runCommandInsideSandboxWithRelays,
   spawnCommandInsideSandboxWithRelays,
   startHostUnixRelay,
-} from "../src/engine/sandbox-relay.ts";
+} from "../src/sandbox/relay.ts";
 import {
   FORBIDDEN_EGRESS_CIDRS,
   getHostInterfaceIps,
@@ -167,6 +169,52 @@ describe("sandbox placement & network policy invariants", () => {
     });
     expect(darwinPolicy.runtimeConfig?.networkProxy).toBe("http://127.0.0.1:41234");
     expect(darwinPolicy.ingress).toEqual({ default: "deny", hostLoopback: "deny" });
+  });
+
+  test("an inside session owns its control files, rechecks new roots and disposes once", async () => {
+    const sessionTempDir = makeTempDir("ar-session-data-");
+    const workspaceRoot = makeTempDir("ar-workspace-");
+    const denied = path.join(workspaceRoot, "db");
+    const proxyTokenStore = createSessionProxyTokenStore();
+    const session = await createSandboxSession({
+      agentId: "codex",
+      installation: { kind: "available", via: "executable", command: "/bin/sh", version: "1.0.0" },
+      sessionTempDir,
+      proxyServerPort: 12345,
+      proxyTokenStore,
+      resolveHostApiKey: () => ({
+        apiKey: "test-key", provider: "openai", source: "test", upstreamBaseUrl: "https://example.com",
+      }),
+      extraDeniedPaths: [denied],
+    });
+    let controlDir: string;
+    try {
+      const bound = await session.bindWorkspace({ workspaceRoot });
+      const executable = bound.effectiveInstallation;
+      if (executable.via !== "executable") throw new Error("Missing launcher");
+      controlDir = path.dirname(executable.command);
+      expect(fs.lstatSync(controlDir).isDirectory()).toBe(true);
+      expect(fs.lstatSync(executable.command).isFile()).toBe(true);
+      expect(session.toolPolicy(workspaceRoot).extraDeniedPaths).toEqual([denied, controlDir]);
+      await session.releaseWorkspace();
+
+      const alias = path.join(workspaceRoot, "alias");
+      fs.symlinkSync(controlDir, alias, process.platform === "win32" ? "junction" : "dir");
+      expect(() => session.toolPolicy(alias)).toThrow(/overlap/);
+      await expect(session.bindWorkspace({
+        workspaceRoot: alias,
+        mcpEndpoint: { url: "http://127.0.0.1:12346/mcp", token: "test" },
+      })).rejects.toThrow(/overlap/);
+      expect(fs.existsSync(path.join(sessionTempDir, "mcp.sock"))).toBe(false);
+      expect(proxyTokenStore.size).toBe(1);
+    } finally {
+      await session.dispose();
+    }
+    await session.dispose();
+    expect(proxyTokenStore.size).toBe(0);
+    expect(fs.existsSync(controlDir)).toBe(false);
+    expect(fs.readdirSync(sessionTempDir)).toEqual([]);
+    await expect(session.bindWorkspace({ workspaceRoot })).rejects.toThrow(/closed/);
   });
 
   test("createSandboxedExecutableWrapper refuses controlDir overlapping sessionTempDir or workspaceRoot", () => {

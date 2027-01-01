@@ -14,10 +14,11 @@ import {
   resolveSafeReadonlyExecutablePaths,
   runInSandbox,
   spawnInSandbox,
+  type SandboxExecutionOptions,
   type SpawnedSandboxProcess,
-} from "../sandbox/index.ts";
+} from "./index.ts";
 import { EMBEDDED_SANDBOX_RELAY } from "./embedded-sandbox-relay.gen.ts";
-import type { SandboxExecConfig } from "./sandbox-exec-runner.ts";
+import type { SandboxExecConfig } from "./exec-runner.ts";
 
 export interface SandboxRelaySpecFile {
   proxySocketPath: string;
@@ -197,16 +198,10 @@ export interface InsideSandboxRelayBridgeSpec {
  * without mounting the host `agent-remote` binary).
  */
 export function writeSandboxRelaySpec(params: {
-  outputDir?: string;
-  sessionTempDir?: string;
+  controlDir: string;
   spec: InsideSandboxRelayBridgeSpec;
 }): string {
-  const targetDir = params.outputDir ?? params.sessionTempDir;
-  if (!targetDir) {
-    throw new Error("writeSandboxRelaySpec requires outputDir or sessionTempDir.");
-  }
-  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  const specPath = path.join(targetDir, "sandbox-relay-spec.json");
+  const specPath = path.join(params.controlDir, "sandbox-relay-spec.json");
 
   const PLACEHOLDER = "__SANDBOX_PROXY_BASE__";
   const envTemplate = buildSandboxProxyEnv({
@@ -257,11 +252,7 @@ export function buildSandboxRelayInvocation(
   };
 }
 
-/**
- * Spawns a command inside an MXC (`networkMode: "none"`) sandbox
- * wired with UDS relays for `StaticApiKeyProxy` (and optional MCP bridge).
- */
-export async function spawnCommandInsideSandboxWithRelays(options: {
+interface RelayCommandOptions {
   workspaceRoot: string;
   sessionTempDir: string;
   spec: InsideSandboxRelayBridgeSpec;
@@ -271,114 +262,72 @@ export async function spawnCommandInsideSandboxWithRelays(options: {
   extraDeniedPaths?: readonly string[];
   signal?: AbortSignal;
   timeoutMs?: number;
-}): Promise<SpawnedSandboxProcess> {
-  const hostSpecDir = createIsolatedHostControlDir("agent-remote-relay-", [
-    options.workspaceRoot,
-    options.sessionTempDir,
+}
+
+// Both invocation styles share one host-only spec and the same read-only mounts.
+// A spawned child retains its spec until disposal, a one-shot command until exit.
+function prepareRelayCommand(options: RelayCommandOptions) {
+  const { workspaceRoot, sessionTempDir, spec, targetArgv } = options;
+  const controlDir = createIsolatedHostControlDir("agent-remote-relay-", [
+    workspaceRoot, sessionTempDir,
   ]);
+  const dispose = () => fs.rmSync(controlDir, { recursive: true, force: true });
   try {
-    const relaySpecPath = writeSandboxRelaySpec({
-      outputDir: hostSpecDir,
-      spec: options.spec,
-    });
-
-    const relayInvocation = buildSandboxRelayInvocation(relaySpecPath, options.targetArgv);
-    const fullArgv = [relayInvocation.command, ...relayInvocation.args];
-    const command = fullArgv.map(shellQuote).join(" ");
-
-    const extraReadonlyPaths = new Set<string>([
-      ...relayInvocation.extraReadonlyPaths,
-      ...(options.extraReadonlyPaths ?? []),
-    ]);
-    for (const arg of options.targetArgv) {
-      for (const roPath of resolveSafeReadonlyExecutablePaths(arg)) {
-        extraReadonlyPaths.add(roPath);
-      }
+    const specPath = writeSandboxRelaySpec({ controlDir, spec });
+    const relay = buildSandboxRelayInvocation(specPath, targetArgv);
+    const readonly = new Set([...relay.extraReadonlyPaths, ...(options.extraReadonlyPaths ?? [])]);
+    for (const arg of targetArgv) {
+      for (const roPath of resolveSafeReadonlyExecutablePaths(arg)) readonly.add(roPath);
     }
-
-    const proc = await spawnInSandbox({
-      command,
-      workspaceRoot: options.workspaceRoot,
-      workingDirectory: options.workspaceRoot,
-      sessionTempDir: options.sessionTempDir,
+    const request: SandboxExecutionOptions = {
+      command: [relay.command, ...relay.args].map(shellQuote).join(" "),
+      workspaceRoot,
+      workingDirectory: workspaceRoot,
+      sessionTempDir,
       networkMode: "none",
       extraEnv: options.extraEnv,
-      extraReadonlyPaths: Array.from(extraReadonlyPaths),
+      extraReadonlyPaths: [...readonly],
       extraDeniedPaths: options.extraDeniedPaths,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
-    });
+    };
+    return { request, dispose };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
 
+export async function spawnCommandInsideSandboxWithRelays(
+  options: RelayCommandOptions,
+): Promise<SpawnedSandboxProcess> {
+  const relay = prepareRelayCommand(options);
+  try {
+    const proc = await spawnInSandbox(relay.request);
     return {
       ...proc,
       async dispose() {
         try {
           await proc.dispose();
         } finally {
-          fs.rmSync(hostSpecDir, { recursive: true, force: true });
+          relay.dispose();
         }
       },
     };
-  } catch (err) {
-    fs.rmSync(hostSpecDir, { recursive: true, force: true });
-    throw err;
+  } catch (error) {
+    relay.dispose();
+    throw error;
   }
 }
 
-/**
- * Runs a command to completion inside an MXC (`networkMode: "none"`)
- * sandbox wired with UDS relays for `StaticApiKeyProxy` (and optional MCP bridge),
- * capturing stdout/stderr/exitCode via `runInSandbox`.
- */
-export async function runCommandInsideSandboxWithRelays(options: {
-  workspaceRoot: string;
-  sessionTempDir: string;
-  spec: InsideSandboxRelayBridgeSpec;
-  targetArgv: readonly string[];
-  extraEnv?: Record<string, string>;
-  extraReadonlyPaths?: readonly string[];
-  extraDeniedPaths?: readonly string[];
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}): Promise<ExecutionResult> {
-  const hostSpecDir = createIsolatedHostControlDir("agent-remote-relay-", [
-    options.workspaceRoot,
-    options.sessionTempDir,
-  ]);
+export async function runCommandInsideSandboxWithRelays(
+  options: RelayCommandOptions,
+): Promise<ExecutionResult> {
+  const relay = prepareRelayCommand(options);
   try {
-    const relaySpecPath = writeSandboxRelaySpec({
-      outputDir: hostSpecDir,
-      spec: options.spec,
-    });
-
-    const relayInvocation = buildSandboxRelayInvocation(relaySpecPath, options.targetArgv);
-    const fullArgv = [relayInvocation.command, ...relayInvocation.args];
-    const command = fullArgv.map(shellQuote).join(" ");
-
-    const extraReadonlyPaths = new Set<string>([
-      ...relayInvocation.extraReadonlyPaths,
-      ...(options.extraReadonlyPaths ?? []),
-    ]);
-    for (const arg of options.targetArgv) {
-      for (const roPath of resolveSafeReadonlyExecutablePaths(arg)) {
-        extraReadonlyPaths.add(roPath);
-      }
-    }
-
-    return await runInSandbox({
-      command,
-      workspaceRoot: options.workspaceRoot,
-      workingDirectory: options.workspaceRoot,
-      sessionTempDir: options.sessionTempDir,
-      networkMode: "none",
-      extraEnv: options.extraEnv,
-      extraReadonlyPaths: Array.from(extraReadonlyPaths),
-      extraDeniedPaths: options.extraDeniedPaths,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-    });
+    return await runInSandbox(relay.request);
   } finally {
-    fs.rmSync(hostSpecDir, { recursive: true, force: true });
+    relay.dispose();
   }
 }
 
@@ -407,7 +356,7 @@ export function createSandboxedExecutableWrapper(options: {
     options.workspaceRoot,
   ]);
   const relaySpecPath = writeSandboxRelaySpec({
-    outputDir: controlDir,
+    controlDir,
     spec: options.spec,
   });
 

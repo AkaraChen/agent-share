@@ -839,7 +839,7 @@ if (import.meta.main) {
   if (internalCmd === "__sandbox-exec") {
     ensureNativeAssetsExtracted();
     await ensureKoffiAddonExtracted();
-    const { runHiddenSandboxExec } = await import("../engine/sandbox-exec-runner.ts");
+    const { runHiddenSandboxExec } = await import("../sandbox/exec-runner.ts");
     const exitCode = await runHiddenSandboxExec(process.argv.slice(3));
     process.exit(exitCode);
   }

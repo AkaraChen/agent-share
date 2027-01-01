@@ -40,7 +40,7 @@ export const EMBEDDED_CREDENTIALS_ADDON: string | null = addon;
 const EMBEDDED_RELAY_FILE = path.join(
   REPO_ROOT,
   "src",
-  "engine",
+  "sandbox",
   "embedded-sandbox-relay.gen.ts",
 );
 

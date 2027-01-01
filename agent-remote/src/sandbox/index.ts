@@ -18,7 +18,7 @@ import {
   type NetworkPolicy,
   type PlatformSupport,
 } from "@microsoft/mxc-sdk/v1";
-import type { SandboxExecConfig } from "../engine/sandbox-exec-runner.ts";
+import type { SandboxExecConfig } from "./exec-runner.ts";
 import type { AgentPlacement } from "../contracts/index.ts";
 import { startAntiLanProxy, type AntiLanProxyServer } from "../network/anti-lan-proxy.ts";
 import { getForbiddenEgressCidrs } from "../network/ip-guard.ts";
