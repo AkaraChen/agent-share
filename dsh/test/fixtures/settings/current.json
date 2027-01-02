@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "binaryVersion": "0.3.0",
+  "binaryVersion": "0.3.1",
   "releaseBaseUrl": "https://github.com/AkaraChen/agent-share/releases/latest/download",
   "localServer": {
     "enabled": false,

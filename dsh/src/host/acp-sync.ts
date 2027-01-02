@@ -391,21 +391,26 @@ interface BinaryPolicyRequest {
   };
   params?: WorkspacePermission;
   signal?: AbortSignal;
-  dshTool?: unknown;
+  dshTool?: { name: string };
 }
 
-// Match only the gateway's workspace permission envelope, never native agent
-// approvals, DSH team tools or requests to change future permission settings.
-function fullAccessWorkspace(
+// Only the adapter can verify a DSH tool against the live session bridge.
+// Without that evidence, accept only the gateway's workspace envelope.
+function fullAccessTool(
   ctx: DshPluginContext,
   session: object | undefined,
   params: WorkspacePermission | undefined,
+  dshTool?: BinaryPolicyRequest["dshTool"],
 ): boolean {
   const call = params?.toolCall;
   const options = params?.options;
-  if (!session || typeof call?.toolCallId !== "string" || !call.toolCallId.startsWith("perm_") ||
-      !["Bash", "Write", "Edit"].includes(call.name ?? "") ||
-      !Array.isArray(options) || options.length !== 2 ||
+  if (!session || typeof call?.toolCallId !== "string" || !call.toolCallId || !call.name) return false;
+  if (dshTool) {
+    if (dshTool.name !== call.name) return false;
+  } else if (!call.toolCallId.startsWith("perm_") || !["Bash", "Write", "Edit"].includes(call.name)) {
+    return false;
+  }
+  if (!Array.isArray(options) || options.length !== 2 ||
       !options.some(o => o?.kind === "allow_once" && o.optionId === "allow_once") ||
       !options.some(o => o?.kind === "reject_once" && o.optionId === "reject_once")) return false;
 
@@ -427,7 +432,7 @@ export async function requestSubagentApproval(
   const once = params.options.filter(o => o?.kind === "allow_once");
   if (once.length !== 1 || typeof once[0].optionId !== "string") return cancel;
   try {
-    if (fullAccessWorkspace(ctx, parent.session, params)) {
+    if (fullAccessTool(ctx, parent.session, params)) {
       return { outcome: "selected", optionId: once[0].optionId };
     }
     const approval = readCtxService<{ request(input: Record<string, unknown>): Promise<string> }>(ctx, "approval");
@@ -592,7 +597,7 @@ export class AcpAdapterSynchronizer {
       const provider = request.agent?.model?.current()?.provider;
       const entry = provider?.startsWith("acp-ar-") ? provider.slice(4) : undefined;
       if (!this.cleanup && entry && Object.hasOwn(this.currentEntries, entry) &&
-          !request.dshTool && fullAccessWorkspace(ctx, request.agent?.session, request.params)) {
+          fullAccessTool(ctx, request.agent?.session, request.params, request.dshTool)) {
         return request.signal?.aborted ? "cancelled" : "allow-once";
       }
       return (next as () => Promise<unknown>)();

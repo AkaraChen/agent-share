@@ -270,7 +270,7 @@ it("delegates subagent tool approval to the DSH parent turn and fails closed", a
   expect(request).toHaveBeenCalledTimes(3);
 });
 
-it("follows the live Full Access preset only for managed workspace calls", async () => {
+it("follows live Full Access for managed workspace and adapter-verified DSH tools", async () => {
   const { AcpAdapterSynchronizer, requestSubagentApproval } = await import("../src/host/acp-sync.ts");
   let rule!: (...args: unknown[]) => unknown;
   const off = mock(() => {});
@@ -299,7 +299,18 @@ it("follows the live Full Access preset only for managed workspace calls", async
   const controller = new AbortController();
   const signal = controller.signal;
   const ask = () => rule({ agent, params, signal }, async () => "next");
+  const read = (name = "read", options = params.options) => rule({
+    agent, signal, dshTool: { name },
+    params: { toolCall: { toolCallId: "24", name: "read" }, options },
+  }, async () => "next");
   const child = () => requestSubagentApproval(ctx, agent, params, signal);
+  expect(await read()).toBe("allow-once");
+  expect(await read()).toBe("allow-once");
+  expect(await read("bash")).toBe("next");
+  expect(await read("read", [...params.options, { optionId: "allow_always", kind: "allow_always" }])).toBe("next");
+  expect(await rule({ agent, signal, params: {
+    ...params, toolCall: { toolCallId: "24", name: "read" },
+  } }, async () => "next")).toBe("next");
   for (const name of ["Write", "Edit", "Bash"]) {
     params.toolCall.name = name;
     expect(await ask()).toBe("allow-once");
@@ -307,11 +318,14 @@ it("follows the live Full Access preset only for managed workspace calls", async
   }
   expect(approval).not.toHaveBeenCalled();
   for (preset of ["auto", "workspace-write", "custom"]) {
+    expect(await read()).toBe("next");
     expect(await ask()).toBe("next");
     expect(await child()).toEqual({ outcome: "selected", optionId: "reject_once" });
   }
   preset = "danger-full-access";
+  expect(await read()).toBe("allow-once");
   provider = "acp-ar-other-codex";
+  expect(await read()).toBe("next");
   expect(await ask()).toBe("next");
   provider = "acp-ar-office-codex";
   params.toolCall.toolCallId = "native";
@@ -319,6 +333,7 @@ it("follows the live Full Access preset only for managed workspace calls", async
   params.toolCall.toolCallId = "perm_123";
   expect(await ask()).toBe("allow-once");
   controller.abort();
+  expect(await read()).toBe("cancelled");
   expect(await ask()).toBe("cancelled");
   expect(await child()).toEqual({ outcome: "cancelled" });
   await sync.dispose();
